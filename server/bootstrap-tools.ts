@@ -47,7 +47,7 @@ async function sha256OfFile(filePath: string): Promise<string> {
   return hash.digest("hex").toLowerCase();
 }
 
-async function atomicWriteFile(destPath: string, content: string): Promise<void> {
+export async function atomicWriteFile(destPath: string, content: string): Promise<void> {
   await mkdir(dirname(destPath), { recursive: true });
   const tmp = `${destPath}.${randomUUID()}.tmp`;
   try {
@@ -104,8 +104,34 @@ async function defaultExtractMsi(msiPath: string, targetDir: string): Promise<vo
   });
 }
 
-async function defaultPickPort(): Promise<number> {
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+export async function isLoopbackPortAvailable(port: number): Promise<boolean> {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  return await new Promise<boolean>((resolveAvailable) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolveAvailable(ok);
+    };
+    const srv = createServer();
+    srv.unref();
+    srv.once("error", () => finish(false));
+    try {
+      srv.listen({ host: "127.0.0.1", port, exclusive: true }, () => {
+        srv.close((closeErr) => finish(!closeErr));
+      });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+export async function pickLoopbackPort(excludePorts?: Iterable<number>): Promise<number> {
+  const excluded = new Set<number>(BLOCKED_PORTS);
+  if (excludePorts) {
+    for (const p of excludePorts) excluded.add(p);
+  }
+  for (let attempt = 0; attempt < 16; attempt += 1) {
     const port = await new Promise<number>((resolvePort, rejectPort) => {
       const srv = createServer();
       srv.unref();
@@ -119,7 +145,7 @@ async function defaultPickPort(): Promise<number> {
         });
       });
     });
-    if (port >= 1024 && port <= 65535 && !BLOCKED_PORTS.has(port)) {
+    if (port >= 1024 && port <= 65535 && !excluded.has(port)) {
       return port;
     }
   }
@@ -234,7 +260,7 @@ export async function ensureManagedToolsProvisioned(
     }
 
     if (!(await exists(paths.config))) {
-      const port = await (options?.pickPort ?? defaultPickPort)();
+      const port = await (options?.pickPort ?? pickLoopbackPort)();
       if (!Number.isInteger(port) || port < 1024 || port > 65535 || BLOCKED_PORTS.has(port)) {
         throw new BackendError("CONFIGURATION", { detail: "invalid allocated managed-tools port" });
       }

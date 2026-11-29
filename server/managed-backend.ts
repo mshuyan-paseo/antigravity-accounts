@@ -4,7 +4,12 @@ import { createReadStream } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { ensureManagedToolsProvisioned } from "./bootstrap-tools.ts";
+import {
+  atomicWriteFile,
+  ensureManagedToolsProvisioned,
+  isLoopbackPortAvailable,
+  pickLoopbackPort,
+} from "./bootstrap-tools.ts";
 
 const VERSION = "5.0.4";
 const LOOPBACK = "127.0.0.1";
@@ -342,6 +347,18 @@ async function readJsonLimited(response: Response, signal: AbortSignal, readOnly
   }
 }
 
+async function persistManagedPort(configPath: string, nextPort: number): Promise<void> {
+  await requireSafePath(configPath, false);
+  const raw = (await readFile(configPath, "utf8")).replace(/^\uFEFF/, "");
+  const settings = JSON.parse(raw) as Record<string, unknown>;
+  if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
+      !settings.proxy || typeof settings.proxy !== "object" || Array.isArray(settings.proxy)) {
+    throw new BackendError("CONFIGURATION", { detail: "invalid gui_config.json structure" });
+  }
+  (settings.proxy as Record<string, unknown>).port = nextPort;
+  await atomicWriteFile(configPath, JSON.stringify(settings, null, 2) + "\n");
+}
+
 /**
  * Manages the local loopback `antigravity-server.exe` daemon and exposes typed account/quota/OAuth operations.
  * Supports `adoptExisting` for read-only diagnostics when another instance already owns the loopback port.
@@ -351,6 +368,10 @@ export class ManagedBackend {
   readonly #fetch: typeof fetch;
   readonly #adoptExisting: boolean;
   readonly #autoProvision: boolean;
+  readonly #pickPort: (excludePorts?: Iterable<number>) => Promise<number>;
+  readonly #portWaitAttempts: number;
+  readonly #portWaitIntervalMs: number;
+  readonly #spawnProcess: typeof spawn;
   #config: ManagedToolsConfig | null = null;
   #child: ReturnType<typeof spawn> | null = null;
   #childRunning = false;
@@ -362,12 +383,24 @@ export class ManagedBackend {
 
   constructor(
     pluginDataDir: string,
-    options: { fetch?: typeof fetch; adoptExisting?: boolean; autoProvision?: boolean } = {},
+    options: {
+      fetch?: typeof fetch;
+      adoptExisting?: boolean;
+      autoProvision?: boolean;
+      pickPort?: (excludePorts?: Iterable<number>) => Promise<number>;
+      portWaitAttempts?: number;
+      portWaitIntervalMs?: number;
+      spawnProcess?: typeof spawn;
+    } = {},
   ) {
     this.paths = managedToolsPaths(pluginDataDir);
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#adoptExisting = options.adoptExisting === true;
     this.#autoProvision = options.autoProvision !== false;
+    this.#pickPort = options.pickPort ?? pickLoopbackPort;
+    this.#portWaitAttempts = Math.max(1, options.portWaitAttempts ?? 15);
+    this.#portWaitIntervalMs = Math.max(10, options.portWaitIntervalMs ?? 200);
+    this.#spawnProcess = options.spawnProcess ?? spawn;
   }
 
   accountJsonPath(accountId: string): string {
@@ -524,21 +557,47 @@ export class ManagedBackend {
       throw new BackendError("CONFIGURATION", { detail: "antigravity-server.exe sha256 mismatch" });
     }
 
-    // Wait up to 5s if a previous plugin instance is still releasing the port during reload.
-    for (let i = 0; i < 25; i++) {
-      const inUse = await this.#probe(endpoint).then(() => true, () => false);
-      if (!inUse) break;
-      if (i === 24) throw new BackendError("UNAVAILABLE", { detail: "managed-tools port already in use" });
-      await sleep(200);
+    const isPortOccupied = async (port: number): Promise<boolean> =>
+      !(await isLoopbackPortAvailable(port)) ||
+      (await this.#probe(`http://${LOOPBACK}:${port}/api/accounts`).then(() => true, () => false));
+
+    // Wait briefly if a previous plugin instance is still releasing the port during reload.
+    let portInUse = true;
+    for (let i = 0; i < this.#portWaitAttempts; i++) {
+      portInUse = await isPortOccupied(cfg.port);
+      if (!portInUse) break;
+      if (i < this.#portWaitAttempts - 1) {
+        await sleep(this.#portWaitIntervalMs);
+      }
+    }
+
+    let effectiveCfg = cfg;
+    let effectiveEndpoint = endpoint;
+    if (portInUse) {
+      const fallbackPort = await this.#pickPort([cfg.port]);
+      if (!Number.isInteger(fallbackPort) || fallbackPort < 1024 || fallbackPort > 65535 ||
+          fallbackPort === 7897 || fallbackPort === cfg.port) {
+        throw new BackendError("CONFIGURATION", { detail: "invalid allocated fallback managed-tools port" });
+      }
+      await persistManagedPort(this.paths.config, fallbackPort).catch(() => undefined);
+      console.warn(
+        `[antigravity-accounts] managed-tools port ${cfg.port} is in use; switched to loopback port ${fallbackPort}`,
+      );
+      effectiveCfg = { ...cfg, port: fallbackPort };
+      effectiveEndpoint = `http://${LOOPBACK}:${effectiveCfg.port}/api/accounts`;
     }
 
     if (this.#disposed) throw new BackendError("UNAVAILABLE");
-    const child = spawn(this.paths.executable, ["--host", LOOPBACK, "--port", String(cfg.port), "--no-web"], {
-      cwd: this.paths.root,
-      env: controlledEnv(this.paths.dataDir),
-      stdio: "ignore",
-      windowsHide: true,
-    });
+    const child = this.#spawnProcess(
+      this.paths.executable,
+      ["--host", LOOPBACK, "--port", String(effectiveCfg.port), "--no-web"],
+      {
+        cwd: this.paths.root,
+        env: controlledEnv(this.paths.dataDir),
+        stdio: "ignore",
+        windowsHide: true,
+      },
+    );
     this.#child = child;
     this.#childRunning = Boolean(child.pid);
     child.once("close", () => {
@@ -556,12 +615,12 @@ export class ManagedBackend {
     try {
       while (Date.now() < deadline) {
         if (this.#disposed || !this.#childRunning) throw new BackendError("UNAVAILABLE");
-        const anonStatus = await this.#probe(endpoint).catch(() => 0);
+        const anonStatus = await this.#probe(effectiveEndpoint).catch(() => 0);
         if (anonStatus === 401 || anonStatus === 403) {
-          const authStatus = await this.#probe(endpoint, cfg.token).catch(() => 0);
+          const authStatus = await this.#probe(effectiveEndpoint, effectiveCfg.token).catch(() => 0);
           if (authStatus === 200) {
-            this.#config = cfg;
-            return cfg;
+            this.#config = effectiveCfg;
+            return effectiveCfg;
           }
           throw new BackendError("AUTHENTICATION");
         }
