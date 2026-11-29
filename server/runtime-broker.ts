@@ -1,0 +1,334 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdir, open, readdir, readFile, stat, unlink } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+
+export interface BridgeSnapshot {
+  agentId: string | null;
+  bridgePid: number;
+  childPid: number | null;
+  email: string | null;
+  busy: boolean;
+  ready: boolean;
+  starting: boolean;
+  sessionIds: string[];
+}
+
+export interface BridgeQuotaStop {
+  agentId: string;
+  sessionId: string;
+  email: string | null;
+  kind: "error" | "notice";
+  at: number;
+}
+
+interface ConnectionState extends BridgeSnapshot {
+  socket: Socket;
+  authenticated: boolean;
+  exited: boolean;
+}
+
+const MAX_FRAME = 64 * 1024;
+const STALE_LOG_AGE_MS = 60 * 60_000;
+
+function emailOf(value: unknown): string | null {
+  return typeof value === "string" && value.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value)
+    ? value.toLowerCase()
+    : null;
+}
+
+function pidOf(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function pidExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function writeJson(socket: Socket, value: Record<string, unknown>): void {
+  if (!socket.destroyed) socket.write(`${JSON.stringify(value)}\n`);
+}
+
+/**
+ * Lightweight Named Pipe / Unix Socket broker for `runtime/agy-bridge.mjs`.
+ * Bridges survive plugin reloads without losing child processes and reconnect
+ * automatically once a new RuntimeBroker publishes `runtime-endpoint.json`.
+ */
+export class RuntimeBroker {
+  readonly dataDir: string;
+  readonly address: string;
+  readonly token = randomBytes(32).toString("hex");
+  readonly #endpointFile: string;
+  readonly #connections = new Map<Socket, ConnectionState>();
+  readonly #sockets = new Set<Socket>();
+  readonly #onChanged?: () => void;
+  readonly #onQuotaStop?: (event: BridgeQuotaStop) => void;
+  #server: Server | null = null;
+  #blocked = false;
+  #disposed = false;
+
+  constructor(
+    dataDir: string,
+    options: { onChanged?: () => void; onQuotaStop?: (event: BridgeQuotaStop) => void } = {},
+  ) {
+    this.dataDir = dataDir;
+    this.#onChanged = options.onChanged;
+    this.#onQuotaStop = options.onQuotaStop;
+    const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
+    this.address = process.platform === "win32"
+      ? `\\\\.\\pipe\\paseo-agy-${suffix}`
+      : join(dataDir, `agy-${suffix}.sock`);
+    this.#endpointFile = join(dataDir, "runtime-endpoint.json");
+  }
+
+  async start(): Promise<void> {
+    if (this.#server) throw new Error("运行守卫已启动");
+    this.#disposed = false;
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    await this.#cleanupStaleEndpoint();
+    void this.#cleanupStaleLogs().catch(() => undefined);
+
+    const server = createServer((socket) => this.#accept(socket));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.address, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+
+    try {
+      const handle = await open(this.#endpointFile, "wx", 0o600);
+      try {
+        await handle.writeFile(JSON.stringify({
+          version: 1,
+          address: this.address,
+          token: this.token,
+          pid: process.pid,
+        }));
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      for (const sock of this.#sockets) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      throw error;
+    }
+
+    this.#server = server;
+  }
+
+  async dispose(): Promise<void> {
+    this.#disposed = true;
+    const server = this.#server;
+    this.#server = null;
+    if (!server) return;
+    // Close our endpoint & sockets WITHOUT sending `close` to bridges so running sessions survive plugin reload!
+    for (const sock of this.#sockets) sock.destroy();
+    this.#connections.clear();
+    this.#sockets.clear();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      const raw = JSON.parse(await readFile(this.#endpointFile, "utf8")) as Record<string, unknown>;
+      if (raw.token === this.token) await unlink(this.#endpointFile);
+    } catch {
+      // Already removed or replaced.
+    }
+  }
+
+  setGate(blocked: boolean): void {
+    this.#blocked = blocked;
+    for (const entry of this.#connections.values()) {
+      if (entry.authenticated && !entry.exited) {
+        writeJson(entry.socket, { type: "gate", blocked });
+      }
+    }
+  }
+
+  isBlocked(): boolean {
+    return this.#blocked;
+  }
+
+  snapshot(): BridgeSnapshot[] {
+    return [...this.#connections.values()]
+      .filter((entry) => entry.authenticated && !entry.exited)
+      .map(({ socket: _s, authenticated: _a, exited: _e, ...rest }) => ({
+        ...rest,
+        sessionIds: [...rest.sessionIds],
+      }));
+  }
+
+  isQuiescent(): boolean {
+    return [...this.#connections.values()].every((entry) => !entry.authenticated || entry.exited || !entry.busy);
+  }
+
+  async closeAll(timeoutMs = 8_000): Promise<void> {
+    const active = [...this.#connections.values()].filter((entry) => entry.authenticated && !entry.exited);
+    if (!active.length) return;
+    const expiresAt = Date.now() + timeoutMs;
+    const closeId = randomBytes(8).toString("hex");
+    for (const entry of active) {
+      writeJson(entry.socket, { type: "close", closeId, expiresAt });
+    }
+    while (Date.now() < expiresAt) {
+      const remaining = [...this.#connections.values()].some((entry) => entry.authenticated && !entry.exited);
+      if (!remaining) return;
+      await sleep(30);
+    }
+    throw new Error("仍有旧 AGY 进程尚未在时限内退出。");
+  }
+
+  async #cleanupStaleEndpoint(): Promise<void> {
+    try {
+      const current = JSON.parse(await readFile(this.#endpointFile, "utf8")) as Record<string, unknown>;
+      const previousPid = pidOf(current.pid);
+      if (previousPid && previousPid !== process.pid && pidExists(previousPid)) {
+        // Wait briefly for previous plugin instance to finish teardown during reload.
+        for (let i = 0; i < 20; i++) {
+          await sleep(100);
+          try {
+            await readFile(this.#endpointFile, "utf8");
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+          }
+        }
+      }
+      await unlink(this.#endpointFile).catch(() => undefined);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        await unlink(this.#endpointFile).catch(() => undefined);
+      }
+    }
+  }
+
+  async #cleanupStaleLogs(): Promise<void> {
+    const logDir = join(this.dataDir, "agy-runtime-logs");
+    const files = await readdir(logDir).catch(() => []);
+    const cutoff = Date.now() - STALE_LOG_AGE_MS;
+    for (const name of files) {
+      if (!name.endsWith(".log")) continue;
+      const fullPath = join(logDir, name);
+      try {
+        const info = await stat(fullPath);
+        if (info.isFile() && info.mtimeMs < cutoff) {
+          await unlink(fullPath).catch(() => undefined);
+        }
+      } catch {
+        // Ignore locked/active logs.
+      }
+    }
+  }
+
+  #accept(socket: Socket): void {
+    this.#sockets.add(socket);
+    socket.setEncoding("utf8");
+    let buffer = "";
+    socket.on("error", () => {});
+    socket.once("close", () => {
+      const existed = this.#connections.delete(socket);
+      this.#sockets.delete(socket);
+      if (existed && !this.#disposed) this.#onChanged?.();
+    });
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      while (true) {
+        const nl = buffer.indexOf("\n");
+        if (nl === -1) break;
+        if (nl > MAX_FRAME) { socket.destroy(); return; }
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        if (!line.trim()) continue;
+        try {
+          const frame = JSON.parse(line) as Record<string, unknown>;
+          if (!frame || typeof frame !== "object" || Array.isArray(frame)) { socket.destroy(); return; }
+          this.#receive(socket, frame);
+        } catch {
+          socket.destroy();
+          return;
+        }
+      }
+      if (buffer.length > MAX_FRAME) socket.destroy();
+    });
+  }
+
+  #receive(socket: Socket, msg: Record<string, unknown>): void {
+    const existing = this.#connections.get(socket);
+    if (!existing) {
+      if (msg.type !== "hello" || typeof msg.token !== "string" || msg.token.length !== this.token.length) {
+        socket.destroy();
+        return;
+      }
+      const supplied = Buffer.from(msg.token, "utf8");
+      const expected = Buffer.from(this.token, "utf8");
+      if (!timingSafeEqual(supplied, expected)) {
+        socket.destroy();
+        return;
+      }
+      const bridgePid = pidOf(msg.bridgePid);
+      if (!bridgePid) { socket.destroy(); return; }
+      const state: ConnectionState = {
+        socket,
+        authenticated: true,
+        exited: false,
+        agentId: typeof msg.agentId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(msg.agentId) ? msg.agentId : null,
+        bridgePid,
+        childPid: pidOf(msg.childPid),
+        email: emailOf(msg.email),
+        busy: msg.busy === true,
+        ready: msg.ready === true,
+        starting: msg.starting === true,
+        sessionIds: Array.isArray(msg.sessionIds)
+          ? msg.sessionIds.filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 128).slice(0, 128)
+          : [],
+      };
+      this.#connections.set(socket, state);
+      writeJson(socket, { type: "gate", blocked: this.#blocked });
+      this.#onChanged?.();
+      return;
+    }
+
+    switch (msg.type) {
+      case "state": {
+        existing.agentId = typeof msg.agentId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(msg.agentId) ? msg.agentId : existing.agentId;
+        existing.childPid = pidOf(msg.childPid) ?? existing.childPid;
+        existing.email = emailOf(msg.email);
+        existing.busy = msg.busy === true;
+        existing.ready = msg.ready === true;
+        existing.starting = msg.starting === true;
+        existing.sessionIds = Array.isArray(msg.sessionIds)
+          ? msg.sessionIds.filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 128).slice(0, 128)
+          : [];
+        this.#onChanged?.();
+        return;
+      }
+      case "quota-stop": {
+        if (existing.agentId && typeof msg.sessionId === "string" &&
+            (msg.kind === "error" || msg.kind === "notice")) {
+          this.#onQuotaStop?.({
+            agentId: existing.agentId,
+            sessionId: msg.sessionId,
+            email: emailOf(msg.email) ?? existing.email,
+            kind: msg.kind,
+            at: typeof msg.at === "number" && Number.isFinite(msg.at) ? msg.at : Date.now(),
+          });
+        }
+        return;
+      }
+      case "exited": {
+        existing.exited = true;
+        existing.busy = false;
+        existing.childPid = null;
+        this.#onChanged?.();
+        return;
+      }
+      default:
+        return;
+    }
+  }
+}

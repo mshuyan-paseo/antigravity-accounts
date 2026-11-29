@@ -1,0 +1,1390 @@
+import { randomUUID } from "node:crypto";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  canUseFastPathSwitch, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS,
+  IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H, IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY,
+  previewStandbyCandidate, type ElectionDecision,
+} from "./server/election.ts";
+import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
+import { isAntigravityProvider, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
+import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "./server/quota-store.ts";
+import { RuntimeBroker } from "./server/runtime-broker.ts";
+import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
+import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
+import { WinCredService } from "./server/wincred.ts";
+import { control, getSnapshot, resumeQuotaTurns, statusUpdates, type Snapshot } from "./shared/contracts.ts";
+
+const AUTH_LIFETIME_MS = 4 * 60_000;
+const TICK_NORMAL_MS = 30_000;
+const TICK_PRESSURE_MS = 15_000;
+const SCHEDULED_REFRESH_MS = 5 * 60_000;
+const IDLE_SESSIONS_REFRESH_MS = 10 * 60_000;
+const IDLE_SCHEDULED_REFRESH_MS = 30 * 60_000;
+const ACTIVE_POLL_IDLE_SESSIONS_MS = 2 * 60_000;
+const ACTIVE_POLL_NO_SESSIONS_MS = 10 * 60_000;
+const LOW_PREFETCH_SAMPLE_COOLDOWN_MS = 3 * 60_000;
+const WAIT_RESAMPLE_COOLDOWN_MS = 2 * 60_000;
+const KEEP_ALIVE_PUSH_MS = 15_000;
+const UNCONFIRMED_NOTICE_POLL_MS = 3_000;
+const UNCONFIRMED_NOTICE_FAST_WINDOW_MS = 45_000;
+const POST_TURN_CHECK_THRESHOLD = 0.15;
+const SOFT_SWITCH_ABORT_COOLDOWN_MS = 30_000;
+const TARGET_FRESH_FETCH_TIMEOUT_MS = 12_000;
+
+const sameEmail = (a: string | null | undefined, b: string | null | undefined) =>
+  Boolean(a && b && a.toLowerCase() === b.toLowerCase());
+
+const QUOTA_ERROR_CODES = new Set([
+  "account_quota_exhausted", "model_quota_exhausted", "quota_exhausted",
+  "quota_exceeded", "insufficient_quota", "usage_limit_exceeded", "billing_hard_limit_reached",
+]);
+const OVERLOAD_ERROR_CODES = new Set(["503", "529", "overloaded", "overloaded_error", "service_unavailable"]);
+
+function isExplicitQuotaFailure(error: { message: string; code?: string }): boolean {
+  const code = error.code?.trim().toLowerCase().replace(/[\s-]+/g, "_") ?? "";
+  const text = error.message.slice(0, 32_768);
+  if (QUOTA_ERROR_CODES.has(code)) return true;
+  if (OVERLOAD_ERROR_CODES.has(code) ||
+      /\b(?:overloaded(?:_error)?|(?:server|provider|model|service)\s+(?:is\s+)?(?:temporarily\s+)?at capacity|per.request token|context length|not\s+(?:an?\s+)?quota|quota\s+(?:is\s+)?not)\b/i.test(text)) {
+    return false;
+  }
+  return [
+    /\b(?:quota[_-]exhausted|quota[_-]exceeded|insufficient[_ -]quota|billing[_ -]hard[_ -]limit[_ -]reached)\b/i,
+    /\b(?:quota|usage limit|usage quota|credit balance)\s+(?:(?:has|have|is|was|been|already)\s+){0,4}(?:exceeded|exhausted|depleted|used up|reached)\b/i,
+    /\b(?:exceeded|exhausted|reached|hit|used up)\s+(?:(?:your|the|this|current|account|available|allowed|daily|weekly|monthly|API)\s+){0,6}(?:quota|usage limit|usage quota|credit balance)\b/i,
+    /\byour quota (?:will reset|is scheduled to reset|is set to reset)\b/i,
+    /(?:额度|配额)(?:已经|已|被|已经被)?(?:用尽|耗尽|用完|超限|不足)|(?:已达|已达到|超过)(?:用量|使用|额度|配额)上限/u,
+  ].some((re) => re.test(text));
+}
+
+function summarizeCurrentQuota(
+  quota: NormalizedAccountQuota | undefined,
+  requiredGroups: readonly string[],
+): ElectionAuditEntry["currentAccountQuota"] {
+  if (!quota) return undefined;
+  const targetGroups = requiredGroups.length
+    ? quota.groups.filter((g) => requiredGroups.includes(g.groupId))
+    : quota.groups;
+  if (!targetGroups.length) return undefined;
+  return targetGroups.map((g) => ({
+    groupId: g.groupId,
+    w5hRemaining: g.w5h?.remaining ?? null,
+    weeklyRemaining: g.weekly?.remaining ?? null,
+    w5hResetAt: g.w5h?.resetAt ?? null,
+    weeklyResetAt: g.weekly?.resetAt ?? null,
+  }));
+}
+
+function modelIdsFromGroups(groups?: readonly string[]): string[] {
+  const models: string[] = [];
+  for (const g of groups ?? []) {
+    if (g === "gemini") models.push("gemini-4-neon");
+    else if (g === "claude-gpt") models.push("claude-opus-5-6");
+  }
+  return models;
+}
+
+function formatElectionSummary(audit: ElectionAuditEntry | undefined, accounts: readonly { id: string; email: string }[]): string | undefined {
+  if (!audit) return undefined;
+  const labelOf = (id: string) => {
+    const email = accounts.find((a) => a.id === id)?.email;
+    if (!email) return id.slice(0, 6);
+    const at = email.indexOf("@");
+    const local = at > 0 ? email.slice(0, at) : email;
+    return local.length <= 5 ? local : `${local.slice(0, 3)}***${local.slice(-2)}`;
+  };
+  const reasonDisplay = (reason: string) =>
+    reason === "excluded-target-failed" ? "切号失败已排除" : reason;
+  const chosen = audit.targetAccountId ? `选中 ${labelOf(audit.targetAccountId)}` : audit.reasonText;
+  const prefix = audit.triggerSource === "idle-low" ? "空闲预切 · " : "";
+  const top = audit.candidates
+    .slice(0, 4)
+    .map((c) => `${labelOf(c.accountId)}(${c.eligible ? (c.source === "cache" ? "缓存" : "就绪") : reasonDisplay(c.reason)})`)
+    .join("、");
+  return top ? `${prefix}${chosen}；候选：${top}` : `${prefix}${chosen}`;
+}
+
+export default function contribute(server: PluginServerContext) {
+  const pushSubscribers = new Set<() => void>();
+  let disposed = false;
+  let notifyScheduled: ReturnType<typeof setTimeout> | undefined;
+  const notifySubscribers = () => {
+    if (disposed || notifyScheduled || !pushSubscribers.size) return;
+    notifyScheduled = setTimeout(() => {
+      notifyScheduled = undefined;
+      for (const fn of pushSubscribers) fn();
+    }, 180);
+  };
+
+  const paseoClient = new PaseoLocalClient();
+  const dataDir = paseoClient.dataDir;
+  const wincred = new WinCredService({ dataDir });
+  const backend = new ManagedBackend(dataDir);
+  const quotaStore = new QuotaStore(backend, { onProgress: notifySubscribers });
+  const stateStore = new StateStore(dataDir);
+  const epoch = randomUUID();
+
+  let revision = 0;
+  let runtimeManaged = false;
+  let hostProblem = "";
+  let activeEmail: string | null = null;
+  let sessionsCache: Awaited<ReturnType<PaseoLocalClient["listAntigravitySessions"]>> = [];
+  let lastDecision: ElectionDecision | null = null;
+  let lastDecisionAccountId: string | null = null;
+  let lastCandidateSampleAt = 0;
+  let lastActivePollAt = 0;
+  let lastActivePollAccountId: string | null = null;
+  let activePollFailStreak = 0;
+  let activePollRetryAt = 0;
+  let scheduledRecoveryAt = 0;
+  let scheduledRecoveryAttemptedForRefreshAt = 0;
+  let forceActivePoll = false;
+  let activePollRequiredAfter = 0;
+  let softSwitchCooldownUntil = 0;
+  let softSwitchAbortStreak = 0;
+  let standbyPrefetchPromise: Promise<void> | null = null;
+  let autoSwitchFailStreak = 0;
+  let autoSwitchBackoffUntil = 0;
+  let autoSwitchBackoffAccountId: string | null = null;
+  let lastAutoSwitchError = "";
+  let lastSyncedAccountsAt = 0;
+  let exclusive = false;
+  let authorization: { id: string; claim: string; state: string; targetId?: string; expires: number; completing: boolean } | null = null;
+  let authorizationTimer: ReturnType<typeof setTimeout> | undefined;
+  let tickTimer: ReturnType<typeof setTimeout> | undefined;
+  let tickRunning = false;
+  let wakeRequested = false;
+
+  const clearDecision = (resetSampleAt = false) => {
+    lastDecision = null;
+    lastDecisionAccountId = null;
+    if (resetSampleAt) lastCandidateSampleAt = 0;
+  };
+
+  const resetAutoSwitchBackoff = () => {
+    autoSwitchFailStreak = 0;
+    autoSwitchBackoffUntil = 0;
+    autoSwitchBackoffAccountId = null;
+    lastAutoSwitchError = "";
+  };
+
+  const resetSoftSwitchCooldown = () => {
+    softSwitchAbortStreak = 0;
+    softSwitchCooldownUntil = 0;
+  };
+
+  const bumpSoftSwitchCooldown = () => {
+    softSwitchAbortStreak = Math.min(4, softSwitchAbortStreak + 1);
+    softSwitchCooldownUntil =
+      Date.now() + Math.min(5 * 60_000, SOFT_SWITCH_ABORT_COOLDOWN_MS * (2 ** (softSwitchAbortStreak - 1)));
+  };
+
+  const cachedStandbySamples = (excludeAccountId: string): StandbySample[] =>
+    quotaStore.accounts()
+      .filter((a) => a.id !== excludeAccountId)
+      .map((a): StandbySample => {
+        if (a.disabled) return { accountId: a.id, email: a.email, source: "skipped", skipReason: "account-not-ready" };
+        const quota = quotaStore.getQuota(a.id);
+        if (!quota) return { accountId: a.id, email: a.email, source: "skipped", skipReason: "no-quota" };
+        if (quota.forbidden || quota.restricted) return { accountId: a.id, email: a.email, source: "skipped", skipReason: "account-not-ready" };
+        return { accountId: a.id, email: a.email, source: "cache", quota };
+      });
+
+  const broker = new RuntimeBroker(dataDir, {
+    onChanged: notifySubscribers,
+    onQuotaStop: (event) => {
+      void (async () => {
+        if (disposed || !runtimeManaged) return;
+        const tail = await paseoClient.fetchTailTimeline(event.agentId).catch(() => null);
+        const agent = tail?.agent;
+        if (!agent || agent.archivedAt || !isAntigravityProvider(agent.provider)) return;
+        const turnId = agent.activeTurn?.turnId ??
+          tail.entries.filter((e) => e.turnId).at(-1)?.turnId;
+        if (!turnId) return;
+        const seqEnd = tail.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0);
+        const bridge = broker.snapshot().find((b) => b.agentId === event.agentId);
+        await engine.recordQuotaStop({
+          agentId: event.agentId,
+          turnId,
+          origin: event.kind === "error" ? "quota-error" : "quota-notice",
+          nativeIds: bridge?.sessionIds.length ? bridge.sessionIds : [event.sessionId],
+          failedEmail: event.email ?? bridge?.email ?? activeEmail ?? undefined,
+          modelId: agent.model ?? undefined,
+          timelineSeqEnd: seqEnd,
+          lastUserMessageAt: agent.lastUserMessageAt ?? undefined,
+        });
+        forceActivePoll = true;
+        activePollRequiredAfter = Math.max(activePollRequiredAfter, Date.now() - 1_000);
+        wakeTick();
+      })().catch(() => undefined);
+    },
+  });
+
+  async function recordElectionAudit(
+    decision: ElectionDecision,
+    currentAccountId: string,
+    currentQuota: NormalizedAccountQuota | undefined,
+    triggerSource: ElectionAuditEntry["triggerSource"],
+    excludedAccountIds?: readonly string[],
+  ): Promise<void> {
+    if (decision.pressure !== "exhausted" && decision.action !== "switch") return;
+    const now = Date.now();
+    const prevAudit = stateStore.current.recentElections.at(-1);
+    const duplicateWaitAudit = Boolean(
+      decision.action === "wait" &&
+      prevAudit &&
+      prevAudit.currentAccountId === currentAccountId &&
+      prevAudit.action === decision.action &&
+      prevAudit.reasonCode === decision.reasonCode &&
+      prevAudit.targetAccountId === decision.targetAccountId &&
+      now - prevAudit.at < 5 * 60_000,
+    );
+    if (duplicateWaitAudit) return;
+    const currentSnapshot = summarizeCurrentQuota(currentQuota, decision.requiredGroups);
+    await stateStore.update((draft) => {
+      draft.recentElections.push({
+        at: Date.now(),
+        currentAccountId,
+        pressure: decision.pressure,
+        action: decision.action,
+        targetAccountId: decision.targetAccountId,
+        ...(decision.requiredGroups.length ? { requiredGroups: [...decision.requiredGroups] } : {}),
+        ...(triggerSource ? { triggerSource } : {}),
+        ...(currentSnapshot ? { currentAccountQuota: currentSnapshot } : {}),
+        ...(excludedAccountIds?.length ? { excludedAccountIds: [...excludedAccountIds] } : {}),
+        reasonCode: decision.reasonCode,
+        reasonText: decision.reasonText,
+        candidates: decision.audits.map((a) => ({
+          accountId: a.accountId,
+          source: a.source,
+          eligible: a.eligible,
+          reason: a.reason,
+          shortResetAt: a.shortResetAt,
+          weeklyResetAt: a.weeklyResetAt,
+          shortRemaining: a.shortRemaining,
+          weeklyRemaining: a.weeklyRemaining,
+        })),
+      });
+    });
+  }
+
+  function startBackgroundStandbyPrefetch(excludeAccountId: string): void {
+    if (disposed || standbyPrefetchPromise) return;
+    lastCandidateSampleAt = Date.now();
+    const task = quotaStore.sampleCandidatesForElection(excludeAccountId, 25_000)
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (standbyPrefetchPromise === task) standbyPrefetchPromise = null;
+        lastCandidateSampleAt = Date.now();
+        notifySubscribers();
+        if (!disposed && stateStore.current.autoSwitchEnabled &&
+            (lastDecision?.pressure === "low" || lastDecision?.pressure === "exhausted")) {
+          wakeTick();
+        }
+      });
+    standbyPrefetchPromise = task;
+  }
+
+  async function checkTargetFreshForSwitch(
+    accountId: string,
+    requiredGroups?: readonly string[],
+    options?: { softSwitch?: boolean },
+  ): Promise<boolean> {
+    const cached = quotaStore.getQuota(accountId);
+    const q = cached && Date.now() - cached.fetchedAt <= 60_000
+      ? cached
+      : await quotaStore.fetchAccountQuota(accountId, TARGET_FRESH_FETCH_TIMEOUT_MS, { retries: 1, retryDelaysMs: [1_000] }).catch(() => cached);
+    if (!q || q.forbidden || q.restricted) return false;
+    const now = Date.now();
+    const groupsToCheck = requiredGroups?.length ? requiredGroups : q.groups.map((g) => g.groupId);
+    const min5h = options?.softSwitch ? IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H : 0;
+    const minWeekly = options?.softSwitch ? IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY : 0;
+    return groupsToCheck.length > 0 && groupsToCheck.every((gid) => {
+      const g = q.groups.find((x) => x.groupId === gid);
+      if (!g || !isWindowUsable(g.w5h, now, ACTIVE_FRESH_MAX_AGE_MS) || !isWindowUsable(g.weekly, now, ACTIVE_FRESH_MAX_AGE_MS)) {
+        return false;
+      }
+      return options?.softSwitch
+        ? g.w5h.remaining >= min5h && g.weekly.remaining >= minWeekly
+        : g.w5h.remaining > 0 && g.weekly.remaining > 0;
+    });
+  }
+
+  const engine = new SwitchEngine({
+    state: stateStore,
+    readCurrentEmail: async (force = false) => {
+      activeEmail = await wincred.readEmail({ force });
+      return activeEmail;
+    },
+    writeAccountCredential: (accountId) => wincred.writeAccount(backend.accountJsonPath(accountId), accountId),
+    listAgyPids: () => wincred.listAgyPids(),
+    isManagedLaunch: async () => paseoClient.isManagedCommand(await paseoClient.getProviderCommand()),
+    bridges: () => broker.snapshot(),
+    setGate: (blocked) => broker.setGate(blocked),
+    closeBridges: (timeoutMs) => broker.closeAll(timeoutMs),
+    listSessions: (api) => paseoClient.listAntigravitySessions(api),
+    fetchAgent: (id) => paseoClient.fetchAgent(id),
+    fetchTailTimeline: (id) => paseoClient.fetchTailTimeline(id),
+    cancelAgent: (id) => paseoClient.cancelAgent(id),
+    reloadAgent: (id, api) => paseoClient.reloadAgent(id, api),
+    sendResumeMessage: (agentId, messageId, text) => paseoClient.sendResumeMessage(agentId, messageId, text),
+    getAccountByEmail: (email) => {
+      const acct = quotaStore.findAccountByEmail(email);
+      return acct ? { id: acct.id, email: acct.email, needsAuth: acct.disabled } : undefined;
+    },
+    fetchFreshQuota: (accountId) => quotaStore.fetchAccountQuota(accountId, 45_000),
+    getCachedQuota: (accountId) => quotaStore.getQuota(accountId),
+    isTargetFreshForSwitch: (accountId, requiredGroups, options) =>
+      checkTargetFreshForSwitch(accountId, requiredGroups, options),
+    electFallbackTarget: async ({ priorAccountId, excludedAccountIds, requiredGroups }) => {
+      await quotaStore.syncAccounts().catch(() => undefined);
+      const excludeBaseId = priorAccountId ?? "__none__";
+      const skipSet = new Set(excludedAccountIds);
+
+      const now = Date.now();
+      let modelIds: string[];
+      if (requiredGroups?.length) {
+        modelIds = modelIdsFromGroups(requiredGroups);
+      } else {
+        const liveSessions = await paseoClient.listAntigravitySessions().catch(() => sessionsCache);
+        const activeSessions = liveSessions.filter((s) => !s.archived && s.status !== "closed");
+        const running = activeSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
+        const demandSessions = running.length > 0 ? running : activeSessions;
+        modelIds = demandSessions.flatMap((s) => (s.modelId ? [s.modelId] : []));
+      }
+      if (!modelIds.length) modelIds.push("gemini-4-neon");
+
+      const realPriorQuota = priorAccountId ? quotaStore.getQuota(priorAccountId) : undefined;
+      const buildSyntheticPriorQuota = (ts: number, candidatesList: readonly StandbySample[]): NormalizedAccountQuota => {
+        const anyPro = Boolean(realPriorQuota?.isPro || candidatesList.some((c) => c.quota?.isPro));
+        return {
+          fetchedAt: ts,
+          tier: realPriorQuota?.tier ?? (anyPro ? "PRO" : null),
+          isPro: anyPro,
+          forbidden: false,
+          restricted: false,
+          modelNames: new Set(),
+          groups: [
+            {
+              groupId: "gemini",
+              name: "Gemini Models",
+              w5h: { remaining: 0, resetAt: ts + 60_000, observedAt: ts },
+              weekly: { remaining: 0, resetAt: ts + 60_000, observedAt: ts },
+            },
+            {
+              groupId: "claude-gpt",
+              name: "Claude and GPT models",
+              w5h: { remaining: 0, resetAt: ts + 60_000, observedAt: ts },
+              weekly: { remaining: 0, resetAt: ts + 60_000, observedAt: ts },
+            },
+          ],
+        };
+      };
+      const priorAuditQuota = realPriorQuota && !realPriorQuota.forbidden && !realPriorQuota.restricted
+        ? realPriorQuota
+        : undefined;
+
+      const cachedCandidates = cachedStandbySamples(excludeBaseId).map((c): StandbySample =>
+        skipSet.has(c.accountId)
+          ? { accountId: c.accountId, email: c.email, source: "skipped", skipReason: "excluded-target-failed" }
+          : c,
+      );
+      const cachedDecision = electAccount({
+        now,
+        currentAccountId: excludeBaseId,
+        currentQuota: buildSyntheticPriorQuota(now, cachedCandidates),
+        requiredModelIds: modelIds,
+        candidates: cachedCandidates,
+        cooldown: stateStore.current.cooldown,
+        lastUsedAt: stateStore.current.lastUsedAt,
+        excludedAccountIds,
+        forceZeroSwitch: true,
+      });
+
+      let decision = cachedDecision;
+      if (!canUseFastPathSwitch(cachedDecision, cachedCandidates, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
+        const candidates = await quotaStore.sampleCandidatesForElection(excludeBaseId, 25_000, skipSet);
+        const sampleNow = Date.now();
+        lastCandidateSampleAt = sampleNow;
+        decision = electAccount({
+          now: sampleNow,
+          currentAccountId: excludeBaseId,
+          currentQuota: buildSyntheticPriorQuota(sampleNow, candidates),
+          requiredModelIds: modelIds,
+          candidates,
+          cooldown: stateStore.current.cooldown,
+          lastUsedAt: stateStore.current.lastUsedAt,
+          excludedAccountIds,
+          forceZeroSwitch: true,
+        });
+      }
+
+      await recordElectionAudit(decision, excludeBaseId, priorAuditQuota, "target-fallback", excludedAccountIds);
+      if (decision.action !== "switch" || !decision.targetAccountId) return null;
+      const target = quotaStore.getAccount(decision.targetAccountId);
+      if (!target || target.disabled) return null;
+      return {
+        accountId: target.id,
+        email: target.email,
+        requiredGroups: decision.requiredGroups,
+      };
+    },
+    onChanged: notifySubscribers,
+  });
+
+  let hooksRegistered = false;
+  function registerHooks() {
+    if (hooksRegistered) return;
+    hooksRegistered = true;
+    server.addHook("agent.open.before", async ({ request }) => {
+      if (!isAntigravityProvider(request.provider)) return;
+      return { ...request, env: { ...request.env, AGY_ACCOUNT_MANAGER_AGENT_ID: request.agentId } };
+    });
+    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
+      if (disposed || !runtimeManaged || !isAntigravityProvider(agent.provider) || !turnId) return;
+      await engine.settleTurnOutcome(agent.id, turnId, outcome.kind);
+      resetSoftSwitchCooldown();
+      if (outcome.kind === "failed" && isExplicitQuotaFailure(outcome.error)) {
+        const tail = await paseoClient.fetchTailTimeline(agent.id).catch(() => null);
+        const seqEnd = tail?.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0) ?? 0;
+        const bridge = broker.snapshot().find((b) => b.agentId === agent.id);
+        await engine.recordQuotaStop({
+          agentId: agent.id,
+          turnId,
+          origin: "quota-error",
+          nativeIds: bridge?.sessionIds ?? [],
+          failedEmail: bridge?.email ?? activeEmail ?? undefined,
+          modelId: tail?.agent?.model ?? undefined,
+          timelineSeqEnd: seqEnd,
+          lastUserMessageAt: tail?.agent?.lastUserMessageAt ?? undefined,
+        });
+        forceActivePoll = true;
+        activePollRequiredAfter = Math.max(activePollRequiredAfter, Date.now() - 1_000);
+        wakeTick();
+      } else if (stateStore.current.autoSwitchEnabled && !exclusive && !authorization && !engine.inFlight) {
+        const activeAcct = quotaStore.findAccountByEmail(activeEmail);
+        if (activeAcct && !activeAcct.disabled) {
+          const q = quotaStore.getQuota(activeAcct.id);
+          const now = Date.now();
+          const needsPostTurnCheck = !q ||
+            now - q.fetchedAt >= 30_000 ||
+            q.groups.some((g) =>
+              (g.w5h?.remaining ?? 1) <= POST_TURN_CHECK_THRESHOLD ||
+              (g.weekly?.remaining ?? 1) <= POST_TURN_CHECK_THRESHOLD,
+            );
+          if (needsPostTurnCheck) {
+            forceActivePoll = true;
+            activePollRequiredAfter = Math.max(activePollRequiredAfter, now - 1_000);
+            wakeTick();
+          }
+        }
+      }
+    });
+  }
+
+  const initialized = (async () => {
+    try {
+      if (process.platform !== "win32") {
+        hostProblem = "antigravity-accounts 仅支持 Windows 主机。";
+        return;
+      }
+      await broker.start();
+      await engine.initialize();
+      runtimeManaged = paseoClient.isManagedCommand(await paseoClient.getProviderCommand());
+      if (runtimeManaged) {
+        await paseoClient.reconcileManagedProviders().catch((err) => {
+          console.error("[antigravity-accounts] startup reconcileManagedProviders failed:", err instanceof Error ? err.message : String(err));
+        });
+        registerHooks();
+      }
+      activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
+        console.error("[antigravity-accounts] startup readEmail failed:", err instanceof Error ? err.message : String(err));
+        return null;
+      });
+      await quotaStore.syncAccounts().catch((err) => {
+        console.error("[antigravity-accounts] startup syncAccounts failed:", err instanceof Error ? err.message : String(err));
+      });
+      lastSyncedAccountsAt = Date.now();
+      sessionsCache = await paseoClient.listAntigravitySessions().catch(() => []);
+    } catch (error) {
+      hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
+    }
+  })();
+
+  function wakeTick() {
+    if (disposed) return;
+    if (tickRunning) { wakeRequested = true; return; }
+    if (tickTimer) { clearTimeout(tickTimer); tickTimer = undefined; }
+    tickTimer = setTimeout(() => { void runTick(); }, 50);
+  }
+
+  async function runTick() {
+    if (disposed || tickRunning) return;
+    tickRunning = true;
+    wakeRequested = false;
+    let nextDelay = TICK_NORMAL_MS;
+    try {
+      await initialized;
+      if (disposed || hostProblem) return;
+
+      const now = Date.now();
+      if (!quotaStore.accounts().length || now - lastSyncedAccountsAt >= 60_000) {
+        await quotaStore.syncAccounts().catch(() => undefined);
+        lastSyncedAccountsAt = now;
+      }
+
+      if (!exclusive && !authorization && !engine.inFlight) {
+        if (runtimeManaged) {
+          await paseoClient.reconcileManagedProviders().catch(() => undefined);
+          await engine.maybeAutoRecover().catch(() => undefined);
+        }
+        activeEmail = await wincred.readEmail({ force: false }).catch((err) => {
+          console.error("[antigravity-accounts] tick readEmail failed:", err instanceof Error ? err.message : String(err));
+          return activeEmail;
+        });
+        sessionsCache = await paseoClient.listAntigravitySessions().catch(() => sessionsCache);
+        if (stateStore.current.pendingResumes.some((r) => r.dispatchState === "needs-user-check")) {
+          await engine.pruneStaleResumes().catch(() => undefined);
+        }
+      }
+
+      const liveSessions = sessionsCache.filter((s) => !s.archived && s.status !== "closed");
+      const runningSessions = liveSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
+      const hasActiveResumes = stateStore.current.pendingResumes.some((r) => r.dispatchState !== "needs-user-check");
+      const refreshInterval =
+        runningSessions.length > 0 || hasActiveResumes ? SCHEDULED_REFRESH_MS
+        : liveSessions.length > 0 ? IDLE_SESSIONS_REFRESH_MS
+        : IDLE_SCHEDULED_REFRESH_MS;
+
+      if (!exclusive && !authorization && !engine.inFlight) {
+        const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
+        if (now - quotaStore.lastRefreshAllAt() >= refreshInterval) {
+          scheduledRecoveryAt = 0;
+          void quotaStore.refreshAll("scheduled", undefined, priorityId)?.then(notifySubscribers).catch(() => undefined);
+        } else {
+          const transientIds = quotaStore.lastTransientFailureIds();
+          if (transientIds.length > 0 && quotaStore.lastRefreshAllAt() > scheduledRecoveryAttemptedForRefreshAt) {
+            if (scheduledRecoveryAt === 0) {
+              scheduledRecoveryAt = now + 60_000;
+            }
+            if (now >= scheduledRecoveryAt) {
+              scheduledRecoveryAttemptedForRefreshAt = quotaStore.lastRefreshAllAt();
+              scheduledRecoveryAt = 0;
+              void quotaStore.refreshAll("scheduled", [...transientIds], priorityId)?.then(notifySubscribers).catch(() => undefined);
+            }
+          }
+        }
+      }
+
+      if (!exclusive && !authorization && !engine.inFlight) {
+        const activeAccount = quotaStore.findAccountByEmail(activeEmail);
+        if (lastDecisionAccountId !== null && activeAccount?.id !== lastDecisionAccountId) {
+          clearDecision(true);
+        } else if (liveSessions.length === 0 && !hasActiveResumes) {
+          clearDecision();
+        }
+        if (autoSwitchBackoffAccountId !== null && activeAccount?.id !== autoSwitchBackoffAccountId) {
+          resetAutoSwitchBackoff();
+          resetSoftSwitchCooldown();
+        }
+        const shouldMonitorActive = stateStore.current.autoSwitchEnabled || liveSessions.length > 0 || hasActiveResumes;
+
+        if (runtimeManaged && activeAccount && !activeAccount.disabled && (shouldMonitorActive || forceActivePoll)) {
+          const lowPressureRunning =
+            lastDecision?.pressure === "low" &&
+            lastDecisionAccountId === activeAccount.id &&
+            runningSessions.length > 0;
+          const activeQuota = quotaStore.getQuota(activeAccount.id);
+          if (activeAccount.id !== lastActivePollAccountId) {
+            activePollFailStreak = 0;
+            activePollRetryAt = 0;
+            resetSoftSwitchCooldown();
+          }
+          const hasPendingQuotaStop = stateStore.current.pendingResumes.some(
+            (r) => r.origin !== "switch" && r.dispatchState !== "needs-user-check" && sameEmail(r.failedEmail, activeEmail),
+          );
+          const hasFastUnconfirmedNotice = stateStore.current.pendingResumes.some(
+            (r) =>
+              r.origin === "quota-notice" &&
+              !r.confirmed &&
+              now - r.createdAt <= UNCONFIRMED_NOTICE_FAST_WINDOW_MS &&
+              sameEmail(r.failedEmail ?? activeEmail, activeEmail),
+          );
+          const activePollInterval =
+            hasFastUnconfirmedNotice ? UNCONFIRMED_NOTICE_POLL_MS
+            : lowPressureRunning ? TICK_PRESSURE_MS
+            : runningSessions.length > 0 || hasActiveResumes ? TICK_NORMAL_MS
+            : liveSessions.length > 0 ? ACTIVE_POLL_IDLE_SESSIONS_MS
+            : ACTIVE_POLL_NO_SESSIONS_MS;
+          const lastFreshOrPollAt = activeAccount.id === lastActivePollAccountId
+            ? Math.max(lastActivePollAt, activeQuota?.fetchedAt ?? 0)
+            : 0;
+          const freshLimit = hasPendingQuotaStop ? 5_000 : ACTIVE_FRESH_MAX_AGE_MS;
+          const pollRequiredAfter = activePollRequiredAfter;
+          const staleForDemand = forceActivePoll && (
+            pollRequiredAfter > 0
+              ? (!activeQuota || lastFreshOrPollAt < pollRequiredAfter)
+              : (!activeQuota || now - activeQuota.fetchedAt > freshLimit)
+          );
+          const dueForPoll = staleForDemand || activeAccount.id !== lastActivePollAccountId ||
+            (activePollRetryAt > 0 ? now >= activePollRetryAt : now - lastFreshOrPollAt >= activePollInterval);
+          if (dueForPoll) {
+            const fetched = await quotaStore.fetchAccountQuota(activeAccount.id, 45_000)
+              .then(() => true)
+              .catch(() => false);
+            lastActivePollAccountId = activeAccount.id;
+            if (fetched) {
+              lastActivePollAt = Date.now();
+              activePollFailStreak = 0;
+              activePollRetryAt = 0;
+            } else {
+              activePollFailStreak = Math.min(6, activePollFailStreak + 1);
+              activePollRetryAt = Date.now() + Math.min(180_000, activePollFailStreak * 30_000);
+            }
+          }
+          if (activePollRequiredAfter <= pollRequiredAfter) {
+            forceActivePoll = false;
+            activePollRequiredAfter = 0;
+          }
+          await engine.reconcileQuotaNotices(activeEmail).catch(() => undefined);
+          await engine.processResumes().catch(() => undefined);
+
+          const stillFastUnconfirmedNotice = stateStore.current.pendingResumes.some(
+            (r) =>
+              r.origin === "quota-notice" &&
+              !r.confirmed &&
+              Date.now() - r.createdAt <= UNCONFIRMED_NOTICE_FAST_WINDOW_MS &&
+              sameEmail(r.failedEmail ?? activeEmail, activeEmail),
+          );
+          if (stillFastUnconfirmedNotice) {
+            nextDelay = Math.min(nextDelay, UNCONFIRMED_NOTICE_POLL_MS);
+          }
+
+          if (stateStore.current.autoSwitchEnabled && !engine.inFlight && (liveSessions.length > 0 || hasActiveResumes) &&
+              (!engine.transaction || ["ready", "canceled"].includes(engine.transaction.phase))) {
+            if (Date.now() < autoSwitchBackoffUntil) {
+              nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
+            } else {
+              const decision = await evaluateAutoSwitch(activeAccount.id, liveSessions);
+              lastDecision = decision;
+              lastDecisionAccountId = decision ? activeAccount.id : null;
+              if ((decision?.pressure === "low" && runningSessions.length > 0) || decision?.action === "switch") {
+                nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
+              }
+              if (decision?.action === "switch" && decision.targetAccountId) {
+                const target = quotaStore.getAccount(decision.targetAccountId);
+                if (target && !target.disabled) {
+                  const isSoftSwitch = decision.switchMode === "idle-soft";
+                  let softAbortBeforeLock = false;
+                  if (isSoftSwitch) {
+                    const freshOk = await checkTargetFreshForSwitch(target.id, decision.requiredGroups, { softSwitch: true }).catch(() => false);
+                    if (!freshOk) {
+                      bumpSoftSwitchCooldown();
+                      clearDecision();
+                      startBackgroundStandbyPrefetch(activeAccount.id);
+                      nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
+                      softAbortBeforeLock = true;
+                    } else {
+                      const latestSessions = await paseoClient.listAntigravitySessions().catch(() => null);
+                      if (latestSessions) sessionsCache = latestSessions;
+                      const stillIdle = Boolean(
+                        latestSessions &&
+                        !latestSessions.some((s) => !s.archived && (s.status === "running" || s.status === "waiting_permission")) &&
+                        !broker.snapshot().some((b) => b.busy) &&
+                        !stateStore.current.pendingResumes.some((r) => r.dispatchState !== "needs-user-check"),
+                      );
+                      if (!stillIdle) {
+                        clearDecision();
+                        nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
+                        softAbortBeforeLock = true;
+                      }
+                    }
+                  }
+
+                  if (!softAbortBeforeLock) {
+                    const latestActiveAccount = quotaStore.findAccountByEmail(activeEmail);
+                    const latestTarget = quotaStore.getAccount(target.id);
+                    const canCommitAutoSwitch =
+                      !disposed &&
+                      !exclusive &&
+                      !authorization &&
+                      !engine.inFlight &&
+                      stateStore.current.autoSwitchEnabled &&
+                      (!engine.transaction || ["ready", "canceled"].includes(engine.transaction.phase)) &&
+                      latestActiveAccount?.id === activeAccount.id &&
+                      Boolean(latestTarget && !latestTarget.disabled);
+
+                    if (canCommitAutoSwitch) {
+                      const priorActiveQuota = quotaStore.getQuota(activeAccount.id);
+                      exclusive = true;
+                      let switchSucceeded = false;
+                      let settledPhase: string | undefined;
+                      let switchDetail = "";
+                      try {
+                        await engine.startSwitch({
+                          accountId: target.id,
+                          targetEmail: target.email,
+                          auto: true,
+                          allowInterrupt: !isSoftSwitch,
+                          softSwitch: isSoftSwitch,
+                          requiredGroups: decision.requiredGroups,
+                        });
+                        const settled = await engine.waitSettled();
+                        settledPhase = settled?.phase;
+                        switchSucceeded = settledPhase === "ready";
+                        switchDetail = settled?.detail ?? "";
+                        if (isSoftSwitch && settledPhase !== undefined && settledPhase !== "canceled" && !(settled?.excludedAccountIds?.length)) {
+                          await recordElectionAudit(decision, activeAccount.id, priorActiveQuota, "idle-low");
+                        }
+                      } catch (err) {
+                        switchDetail = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : "";
+                      } finally {
+                        exclusive = false;
+                        clearDecision(switchSucceeded);
+                        if (switchSucceeded) {
+                          resetAutoSwitchBackoff();
+                          resetSoftSwitchCooldown();
+                          nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
+                        } else if (isSoftSwitch && settledPhase === "canceled") {
+                          bumpSoftSwitchCooldown();
+                          nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
+                        } else if (settledPhase === "recovery") {
+                          resetAutoSwitchBackoff();
+                          lastAutoSwitchError = switchDetail || "切号未完成，正在自动重试或重新选号。";
+                          nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
+                        } else {
+                          autoSwitchFailStreak++;
+                          autoSwitchBackoffUntil = Date.now() + Math.min(180_000, autoSwitchFailStreak * 60_000);
+                          autoSwitchBackoffAccountId = activeAccount.id;
+                          lastAutoSwitchError = switchDetail || "自动切换暂未完成，稍后将自动重试。";
+                          nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          forceActivePoll = false;
+          activePollRequiredAfter = 0;
+        }
+      }
+      if (engine.transaction?.phase === "recovery") {
+        nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
+      }
+      notifySubscribers();
+    } finally {
+      tickRunning = false;
+      if (!disposed) {
+        tickTimer = setTimeout(() => { void runTick(); }, wakeRequested ? 250 : nextDelay);
+      }
+    }
+  }
+
+  async function evaluateAutoSwitch(
+    currentAccountId: string,
+    liveSessions: readonly Awaited<ReturnType<PaseoLocalClient["listAntigravitySessions"]>>[number][],
+  ): Promise<ElectionDecision | null> {
+    const now = Date.now();
+    const state = stateStore.current;
+    const confirmedQuotaStops = state.pendingResumes.filter(
+      (r) => r.confirmed && r.origin !== "switch" && sameEmail(r.failedEmail, activeEmail),
+    );
+    const activeRunningSessions = liveSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
+    const demandSessions = activeRunningSessions.length > 0 || confirmedQuotaStops.length > 0
+      ? activeRunningSessions
+      : liveSessions;
+    const modelIds = [
+      ...demandSessions.flatMap((s) => (s.modelId ? [s.modelId] : [])),
+      ...confirmedQuotaStops.flatMap((r) => (r.modelId ? [r.modelId] : [])),
+    ];
+    if (!modelIds.length) return null;
+
+    const triggerSource: ElectionAuditEntry["triggerSource"] =
+      confirmedQuotaStops.some((r) => r.origin === "quota-error") ? "quota-error"
+      : confirmedQuotaStops.length > 0 ? "quota-notice"
+      : "quota-zero";
+
+    const idleSoftSwitchEligible =
+      liveSessions.length > 0 &&
+      activeRunningSessions.length === 0 &&
+      !broker.snapshot().some((b) => b.busy) &&
+      !state.pendingResumes.some((r) => r.dispatchState !== "needs-user-check") &&
+      now >= softSwitchCooldownUntil;
+
+    const currentQuota = quotaStore.getQuota(currentAccountId);
+    const preCheck = electAccount({
+      now,
+      currentAccountId,
+      currentQuota,
+      requiredModelIds: modelIds,
+      candidates: [],
+      cooldown: state.cooldown,
+      lastUsedAt: state.lastUsedAt,
+      forceZeroSwitch: confirmedQuotaStops.length > 0,
+      idleSoftSwitchEligible,
+    });
+    if (preCheck.pressure === "ok" || preCheck.reasonCode === "cooldown" || preCheck.reasonCode === "current-state-unverified") {
+      return preCheck;
+    }
+
+    const cached = cachedStandbySamples(currentAccountId);
+
+    if (preCheck.pressure === "low") {
+      const cachedDecision = electAccount({
+        now,
+        currentAccountId,
+        currentQuota,
+        requiredModelIds: modelIds,
+        candidates: cached,
+        cooldown: state.cooldown,
+        lastUsedAt: state.lastUsedAt,
+        forceZeroSwitch: false,
+        idleSoftSwitchEligible,
+      });
+      if (cachedDecision.action === "switch") {
+        if (canUseFastPathSwitch(cachedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
+          return cachedDecision;
+        }
+        if (now - lastCandidateSampleAt >= LOW_PREFETCH_SAMPLE_COOLDOWN_MS) {
+          startBackgroundStandbyPrefetch(currentAccountId);
+        }
+        return {
+          ...cachedDecision,
+          action: "keep",
+          switchMode: undefined,
+          targetAccountId: undefined,
+          standbyAccountId: undefined,
+          reasonCode: "prefetch-only",
+          reasonText: "正在后台刷新备用账号额度，待就绪后静默预切换。",
+        };
+      }
+      if (now - lastCandidateSampleAt >= LOW_PREFETCH_SAMPLE_COOLDOWN_MS) {
+        startBackgroundStandbyPrefetch(currentAccountId);
+      }
+      return cachedDecision;
+    }
+
+    const fastExhaustedDecision = electAccount({
+      now,
+      currentAccountId,
+      currentQuota,
+      requiredModelIds: modelIds,
+      candidates: cached,
+      cooldown: state.cooldown,
+      lastUsedAt: state.lastUsedAt,
+      forceZeroSwitch: confirmedQuotaStops.length > 0,
+    });
+    if (canUseFastPathSwitch(fastExhaustedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
+      await recordElectionAudit(fastExhaustedDecision, currentAccountId, currentQuota, triggerSource);
+      return fastExhaustedDecision;
+    }
+
+    const sameAccountPrev = lastDecisionAccountId === currentAccountId ? lastDecision : null;
+    const recoveryPassed = Boolean(sameAccountPrev?.nextRecoveryAt && now >= sameAccountPrev.nextRecoveryAt);
+    const skipLiveSampleForWait = preCheck.pressure === "exhausted" &&
+      sameAccountPrev?.reasonCode === "no-eligible-account" &&
+      !recoveryPassed &&
+      now - lastCandidateSampleAt < WAIT_RESAMPLE_COOLDOWN_MS;
+
+    let candidates: StandbySample[];
+    if (skipLiveSampleForWait) {
+      candidates = cached;
+    } else {
+      candidates = await quotaStore.sampleCandidatesForElection(currentAccountId, 25_000);
+      lastCandidateSampleAt = Date.now();
+    }
+
+    const latestCurrentQuota = quotaStore.getQuota(currentAccountId);
+    const decision = electAccount({
+      now: Date.now(),
+      currentAccountId,
+      currentQuota: latestCurrentQuota,
+      requiredModelIds: modelIds,
+      candidates,
+      cooldown: stateStore.current.cooldown,
+      lastUsedAt: stateStore.current.lastUsedAt,
+      forceZeroSwitch: confirmedQuotaStops.length > 0,
+    });
+
+    await recordElectionAudit(decision, currentAccountId, latestCurrentQuota, triggerSource);
+    return decision;
+  }
+
+  void initialized.then(() => { if (!disposed) void runTick(); });
+
+  async function buildSnapshot(refreshMeta = false): Promise<Snapshot> {
+    await initialized;
+    if (refreshMeta && !engine.inFlight) {
+      await Promise.allSettled([
+        wincred.readEmail({ force: false }).then((e) => { activeEmail = e; }),
+        quotaStore.syncAccounts(),
+        paseoClient.listAntigravitySessions().then((rows) => { sessionsCache = rows; }),
+      ]);
+    }
+    const state = stateStore.current;
+    const tx = state.transaction;
+    const bridges = broker.snapshot();
+    const bridgeByAgent = new Map(bridges.filter((b) => b.agentId).map((b) => [b.agentId!, b]));
+
+    const staleReceipt = tx?.phase === "ready" && !sameEmail(activeEmail, tx.targetEmail);
+    const silentSoftCancel = Boolean(tx?.softSwitch && tx.phase === "canceled");
+    const hideTxReceipt = staleReceipt || silentSoftCancel;
+    const externalLogin = runtimeManaged && !engine.inFlight && tx?.phase !== "recovery" &&
+      Boolean(activeEmail) && bridges.some((b) => b.ready && b.email && !sameEmail(b.email, activeEmail));
+
+    const phase = hostProblem ? "unavailable"
+      : authorization ? "authorizing"
+      : externalLogin ? "external-login"
+      : hideTxReceipt ? "idle"
+      : tx?.phase ?? "idle";
+
+    const message = hostProblem ||
+      (authorization ? "等待在 Google 完成授权。" : "") ||
+      (externalLogin ? "检测到桌面登录已变化，可重新选择目标账号以同步会话。" : "") ||
+      (!hideTxReceipt ? tx?.detail : "") ||
+      quotaStore.lastSyncError() ||
+      (runtimeManaged ? "本机 Antigravity 已接入。" : "请先完成本机接入，再切换账号。");
+
+    const activeMonitor = quotaStore.buildActiveMonitorView(activeEmail);
+    const autoEnabled = state.autoSwitchEnabled;
+    const cooling = Date.now() < state.cooldown.until;
+    const lastAudit = state.recentElections.at(-1);
+
+    const activeAccount = quotaStore.findAccountByEmail(activeEmail);
+    const activeLiveSessions = sessionsCache.filter((s) => !s.archived && s.status !== "closed");
+    const runningLiveSessions = activeLiveSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
+    const demandLiveSessions = runningLiveSessions.length > 0 ? runningLiveSessions : activeLiveSessions;
+    const liveModels = demandLiveSessions.filter((s) => s.modelId).map((s) => s.modelId!);
+    const liveSessionsCount = activeLiveSessions.length;
+    const hasPendingResumesForSnapshot = state.pendingResumes.some((r) => r.dispatchState !== "needs-user-check");
+    const decisionForActive =
+      lastDecision && activeAccount && lastDecisionAccountId === activeAccount.id && (liveSessionsCount > 0 || hasPendingResumesForSnapshot)
+        ? lastDecision
+        : null;
+    const autoBackingOff = autoEnabled && !engine.inFlight && Date.now() < autoSwitchBackoffUntil;
+
+    const autoRecovering = Boolean(autoEnabled && !engine.inFlight && tx?.phase === "recovery");
+    const autoStatus: NonNullable<Snapshot["quotaAutomation"]>["status"] =
+      !autoEnabled ? "off"
+      : engine.inFlight && tx?.auto ? "switching"
+      : autoRecovering ? "blocked"
+      : cooling && decisionForActive?.reasonCode === "cooldown" ? "cooldown"
+      : autoBackingOff ? "blocked"
+      : decisionForActive?.action === "wait" ? "blocked"
+      : decisionForActive?.action === "switch" ? "recommended"
+      : "watching";
+
+    const previewStandby = activeAccount && !(tx?.auto && engine.inFlight) && !decisionForActive?.standbyAccountId
+      ? previewStandbyCandidate({
+          now: Date.now(),
+          currentAccountId: activeAccount.id,
+          currentQuota: quotaStore.getQuota(activeAccount.id),
+          requiredModelIds: liveModels,
+          candidates: quotaStore.accounts()
+            .filter((a) => a.id !== activeAccount.id && !a.disabled)
+            .map((a) => ({ accountId: a.id, email: a.email, source: "cache" as const, quota: quotaStore.getQuota(a.id) })),
+          cooldown: state.cooldown,
+          lastUsedAt: state.lastUsedAt,
+        })
+      : undefined;
+
+    return {
+      epoch,
+      revision: ++revision,
+      activeEmail,
+      targetEmail: hideTxReceipt ? null : tx?.targetEmail ?? null,
+      phase,
+      message,
+      accounts: quotaStore.toUiAccounts(),
+      runtimeManaged,
+      ready: runtimeManaged && !hostProblem && !broker.isBlocked(),
+      switchAllowed: runtimeManaged && !hostProblem && !authorization && !engine.inFlight,
+      cancelAllowed: engine.canCancel,
+      operationId: authorization?.id ?? tx?.id ?? null,
+      quotaMonitor: activeMonitor,
+      quotaAutomation: {
+        enabled: autoEnabled,
+        status: autoStatus,
+        reason: autoRecovering
+          ? (tx?.detail || "切号未完成，正在自动重试或重新选号。")
+          : autoBackingOff
+          ? (lastAutoSwitchError || "自动切换暂未完成，稍后将自动重试。")
+          : decisionForActive?.reasonText,
+        recommendedAccountId: tx?.auto && engine.inFlight ? tx.accountId : decisionForActive?.targetAccountId,
+        standbyAccountId: decisionForActive?.standbyAccountId ?? previewStandby?.accountId,
+        checkedAt: activeMonitor.checkedAt,
+        nextRecoveryAt: decisionForActive?.nextRecoveryAt
+          ? new Date(decisionForActive.nextRecoveryAt).toISOString()
+          : (autoStatus === "cooldown" && cooling ? new Date(state.cooldown.until).toISOString()
+            : autoBackingOff ? new Date(autoSwitchBackoffUntil).toISOString() : undefined),
+        lastAutoAt: state.cooldown.lastAutoSwitchAt ? new Date(state.cooldown.lastAutoSwitchAt).toISOString() : undefined,
+        lastElectionSummary: formatElectionSummary(lastAudit, quotaStore.accounts()),
+      },
+      quotaRefresh: quotaStore.refreshView(),
+      sessions: sessionsCache.filter((s) => !s.archived).map((s) => {
+        const b = bridgeByAgent.get(s.id);
+        const resume = state.pendingResumes.find((r) => r.agentId === s.id);
+        const outcome = tx?.outcomes[s.id];
+        const detailParts: string[] = [];
+        if (tx?.ids.includes(s.id)) {
+          if (b?.ready && sameEmail(b.email, activeEmail) && outcome?.verified) {
+            detailParts.push("已核对登录账号。");
+          } else if (outcome?.reason) {
+            detailParts.push(`恢复待核验（${outcome.reason}）。`);
+          }
+        }
+        if (resume) {
+          if (resume.dispatchState === "needs-user-check") detailParts.push(resume.lastError ?? "续跑待人工确认，可点击补发。");
+          else if (!resume.confirmed) detailParts.push("已记录限额提示，等待核实额度。");
+          else if (resume.dispatchState === "dispatched") detailParts.push("已发送续跑，正在确认回复。");
+          else detailParts.push("已记录中断，等待切号并核验后自动续跑。");
+        }
+        return {
+          id: s.id,
+          title: s.title,
+          phase: s.status,
+          accountEmail: b?.email ?? null,
+          ...(detailParts.length ? { detail: detailParts.join(" ") } : {}),
+          ...(resume?.dispatchState === "needs-user-check" ? { needsUserCheck: true } : {}),
+        };
+      }),
+    };
+  }
+
+  async function requireNoLiveAgy() {
+    const [rows, pids] = await Promise.all([
+      paseoClient.listAntigravitySessions(),
+      wincred.listAgyPids(),
+    ]);
+    if (rows.some((r) => !r.archived && r.status !== "closed") || pids.length > 0) {
+      throw new Error("请先关闭所有运行中的 Antigravity 会话后，再更改接管状态。");
+    }
+  }
+
+  async function activate(api: HostApi) {
+    if (hostProblem) throw new Error(hostProblem);
+    const original = await paseoClient.getProviderCommand();
+    if (runtimeManaged && paseoClient.isManagedCommand(original)) return;
+    await requireNoLiveAgy();
+    const next = await paseoClient.prepareManagedCommand(original);
+    await requireNoLiveAgy();
+    await paseoClient.patchProviderCommand(api, original, next);
+    runtimeManaged = true;
+    registerHooks();
+    broker.setGate(false);
+  }
+
+  async function deactivate(api: HostApi) {
+    const command = await paseoClient.getProviderCommand();
+    if (!paseoClient.isManagedCommand(command)) throw new Error("启动命令已改变，请先核对当前配置。");
+    await requireNoLiveAgy();
+    broker.setGate(true);
+    const original = command.slice(3);
+    if (!/[\\/]agy\.exe$/i.test(original[0] ?? "") || original[1] !== "acp") {
+      throw new Error("无法还原官方启动命令。");
+    }
+    await paseoClient.patchProviderCommand(api, command, original);
+    runtimeManaged = false;
+  }
+
+  function clearAuthorization() {
+    if (authorizationTimer) clearTimeout(authorizationTimer);
+    authorizationTimer = undefined;
+    authorization = null;
+  }
+
+  server.handle(getSnapshot, async () => {
+    await initialized;
+    const acct = quotaStore.findAccountByEmail(activeEmail);
+    if (runtimeManaged && acct && !acct.disabled && !exclusive && !authorization && !engine.inFlight) {
+      const q = quotaStore.getQuota(acct.id);
+      if (!q || Date.now() - q.fetchedAt > ACTIVE_FRESH_MAX_AGE_MS) {
+        forceActivePoll = true;
+        wakeTick();
+      }
+    }
+    return buildSnapshot(true);
+  });
+
+  server.handle(statusUpdates, (_, context) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pushing = false;
+    let queued = false;
+    const pushLoop = async () => {
+      if (pushing) {
+        queued = true;
+        return;
+      }
+      pushing = true;
+      try {
+        do {
+          queued = false;
+          if (context.signal.aborted || disposed) return;
+          try { await context.push(await buildSnapshot(false)); } catch { /* disconnected */ }
+        } while (queued && !context.signal.aborted && !disposed);
+      } finally {
+        pushing = false;
+        if (timer) { clearTimeout(timer); timer = undefined; }
+        if (!context.signal.aborted && !disposed) {
+          timer = setTimeout(() => { void pushLoop(); }, KEEP_ALIVE_PUSH_MS);
+        }
+      }
+    };
+    const trigger = () => {
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      void pushLoop();
+    };
+    pushSubscribers.add(trigger);
+    void pushLoop();
+    context.signal.addEventListener("abort", () => {
+      pushSubscribers.delete(trigger);
+      if (timer) { clearTimeout(timer); timer = undefined; }
+    }, { once: true });
+  });
+
+  server.handle(resumeQuotaTurns, async ({ agentIds, backfill }) => {
+    await initialized;
+    const checkedTurnByAgent = new Map<string, string>();
+    for (const id of agentIds) {
+      const existing = stateStore.current.pendingResumes.find((r) => r.agentId === id);
+      if (existing) checkedTurnByAgent.set(id, existing.turnId);
+    }
+    if (backfill?.length) {
+      for (const entry of backfill) {
+        if (!agentIds.includes(entry.id)) continue;
+        const tail = await paseoClient.fetchTailTimeline(entry.id).catch(() => null);
+        const agent = tail?.agent;
+        if (!agent || agent.archivedAt || !isAntigravityProvider(agent.provider) ||
+            agent.status !== "idle" || agent.activeTurn || agent.lastUserMessageAt !== entry.expectedLastUserAt) {
+          continue;
+        }
+        const turnId = tail.entries.filter((e) => e.turnId).at(-1)?.turnId ?? `snapshot:${entry.expectedLastUserAt}`;
+        checkedTurnByAgent.set(entry.id, turnId);
+        const seqEnd = tail.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0);
+        const bridge = broker.snapshot().find((b) => b.agentId === entry.id);
+        await stateStore.update((draft) => {
+          if (draft.pendingResumes.some((r) => r.agentId === entry.id && r.turnId === turnId)) return;
+          draft.pendingResumes.push({
+            agentId: entry.id,
+            turnId,
+            origin: "quota-error",
+            nativeIds: bridge?.sessionIds ?? [],
+            modelId: agent.model ?? undefined,
+            timelineSeqEnd: seqEnd,
+            lastUserMessageAt: entry.expectedLastUserAt,
+            createdAt: Date.now(),
+            confirmed: true,
+            dispatchState: "pending",
+            messageId: deterministicResumeMessageId(entry.id, turnId),
+          });
+        });
+      }
+    }
+    await engine.processResumes(agentIds);
+    const pending = stateStore.current.pendingResumes;
+    const sent = stateStore.current.sentKeys;
+    return {
+      sessions: agentIds.map((id) => {
+        const row = pending.find((r) => r.agentId === id);
+        if (row) {
+          return {
+            id,
+            state: (row.dispatchState === "dispatched" ? "reserved" : row.confirmed ? "pending" : "unconfirmed") as "pending" | "reserved" | "sent" | "unconfirmed",
+          };
+        }
+        const turnId = checkedTurnByAgent.get(id);
+        const wasSent = turnId ? sent.includes(resumeDedupKey(id, turnId)) : false;
+        return { id, state: (wasSent ? "sent" : "unconfirmed") as "pending" | "reserved" | "sent" | "unconfirmed" };
+      }),
+    };
+  });
+
+  server.handle(control, async (input, context) => {
+    await initialized;
+    if (input.action === "refresh") {
+      if (exclusive || authorization || engine.inFlight) throw new Error("请在当前操作完成后刷新额度。");
+      await quotaStore.syncAccounts().catch(() => undefined);
+      const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
+      const task = quotaStore.refreshAll("manual", input.accountId, priorityId);
+      if (!task) throw new Error("已有刷新操作正在进行。");
+      void task.then(notifySubscribers).catch(() => undefined);
+      return { snapshot: await buildSnapshot(false) };
+    }
+
+    if (input.action === "set-auto-switch") {
+      if (typeof input.enabled !== "boolean") throw new Error("请明确选择是否开启自动切换。");
+      if (input.enabled && (exclusive || !runtimeManaged || hostProblem || authorization || engine.inFlight)) {
+        throw new Error("请先完成接管或当前操作后再开启自动切换。");
+      }
+      await stateStore.update((draft) => { draft.autoSwitchEnabled = Boolean(input.enabled); });
+      resetAutoSwitchBackoff();
+      resetSoftSwitchCooldown();
+      if (!input.enabled) clearDecision(true);
+      notifySubscribers();
+      if (input.enabled) wakeTick();
+      return { snapshot: await buildSnapshot(false) };
+    }
+
+    if (input.action === "retry-resume") {
+      if (!input.agentId) throw new Error("缺少需要补发续跑的会话编号。");
+      await engine.retryNeedsUserCheck(input.agentId);
+      notifySubscribers();
+      return { snapshot: await buildSnapshot(false) };
+    }
+
+    // Cancel must work even while auto-switch holds `exclusive` waiting for active turns to drain.
+    if (input.action === "cancel") {
+      if (!await engine.cancelWaiting(input.operationId)) throw new Error("当前阶段已不能取消等待。");
+      notifySubscribers();
+      return { snapshot: await buildSnapshot(false) };
+    }
+
+    if (exclusive) throw new Error("已有账号管理操作正在运行。");
+    exclusive = true;
+    try {
+      let authorizationUrl: string | undefined;
+      let authorizationClaim: string | undefined;
+      const pickAccount = () => {
+        const acct = quotaStore.accounts().find((a) => a.id === input.accountId);
+        if (!acct) throw new Error("请刷新后选择一个已保存的账号。");
+        return acct;
+      };
+      const busy = Boolean(authorization || engine.inFlight || engine.transaction?.phase === "recovery");
+
+      if (input.action === "activate") {
+        if (busy) throw new Error("请先完成当前操作。");
+        await activate(context.paseo);
+      } else if (input.action === "deactivate") {
+        if (busy) throw new Error("请先完成当前操作。");
+        await deactivate(context.paseo);
+      } else if (input.action === "switch") {
+        if (authorization) throw new Error("请先完成账号授权。");
+        if (engine.inFlight) throw new Error("请先完成当前切换步骤。");
+        await quotaStore.syncAccounts();
+        const target = pickAccount();
+        if (target.disabled) throw new Error("请先重新授权该账号。");
+        clearDecision(true);
+        resetAutoSwitchBackoff();
+        resetSoftSwitchCooldown();
+        await engine.startSwitch({
+          id: input.operationId,
+          accountId: target.id,
+          targetEmail: target.email,
+          auto: false,
+          allowInterrupt: true,
+          api: context.paseo,
+        });
+      } else if (input.action === "retry") {
+        clearDecision(true);
+        resetAutoSwitchBackoff();
+        resetSoftSwitchCooldown();
+        await engine.retryRecovery(context.paseo);
+      } else if (input.action === "remove") {
+        if (busy) throw new Error("请先完成当前操作。");
+        const target = pickAccount();
+        const current = await wincred.readEmail({ force: true });
+        if (sameEmail(current, target.email) || broker.snapshot().some((b) => sameEmail(b.email, target.email))) {
+          throw new Error("不能移除当前正在使用或有运行会话的账号。");
+        }
+        quotaStore.invalidateAccount(target.id);
+        await backend.removeAccount(target.id);
+        await quotaStore.syncAccounts();
+      } else if (input.action === "authorize") {
+        if (busy) throw new Error("请先完成当前操作。");
+        const targetId = input.accountId ? pickAccount().id : undefined;
+        const auth = await backend.beginAuthorization();
+        authorization = {
+          id: input.operationId ?? randomUUID(),
+          claim: randomUUID(),
+          state: auth.state,
+          targetId,
+          expires: Date.now() + AUTH_LIFETIME_MS,
+          completing: false,
+        };
+        authorizationUrl = auth.url;
+        authorizationClaim = authorization.claim;
+        authorizationTimer = setTimeout(() => {
+          const pending = authorization;
+          if (!pending || pending.completing) return;
+          pending.completing = true;
+          void backend.cancelAuthorization().catch(() => undefined).finally(() => {
+            if (authorization === pending) clearAuthorization();
+          });
+        }, AUTH_LIFETIME_MS);
+      } else if (input.action === "submit-authorization" || input.action === "complete-authorization") {
+        const item = authorization;
+        if (!item || item.id !== input.operationId || item.claim !== input.authorizationClaim || item.expires < Date.now() || item.completing) {
+          throw new Error("这次授权已过期或由另一个客户端发起。");
+        }
+        if (input.action === "submit-authorization" && !input.code) throw new Error("请输入授权结果。");
+        item.completing = true;
+        let keepForRetry = false;
+        try {
+          const result = input.action === "submit-authorization"
+            ? await backend.submitAuthorizationCode(input.code!, item.state)
+            : await backend.completeAuthorization();
+          quotaStore.invalidateAccount(result.id);
+          await quotaStore.syncAccounts();
+          if (item.targetId && result.id !== item.targetId) {
+            throw new Error("Google 返回了另一个账号，原账号授权未更新。");
+          }
+        } catch (err) {
+          const retryable = err instanceof BackendError &&
+            (err.temporary || err.code === "TIMEOUT" || err.code === "UNKNOWN_RESULT");
+          if (retryable && backend.hasActiveAuthorization() && item.expires > Date.now() && authorization === item) {
+            keepForRetry = true;
+            item.completing = false;
+          }
+          throw err;
+        } finally {
+          if (!keepForRetry) {
+            clearAuthorization();
+            if (backend.hasActiveAuthorization()) {
+              await backend.cancelAuthorization().catch(() => undefined);
+            }
+          }
+        }
+      } else if (input.action === "cancel-authorization") {
+        const item = authorization;
+        if (item && input.operationId && (item.id !== input.operationId || (input.authorizationClaim && item.claim !== input.authorizationClaim))) {
+          throw new Error("这次授权已过期或由另一个客户端发起。");
+        }
+        try {
+          await backend.cancelAuthorization();
+        } finally {
+          clearAuthorization();
+        }
+      }
+
+      notifySubscribers();
+      const switching = input.action === "switch" || input.action === "retry";
+      return { snapshot: await buildSnapshot(!switching), authorizationUrl, authorizationClaim };
+    } catch (error) {
+      if (error instanceof BackendError) {
+        throw new Error(error.code === "UNKNOWN_RESULT" ? "账号服务未确认结果，请核对后重试。" : "本机账号服务请求未完成。");
+      }
+      throw error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) && !/[\\/:]|https?/i.test(error.message)
+        ? error
+        : new Error("操作未完成，请刷新状态后重试。");
+    } finally {
+      exclusive = false;
+    }
+  });
+
+  return async () => {
+    disposed = true;
+    if (tickTimer) clearTimeout(tickTimer);
+    if (notifyScheduled) clearTimeout(notifyScheduled);
+    clearAuthorization();
+    engine.dispose();
+    await Promise.all([
+      broker.dispose(),
+      backend.dispose(),
+      paseoClient.dispose(),
+    ]);
+  };
+}

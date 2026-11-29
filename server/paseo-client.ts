@@ -1,0 +1,440 @@
+import { execFile } from "node:child_process";
+import { access, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { createHostClient } from "@getpaseo/client/node";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { ensureStableBridgeFile } from "./runtime-paths.ts";
+
+const execFileAsync = promisify(execFile);
+
+export type HostApi = PluginHandlerContext["paseo"];
+export type DaemonHostClient = ReturnType<typeof createHostClient>;
+
+export interface ManagedSessionSummary {
+  id: string;
+  title: string;
+  status: string;
+  archived: boolean;
+  modelId?: string;
+}
+
+export interface AgentDetail {
+  id: string;
+  provider: string;
+  status: string;
+  model?: string | null;
+  archivedAt?: string | null;
+  lastUserMessageAt?: string | null;
+  activeTurn?: { turnId: string; startedAt?: string | null } | null;
+  pendingPermissions?: readonly unknown[];
+}
+
+export interface TimelineEntry {
+  turnId?: string | null;
+  seqEnd: number;
+  item: {
+    type: string;
+    clientMessageId?: string;
+    messageId?: string;
+    callId?: string;
+    name?: string;
+  };
+}
+
+export interface TimelineTail {
+  agent?: AgentDetail | null;
+  entries: readonly TimelineEntry[];
+}
+
+const PROVIDER_ID = "antigravity";
+const MANAGED_PROVIDER_IDS = ["antigravity", "antigravity-forms"] as const;
+
+export function isAntigravityProvider(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  return MANAGED_PROVIDER_IDS.some((id) => value === id || value.startsWith(`${id}/`));
+}
+
+function modelOf(provider: string, model: unknown): string | undefined {
+  if (typeof model === "string" && model.trim()) return model.trim();
+  for (const id of MANAGED_PROVIDER_IDS) {
+    if (provider.startsWith(`${id}/`)) return provider.slice(id.length + 1) || undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Checks whether any newer turn (initiated by human, subagent, or follow-up) appeared after `turnId`,
+ * or whether the user sent a newer message than `lastUserMessageAt`.
+ */
+export function hasNewActivityAfterTurn(
+  tail: TimelineTail,
+  turnId: string,
+  lastUserMessageAt?: string,
+): boolean {
+  const agent = tail.agent;
+  if (agent?.activeTurn?.turnId && agent.activeTurn.turnId !== turnId) return true;
+  if (lastUserMessageAt && agent?.lastUserMessageAt && agent.lastUserMessageAt !== lastUserMessageAt) {
+    return true;
+  }
+  const idx = tail.entries.findIndex((entry) => entry.turnId === turnId);
+  if (idx === -1) return false;
+  for (let i = idx + 1; i < tail.entries.length; i++) {
+    const entry = tail.entries[i]!;
+    if (entry.turnId && entry.turnId !== turnId) return true;
+  }
+  return false;
+}
+
+export function timelineHasMessageId(tail: TimelineTail, messageId: string): boolean {
+  const input = tail.entries.find((row) =>
+    (row.item.type === "user_message" && (row.item.clientMessageId === messageId || row.item.messageId === messageId)) ||
+    (row.item.type === "tool_call" && row.item.name === "agent_message" && row.item.callId === `paseo-agent-message:${messageId}`),
+  );
+  if (!input?.turnId) return false;
+  if (tail.agent?.activeTurn?.turnId === input.turnId) return true;
+  return tail.entries.some((row) =>
+    row.turnId === input.turnId &&
+    row.seqEnd > input.seqEnd &&
+    row.item.name !== "agent_message" &&
+    ["assistant_message", "reasoning", "tool_call", "turn_completed"].includes(row.item.type),
+  );
+}
+
+export interface LoadedHostConfig {
+  daemon?: { listen?: unknown };
+  plugins?: Record<string, { enabled?: unknown; path?: unknown }>;
+  agents?: {
+    providers?: Record<string, { command?: unknown }> & {
+      antigravity?: { command?: unknown };
+      "antigravity-forms"?: { command?: unknown };
+    };
+  };
+}
+
+export async function resolveDefaultAgyExecutable(options?: {
+  env?: NodeJS.ProcessEnv;
+  wherePaths?: readonly string[];
+}): Promise<string | null> {
+  const env = options?.env ?? process.env;
+  const candidates: string[] = [];
+
+  if (options?.wherePaths) {
+    candidates.push(...options.wherePaths);
+  } else if (process.platform === "win32") {
+    const systemRoot = env.SystemRoot || "C:\\Windows";
+    const whereExe = join(systemRoot, "System32", "where.exe");
+    try {
+      const { stdout } = await execFileAsync(whereExe, ["agy.exe"], { windowsHide: true, timeout: 4_000 });
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) candidates.push(trimmed);
+      }
+    } catch {
+      // Fall back to standard Antigravity install locations.
+    }
+  }
+
+  const localAppData = env.LOCALAPPDATA;
+  if (localAppData) {
+    candidates.push(join(localAppData, "Programs", "Antigravity", "resources", "app", "bin", "agy.exe"));
+    candidates.push(join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"));
+  }
+  const userHome = env.USERPROFILE || homedir();
+  if (userHome) {
+    candidates.push(join(userHome, ".local", "bin", "agy.exe"));
+    candidates.push(join(userHome, ".antigravity", "bin", "agy.exe"));
+  }
+  const programFiles = env.ProgramFiles;
+  if (programFiles) {
+    candidates.push(join(programFiles, "Antigravity", "resources", "app", "bin", "agy.exe"));
+  }
+
+  for (const cand of [...new Set(candidates)]) {
+    if (!isAbsolute(cand) || !/[\\/]agy\.exe$/i.test(cand)) continue;
+    try {
+      await access(cand);
+      return cand;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
+function asCommandArray(cmd: unknown): string[] | null {
+  return Array.isArray(cmd) && cmd.length > 0 && cmd.every((p) => typeof p === "string")
+    ? (cmd as string[])
+    : null;
+}
+
+function sameCommand(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Single persistent local daemon client replacing per-call PowerShell `paseo.cmd` spawns.
+ */
+export class PaseoLocalClient {
+  readonly home = process.env.PASEO_HOME || join(homedir(), ".paseo");
+  readonly dataDir = join(this.home, "plugin-data", "antigravity-accounts");
+  #client: DaemonHostClient | null = null;
+  #connecting: Promise<DaemonHostClient> | null = null;
+  #disposed = false;
+
+  async connect(): Promise<DaemonHostClient> {
+    if (this.#disposed) throw new Error("Paseo 客户端已释放。");
+    if (this.#client && this.#client.getConnectionState().status === "connected") {
+      return this.#client;
+    }
+    if (!this.#connecting) {
+      this.#connecting = this.#connectInternal().finally(() => {
+        this.#connecting = null;
+      });
+    }
+    return this.#connecting;
+  }
+
+  async dispose(): Promise<void> {
+    this.#disposed = true;
+    await this.#connecting?.catch(() => undefined);
+    const client = this.#client;
+    this.#client = null;
+    if (client) await client.close().catch(() => undefined);
+  }
+
+  async listAntigravitySessions(api?: HostApi): Promise<ManagedSessionSummary[]> {
+    if (api) {
+      const sessions: ManagedSessionSummary[] = [];
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const page = await api.agents.list({
+          filter: { includeArchived: false, includeBackground: true },
+          page: { limit: 100, cursor },
+          timeout: 3_000,
+        });
+        for (const { agent } of page.entries) {
+          if (isAntigravityProvider(agent.provider)) {
+            sessions.push({
+              id: agent.id,
+              title: agent.title ?? agent.id,
+              status: agent.status,
+              archived: Boolean(agent.archivedAt),
+              modelId: modelOf(agent.provider, agent.model),
+            });
+          }
+        }
+        cursor = page.pageInfo?.nextCursor ?? undefined;
+        if (cursor) {
+          if (seenCursors.has(cursor)) throw new Error("Paseo 会话分页异常。");
+          seenCursors.add(cursor);
+        }
+      } while (cursor);
+      return sessions;
+    }
+
+    const client = await this.connect();
+    const sessions: ManagedSessionSummary[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await client.fetchAgents({
+        filter: { includeArchived: false, includeBackground: true },
+        page: { limit: 100, cursor },
+        timeout: 4_000,
+      });
+      for (const { agent } of page.entries) {
+        if (isAntigravityProvider(agent.provider)) {
+          sessions.push({
+            id: agent.id,
+            title: agent.title ?? agent.id,
+            status: agent.status,
+            archived: Boolean(agent.archivedAt),
+            modelId: modelOf(agent.provider, agent.model),
+          });
+        }
+      }
+      cursor = page.pageInfo?.nextCursor ?? undefined;
+      if (cursor) {
+        if (seenCursors.has(cursor)) throw new Error("Paseo 会话分页异常。");
+        seenCursors.add(cursor);
+      }
+    } while (cursor);
+    return sessions;
+  }
+
+  async fetchAgent(agentId: string): Promise<AgentDetail | null> {
+    const client = await this.connect();
+    const res = await client.fetchAgent({ agentId, timeout: 3_000 });
+    return (res?.agent as AgentDetail | undefined) ?? null;
+  }
+
+  async fetchTailTimeline(agentId: string, limit = 24): Promise<TimelineTail> {
+    const client = await this.connect();
+    const page = await client.fetchAgentTimeline(agentId, { direction: "tail", limit, wholeTurns: true });
+    return {
+      agent: (page.agent as AgentDetail | undefined) ?? null,
+      entries: page.entries as readonly TimelineEntry[],
+    };
+  }
+
+  async cancelAgent(agentId: string): Promise<void> {
+    const client = await this.connect();
+    await client.cancelAgent(agentId);
+  }
+
+  async reloadAgent(agentId: string, api?: HostApi): Promise<void> {
+    if (api) {
+      const res = await api.agents.ref(agentId).reload();
+      if (!res) throw new Error("Paseo 未确认会话重载。");
+      return;
+    }
+    const client = await this.connect();
+    await client.refreshAgent(agentId);
+  }
+
+  async sendResumeMessage(agentId: string, messageId: string, text: string): Promise<void> {
+    const client = await this.connect();
+    await client.sendAgentMessage(agentId, text, {
+      messageId,
+      sourceAgentId: agentId,
+      activeTurnBehavior: "queue",
+    });
+  }
+
+  async getProviderCommand(): Promise<string[]> {
+    const cfg = await this.loadConfig();
+    const configured = asCommandArray(cfg.agents?.providers?.antigravity?.command);
+    if (configured) return configured;
+
+    const resolvedAgy = await resolveDefaultAgyExecutable();
+    if (resolvedAgy) {
+      return [resolvedAgy, "acp", "--disable-telemetry"];
+    }
+    throw new Error("无法读取现有 Antigravity 启动命令，且未在本机找到 agy.exe。");
+  }
+
+  isManagedCommand(command: readonly string[]): boolean {
+    return command.length >= 5 && /[\\/]runtime[\\/]agy-bridge\.mjs$/i.test(command[1] ?? "") && command[2] === this.dataDir;
+  }
+
+  async prepareManagedCommand(original: readonly string[]): Promise<string[]> {
+    let resolvedExe = original[0] ?? "";
+    if (!isAbsolute(resolvedExe) && /^agy(?:\.exe)?$/i.test(resolvedExe)) {
+      resolvedExe = (await resolveDefaultAgyExecutable()) ?? resolvedExe;
+    }
+    if (!isAbsolute(resolvedExe) || !/[\\/]agy\.exe$/i.test(resolvedExe) || original[1] !== "acp") {
+      throw new Error("现有 Antigravity 命令有自定义适配，请先核对其登录范围。");
+    }
+    const bridgePath = await ensureStableBridgeFile(this.dataDir, this.home);
+    const nodeExe = process.execPath && /[\\/]node\.exe$/i.test(process.execPath)
+      ? process.execPath
+      : join(process.env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe");
+    await Promise.all([access(nodeExe), access(bridgePath), access(resolvedExe)]);
+    return [nodeExe, bridgePath, this.dataDir, resolvedExe, ...original.slice(1)];
+  }
+
+  async #hasAntigravityForms(
+    config: { providers?: Record<string, unknown> },
+    diskCfg: LoadedHostConfig,
+  ): Promise<boolean> {
+    if (config.providers?.["antigravity-forms"] !== undefined) return true;
+    const formsPlugin = diskCfg.plugins?.["antigravity-forms-provider"];
+    return Boolean(formsPlugin && formsPlugin.enabled !== false);
+  }
+
+  async patchProviderCommand(api: HostApi, previous: readonly string[], next: readonly string[]): Promise<void> {
+    const { config } = await api.config.get();
+    const diskCfg = await this.loadConfig().catch(() => ({} as LoadedHostConfig));
+    const currentCmd = asCommandArray(config.providers?.antigravity?.command);
+    const casOk = currentCmd
+      ? sameCommand(currentCmd, previous)
+      : !this.isManagedCommand(previous);
+    if (!casOk) {
+      throw new Error("Antigravity 启动命令已被其他操作修改。");
+    }
+    const providerPatch: Record<string, { command: string[] }> = {
+      antigravity: { command: [...next] },
+    };
+    if (await this.#hasAntigravityForms(config, diskCfg)) {
+      providerPatch["antigravity-forms"] = { command: [...next] };
+    }
+    const updated = await api.config.patch({ providers: providerPatch });
+    if (!sameCommand(asCommandArray(updated.config.providers?.antigravity?.command) ?? undefined, next) ||
+        !sameCommand(await this.getProviderCommand(), next)) {
+      throw new Error("Paseo 未确认新的启动命令。");
+    }
+  }
+
+  /**
+   * Re-stages the stable `agy-bridge.mjs` inside `dataDir`, migrates any legacy checkout-scoped
+   * bridge path onto the stable path, and ensures `antigravity-forms` shares the managed launch
+   * regardless of plugin installation order.
+   */
+  async reconcileManagedProviders(api?: HostApi): Promise<boolean> {
+    const cfg = await this.loadConfig();
+    const currentCmd = asCommandArray(cfg.agents?.providers?.antigravity?.command);
+    if (!currentCmd || !this.isManagedCommand(currentCmd)) return false;
+
+    const stableBridge = await ensureStableBridgeFile(this.dataDir, this.home);
+    const desiredCmd = [currentCmd[0]!, stableBridge, this.dataDir, ...currentCmd.slice(3)];
+
+    const norm = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+    const antigravityNeedsUpdate = norm(currentCmd[1]!) !== norm(stableBridge);
+
+    const formsEnabled = Boolean(
+      cfg.plugins?.["antigravity-forms-provider"]?.enabled !== false &&
+      (cfg.plugins?.["antigravity-forms-provider"] !== undefined ||
+       cfg.agents?.providers?.["antigravity-forms"] !== undefined),
+    );
+    const currentFormsCmd = asCommandArray(cfg.agents?.providers?.["antigravity-forms"]?.command);
+    const formsNeedsUpdate = formsEnabled && !sameCommand(currentFormsCmd ?? undefined, desiredCmd);
+
+    if (!antigravityNeedsUpdate && !formsNeedsUpdate) return false;
+
+    const providerPatch: Record<string, { command: string[] }> = {};
+    if (antigravityNeedsUpdate) providerPatch.antigravity = { command: desiredCmd };
+    if (formsNeedsUpdate) providerPatch["antigravity-forms"] = { command: desiredCmd };
+
+    if (api) {
+      await api.config.patch({ providers: providerPatch });
+    } else {
+      const client = await this.connect();
+      await client.patchDaemonConfig({ providers: providerPatch } as never);
+    }
+    return true;
+  }
+
+  async loadConfig(): Promise<LoadedHostConfig> {
+    try {
+      const raw = await readFile(join(this.home, "config.json"), "utf8");
+      return JSON.parse(raw.replace(/^\uFEFF/, "")) as LoadedHostConfig;
+    } catch {
+      throw new Error("无法读取 Paseo 主机配置。");
+    }
+  }
+
+  async #connectInternal(): Promise<DaemonHostClient> {
+    if (this.#client) {
+      await this.#client.close().catch(() => undefined);
+      this.#client = null;
+    }
+    const cfg = await this.loadConfig();
+    const listen = cfg.daemon?.listen ?? "127.0.0.1:6767";
+    if (typeof listen !== "string" || !/^(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/.test(listen)) {
+      throw new Error("仅允许连接本机 Paseo 守护进程。");
+    }
+    const client = createHostClient(listen, {
+      clientId: "antigravity-accounts-v2",
+      clientType: "cli",
+      connectTimeoutMs: 4_000,
+      reconnect: { enabled: true, baseDelayMs: 500, maxDelayMs: 5_000 },
+      localCredential: async () => (await readFile(join(this.home, "local-credential"), "utf8")).trim(),
+    });
+    await client.connect();
+    this.#client = client;
+    return client;
+  }
+}

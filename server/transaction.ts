@@ -1,0 +1,1454 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { hasNewActivityAfterTurn, timelineHasMessageId, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
+import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota } from "./quota-store.ts";
+import type { BridgeSnapshot } from "./runtime-broker.ts";
+import { deterministicResumeMessageId, resumeDedupKey, type PendingResume, type StateStore, type SwitchTransaction } from "./state.ts";
+import { WinCredError } from "./wincred.ts";
+
+export const CONTINUATION_PROMPT =
+  "请从中断处继续当前会话中最近的任务。先核对已有进度和实际结果，确认哪些步骤已完成。若已完成，直接报告结果。不要重复已完成的操作，尤其是会产生外部影响的操作。继续遵守原任务的范围和权限，需要额外授权时先等待确认。";
+
+export const COOLDOWN_MS = 5 * 60_000;
+const QUOTA_NOTICE_CONFIRM_THRESHOLD = 0.05;
+const DISPATCH_CHECK_TIMEOUT_MS = 60_000;
+const MAX_NON_TARGET_RETRIES = 3;
+const MAX_TARGET_FALLBACKS = 12;
+const MAX_POST_WRITE_RELOAD_ROUNDS = 2;
+const PID_EXIT_POLL_ATTEMPTS = 25;
+const PID_EXIT_POLL_INTERVAL_MS = 150;
+
+const sameEmail = (a: string | null | undefined, b: string | null | undefined) =>
+  Boolean(a && b && a.toLowerCase() === b.toLowerCase());
+
+const sameLogin = (a: string | null | undefined, b: string | null | undefined) => {
+  const na = a?.trim().toLowerCase() || null;
+  const nb = b?.trim().toLowerCase() || null;
+  return na === nb;
+};
+
+function isDefiniteTargetWriteError(error: unknown): boolean {
+  return error instanceof WinCredError && ["CONFIGURATION", "INVALID_INPUT", "INVALID_RESPONSE"].includes(error.code);
+}
+
+export interface TransactionDeps {
+  state: StateStore;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  readCurrentEmail: (force?: boolean) => Promise<string | null>;
+  writeAccountCredential: (accountId: string) => Promise<void>;
+  listAgyPids: () => Promise<number[]>;
+  isManagedLaunch: () => Promise<boolean>;
+  bridges: () => BridgeSnapshot[];
+  setGate: (blocked: boolean) => void;
+  closeBridges: (timeoutMs?: number) => Promise<void>;
+  listSessions: (api?: HostApi) => Promise<ManagedSessionSummary[]>;
+  fetchAgent: (agentId: string) => Promise<AgentDetail | null>;
+  fetchTailTimeline: (agentId: string) => Promise<TimelineTail>;
+  cancelAgent: (agentId: string) => Promise<void>;
+  reloadAgent: (agentId: string, api?: HostApi) => Promise<void>;
+  sendResumeMessage: (agentId: string, messageId: string, text: string) => Promise<void>;
+  getAccountByEmail: (email: string | null | undefined) => { id: string; email: string; needsAuth?: boolean } | undefined;
+  fetchFreshQuota: (accountId: string) => Promise<NormalizedAccountQuota>;
+  getCachedQuota: (accountId: string) => NormalizedAccountQuota | undefined;
+  isTargetFreshForSwitch?: (accountId: string, requiredGroups?: readonly string[], options?: { softSwitch?: boolean }) => Promise<boolean>;
+  electFallbackTarget?: (input: {
+    priorAccountId?: string;
+    priorEmail: string | null;
+    excludedAccountIds: readonly string[];
+    requiredGroups?: readonly string[];
+    reason: string;
+  }) => Promise<{ accountId: string; email: string; requiredGroups?: string[] } | null>;
+  onChanged?: () => void;
+}
+
+export interface SwitchRequest {
+  id?: string;
+  accountId: string;
+  targetEmail: string;
+  auto: boolean;
+  allowInterrupt?: boolean;
+  softSwitch?: boolean;
+  requiredGroups?: string[];
+  api?: HostApi;
+}
+
+/**
+ * Single linear transactional engine for forward-only switch, recovery, and automatic resume.
+ * Eliminates fragmented state machines across v1 switch/runtime/continuation/autoswitch.
+ */
+export class SwitchEngine {
+  readonly #deps: TransactionDeps;
+  readonly #now: () => number;
+  readonly #sleep: (ms: number) => Promise<void>;
+  #job: Promise<void> | null = null;
+  #afterJobResume: string[] | "all" | null = null;
+  #resumePromise: Promise<void> | null = null;
+  #cancelRequested = false;
+  #cancelWaiter: (() => void) | null = null;
+  #disposed = false;
+  #recoveryAttempts = { txId: "", count: 0, nextAt: 0 };
+
+  constructor(deps: TransactionDeps) {
+    this.#deps = deps;
+    this.#now = deps.now ?? Date.now;
+    this.#sleep = deps.sleep ?? sleep;
+  }
+
+  get inFlight(): boolean {
+    return this.#job !== null;
+  }
+
+  get transaction(): SwitchTransaction | null {
+    return this.#deps.state.current.transaction;
+  }
+
+  get canCancel(): boolean {
+    const tx = this.transaction;
+    return Boolean(
+      tx &&
+      tx.phase === "draining" &&
+      tx.interruptedIds.length === 0 &&
+      !(tx.excludedAccountIds?.length) &&
+      (tx.attemptCount ?? 1) <= 1 &&
+      (!tx.originPriorEmail || sameLogin(tx.priorEmail, tx.originPriorEmail)),
+    );
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+  }
+
+  async initialize(): Promise<void> {
+    await this.#deps.state.load();
+    const tx = this.transaction;
+    if (!tx) {
+      this.#deps.setGate(false);
+      return;
+    }
+    if (["draining", "switching", "reloading", "resuming"].includes(tx.phase)) {
+      this.#deps.setGate(true);
+      await this.#reconcileInterruptedOnStartup(tx);
+    } else if (tx.phase === "recovery") {
+      this.#deps.setGate(true);
+    } else {
+      this.#deps.setGate(false);
+    }
+  }
+
+  async startSwitch(req: SwitchRequest): Promise<void> {
+    if (this.#disposed) throw new Error("插件正在停止。");
+    if (this.#job) throw new Error("当前切换操作尚未完成。");
+    if (!await this.#deps.isManagedLaunch()) throw new Error("请先接入本机 Antigravity 会话。");
+
+    const priorEmail = await this.#deps.readCurrentEmail(true);
+    const txId = req.id ?? randomUUID();
+    const prev = this.transaction;
+    const preserveIds = prev?.phase === "recovery";
+    const resolvedPriorAccountId = priorEmail ? this.#deps.getAccountByEmail(priorEmail)?.id : undefined;
+    const carryOrigin = preserveIds && sameLogin(priorEmail, prev.originPriorEmail ?? prev.priorEmail);
+    const originPriorEmail = carryOrigin ? (prev.originPriorEmail ?? prev.priorEmail) : priorEmail;
+    const originPriorAccountId = carryOrigin
+      ? (prev.originPriorAccountId ?? resolvedPriorAccountId)
+      : resolvedPriorAccountId;
+
+    const tx: SwitchTransaction = {
+      id: txId,
+      accountId: req.accountId,
+      targetEmail: req.targetEmail,
+      priorEmail,
+      originPriorEmail,
+      ...(originPriorAccountId ? { originPriorAccountId } : {}),
+      excludedAccountIds: [],
+      attemptCount: 1,
+      reloadFailureRounds: 0,
+      auto: req.auto,
+      allowInterrupt: req.softSwitch ? false : req.allowInterrupt !== false,
+      ...(req.softSwitch ? { softSwitch: true } : {}),
+      phase: "draining",
+      detail: req.softSwitch
+        ? "检测到会话空闲且当前额度较低，正在静默预切换账号。"
+        : "正在核对会话，给正在运行的回合最多 5 秒自然结束。",
+      ids: preserveIds ? [...prev.ids] : [],
+      interruptedIds: preserveIds ? [...prev.interruptedIds] : [],
+      ...(req.requiredGroups?.length ? { requiredGroups: [...req.requiredGroups] } : {}),
+      originalNativeIds: preserveIds ? { ...prev.originalNativeIds } : {},
+      outcomes: {},
+      startedAt: this.#now(),
+    };
+
+    this.#cancelRequested = false;
+    this.#deps.setGate(true);
+    await this.#saveTx(tx);
+    void this.#startJob(() => this.#runSwitch(tx, req.api));
+  }
+
+  async cancelWaiting(operationId?: string): Promise<boolean> {
+    const tx = this.transaction;
+    if (!tx || !this.canCancel || (operationId && tx.id !== operationId)) return false;
+    this.#cancelRequested = true;
+    const wake = this.#cancelWaiter;
+    this.#cancelWaiter = null;
+    wake?.();
+    return true;
+  }
+
+  async #waitDrainStep(ms: number): Promise<void> {
+    if (this.#cancelRequested || this.#disposed) return;
+    await Promise.race([
+      this.#sleep(ms),
+      new Promise<void>((resolve) => { this.#cancelWaiter = resolve; }),
+    ]);
+    this.#cancelWaiter = null;
+  }
+
+  async #escalateTargetFailureFromRecovery(
+    tx: SwitchTransaction,
+    failedDetail: string,
+    reasonCode: string,
+    current: string | null,
+    api?: HostApi,
+    preserveIfAlreadyRecovery?: boolean,
+  ): Promise<void> {
+    if (this.#disposed) return;
+    const originPriorEmail = tx.originPriorEmail ?? tx.priorEmail;
+    const originPriorAccountId = tx.originPriorAccountId ??
+      (originPriorEmail ? this.#deps.getAccountByEmail(originPriorEmail)?.id : undefined);
+    const excluded = [...new Set([...(tx.excludedAccountIds ?? []), tx.accountId])];
+    const allExcluded = [...new Set([...excluded, ...(originPriorAccountId ? [originPriorAccountId] : [])])];
+
+    if (tx.interruptedIds.length) {
+      await this.#confirmInterruptedResumes(tx);
+    }
+
+    const next = this.#deps.electFallbackTarget
+      ? await this.#deps.electFallbackTarget({
+          priorAccountId: originPriorAccountId,
+          priorEmail: originPriorEmail,
+          excludedAccountIds: allExcluded,
+          requiredGroups: tx.requiredGroups,
+          reason: reasonCode,
+        }).catch(() => null)
+      : null;
+
+    const validNext = next &&
+      next.accountId !== tx.accountId &&
+      !excluded.includes(next.accountId) &&
+      !(originPriorEmail && sameEmail(next.email, originPriorEmail)) &&
+      next.accountId !== originPriorAccountId;
+
+    if (validNext) {
+      const reset: SwitchTransaction = {
+        ...tx,
+        accountId: next.accountId,
+        targetEmail: next.email,
+        priorEmail: current,
+        originPriorEmail,
+        ...(originPriorAccountId ? { originPriorAccountId } : {}),
+        excludedAccountIds: excluded,
+        ...(tx.softSwitch ? { allowInterrupt: true } : {}),
+        ...(next.requiredGroups?.length ? { requiredGroups: [...next.requiredGroups] } : {}),
+        outcomes: {},
+        reloadFailureRounds: 0,
+        phase: "draining",
+        attemptCount: (tx.attemptCount ?? 1) + 1,
+        detail: `${failedDetail} 已排除 ${tx.targetEmail}，改为切换到 ${next.email}。`,
+      };
+      this.#cancelRequested = false;
+      this.#deps.setGate(true);
+      await this.#saveTx(reset);
+      await this.#runSwitch(reset, api);
+      return;
+    }
+
+    this.#deps.setGate(true);
+    if (preserveIfAlreadyRecovery && tx.phase === "recovery" && tx.excludedAccountIds?.includes(tx.accountId)) {
+      return;
+    }
+    await this.#saveTx({
+      ...tx,
+      phase: "recovery",
+      excludedAccountIds: excluded,
+      detail: `${failedDetail} 已排除 ${tx.targetEmail}，暂无其他可用候选账号，未回滚原账号。`,
+    });
+  }
+
+  async #recoverPostWriteReload(tx: SwitchTransaction, api?: HostApi): Promise<void> {
+    const verifyRes = await this.#reloadAndVerify(tx, api);
+    if (verifyRes.allVerified || this.#disposed) return;
+
+    const outcomeValues = Object.values(verifyRes.outcomes);
+    const verifiedCount = outcomeValues.filter((o) => o.verified).length;
+    const hasLoginMismatch = outcomeValues.some((o) => !o.verified && o.reason === "login-mismatch");
+    const hasNativeMismatch = outcomeValues.some((o) => !o.verified && o.reason === "native-id-mismatch");
+
+    if (verifiedCount === 0 && tx.ids.length > 0 && !hasNativeMismatch) {
+      const nextRounds = (tx.reloadFailureRounds ?? 0) + 1;
+      if (hasLoginMismatch || nextRounds >= MAX_POST_WRITE_RELOAD_ROUNDS) {
+        const current = await this.#deps.readCurrentEmail(true).catch(() => tx.targetEmail);
+        await this.#escalateTargetFailureFromRecovery(
+          { ...tx, outcomes: verifyRes.outcomes, reloadFailureRounds: nextRounds },
+          hasLoginMismatch ? "新账号登录核验失败。" : "新账号会话连续多次未能就绪，判定为目标账号异常。",
+          hasLoginMismatch ? "target-auth-failed" : "target-runtime-not-ready",
+          current,
+          api,
+        );
+        return;
+      }
+      await this.#saveTx({
+        ...tx,
+        phase: "recovery",
+        outcomes: verifyRes.outcomes,
+        reloadFailureRounds: nextRounds,
+        detail: "新账号会话尚未就绪，将自动重试一次，若仍失败将排除该账号并改切备用账号。",
+      });
+      return;
+    }
+
+    if (verifiedCount > 0 && (tx.reloadFailureRounds ?? 0) > 0) {
+      await this.#saveTx({
+        ...tx,
+        phase: "recovery",
+        outcomes: verifyRes.outcomes,
+        reloadFailureRounds: 0,
+        detail: "部分会话尚未完成新账号核验，将自动重试恢复。",
+      });
+    }
+  }
+
+  async retryRecovery(api?: HostApi): Promise<void> {
+    if (this.#disposed || this.#job) throw new Error("当前有切换操作正在进行。");
+    const tx = this.transaction;
+    if (!tx || tx.phase !== "recovery") throw new Error("当前没有需要恢复的切换。");
+
+    const current = await this.#deps.readCurrentEmail(true);
+    if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
+      throw new Error("当前有切换操作正在进行。");
+    }
+    const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
+    if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
+      this.#deps.setGate(true);
+      const reloading: SwitchTransaction = {
+        ...tx,
+        phase: "reloading",
+        detail: "正在重新核对会话并恢复新账号。",
+      };
+      await this.#saveTx(reloading);
+      void this.#startJob(() => this.#recoverPostWriteReload(reloading, api));
+      return;
+    }
+
+    if (targetExcluded) {
+      this.#cancelRequested = false;
+      this.#deps.setGate(true);
+      const resumingFallback: SwitchTransaction = {
+        ...tx,
+        ...(tx.softSwitch ? { allowInterrupt: true } : {}),
+        phase: "draining",
+        detail: "正在重新评估可用备用账号并继续切号。",
+      };
+      await this.#saveTx(resumingFallback);
+      void this.#startJob(() =>
+        this.#escalateTargetFailureFromRecovery(resumingFallback, "原目标账号切号失败。", "recovery-fallback", current, api),
+      );
+      return;
+    }
+
+    if (sameLogin(current, tx.priorEmail) || current === null) {
+      const reset: SwitchTransaction = {
+        ...tx,
+        priorEmail: current,
+        ...(tx.softSwitch ? { allowInterrupt: true } : {}),
+        phase: "draining",
+        attemptCount: (tx.attemptCount ?? 1) + 1,
+        detail: "正在重新核对会话并继续切号。",
+      };
+      this.#cancelRequested = false;
+      this.#deps.setGate(true);
+      await this.#saveTx(reset);
+      void this.#startJob(() => this.#runSwitch(reset, api));
+      return;
+    }
+    throw new Error("当前本机登录既不是原账号也不是目标账号，请重新选择目标账号。");
+  }
+
+  async maybeAutoRecover(): Promise<void> {
+    if (this.#disposed || this.#job) return;
+    const tx = this.transaction;
+    if (!tx || tx.phase !== "recovery") return;
+    const now = this.#now();
+    if (this.#recoveryAttempts.txId !== tx.id) {
+      this.#recoveryAttempts = { txId: tx.id, count: 0, nextAt: 0 };
+    }
+    if (now < this.#recoveryAttempts.nextAt) return;
+
+    let current: string | null;
+    try {
+      current = await this.#deps.readCurrentEmail(true);
+    } catch {
+      return;
+    }
+    if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") return;
+    const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
+    this.#recoveryAttempts.count++;
+    this.#recoveryAttempts.nextAt = now + Math.min(30_000, 10_000 * this.#recoveryAttempts.count);
+
+    if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
+      await this.#startJob(() => this.#recoverPostWriteReload(tx));
+      return;
+    }
+
+    if (targetExcluded) {
+      if (!this.#deps.electFallbackTarget) return;
+      await this.#startJob(() =>
+        this.#escalateTargetFailureFromRecovery(
+          tx,
+          "原目标账号切号失败。",
+          "auto-recovery-fallback",
+          current,
+          undefined,
+          true,
+        ),
+      );
+      return;
+    }
+
+    if (sameLogin(current, tx.priorEmail) || current === null) {
+      const reset: SwitchTransaction = {
+        ...tx,
+        priorEmail: current,
+        ...(tx.softSwitch ? { allowInterrupt: true } : {}),
+        phase: "draining",
+        attemptCount: (tx.attemptCount ?? 1) + 1,
+        detail: "正在自动重新执行切号流程。",
+      };
+      this.#cancelRequested = false;
+      this.#deps.setGate(true);
+      await this.#startJob(async () => {
+        await this.#saveTx(reset);
+        await this.#runSwitch(reset);
+      });
+    }
+  }
+
+  #startJob(fn: () => Promise<void>): Promise<void> {
+    this.#afterJobResume = null;
+    const job = fn().finally(() => {
+      if (this.#job === job) this.#job = null;
+      this.#deps.onChanged?.();
+      const target = this.#afterJobResume;
+      this.#afterJobResume = null;
+      if (target && !this.#disposed) {
+        void this.processResumes(target === "all" ? undefined : target).catch(() => undefined);
+      }
+    });
+    this.#job = job;
+    return job;
+  }
+
+  #triggerResumes(target: string[] | "all"): void {
+    if (this.#job) {
+      if (this.#afterJobResume !== "all") {
+        if (target === "all") this.#afterJobResume = "all";
+        else this.#afterJobResume = [...new Set([...(this.#afterJobResume ?? []), ...target])];
+      }
+      return;
+    }
+    if (!this.#disposed) {
+      void this.processResumes(target === "all" ? undefined : target).catch(() => undefined);
+    }
+  }
+
+  async waitSettled(): Promise<SwitchTransaction | null> {
+    await this.#job;
+    return this.transaction;
+  }
+
+  async recordQuotaStop(input: {
+    agentId: string;
+    turnId: string;
+    origin: "quota-error" | "quota-notice";
+    nativeIds: string[];
+    failedEmail?: string;
+    modelId?: string;
+    timelineSeqEnd: number;
+    lastUserMessageAt?: string;
+  }): Promise<void> {
+    const dedup = resumeDedupKey(input.agentId, input.turnId);
+    const createdAt = this.#now();
+    await this.#deps.state.update((draft) => {
+      if (draft.sentKeys.includes(dedup)) return;
+      const existing = draft.pendingResumes.find((r) => r.agentId === input.agentId && r.turnId === input.turnId);
+      if (existing) {
+        if (input.origin === "quota-error" && existing.origin !== "quota-error") {
+          existing.origin = "quota-error";
+          existing.confirmed = true;
+        }
+        return;
+      }
+      draft.pendingResumes.push({
+        agentId: input.agentId,
+        turnId: input.turnId,
+        origin: input.origin,
+        nativeIds: [...new Set(input.nativeIds)],
+        ...(input.failedEmail ? { failedEmail: input.failedEmail } : {}),
+        ...(input.modelId ? { modelId: input.modelId } : {}),
+        timelineSeqEnd: input.timelineSeqEnd,
+        ...(input.lastUserMessageAt ? { lastUserMessageAt: input.lastUserMessageAt } : {}),
+        createdAt,
+        confirmed: input.origin === "quota-error",
+        dispatchState: "pending",
+        messageId: deterministicResumeMessageId(input.agentId, input.turnId),
+      });
+    });
+    this.#deps.onChanged?.();
+  }
+
+  /**
+   * Confirms or discards unconfirmed `quota-notice` entries once live quota proves exhaustion,
+   * or drops them if the user has already moved on to a newer turn.
+   */
+  async reconcileQuotaNotices(activeEmail: string | null): Promise<void> {
+    const notices = this.#deps.state.current.pendingResumes.filter((r) => r.origin === "quota-notice" && !r.confirmed);
+    if (!notices.length) return;
+    for (const notice of notices) {
+      const tail = await this.#deps.fetchTailTimeline(notice.agentId).catch(() => null);
+      if (!tail?.agent || tail.agent.archivedAt || hasNewActivityAfterTurn(tail, notice.turnId, notice.lastUserMessageAt)) {
+        await this.#removePending(notice.agentId, notice.turnId, true);
+        continue;
+      }
+      const sourceEmail = notice.failedEmail ?? activeEmail;
+      const sourceAcct = this.#deps.getAccountByEmail(sourceEmail);
+      if (!sourceAcct || sourceAcct.needsAuth) continue;
+      const quota = sameEmail(sourceEmail, activeEmail)
+        ? (this.#deps.getCachedQuota(sourceAcct.id) ?? await this.#deps.fetchFreshQuota(sourceAcct.id).catch(() => undefined))
+        : await this.#deps.fetchFreshQuota(sourceAcct.id).catch(() => undefined);
+      if (!quota) continue;
+      const modelId = tail.agent.model ?? notice.modelId;
+      const groupId = resolveGroupForModel(modelId, quota.groups);
+      const grp = groupId ? quota.groups.find((g) => g.groupId === groupId) : undefined;
+      if (!grp) continue;
+      const now = this.#now();
+      const confirmedZeroOrLow = [grp.w5h, grp.weekly].some((w) =>
+        isWindowUsable(w, now, ACTIVE_FRESH_MAX_AGE_MS) &&
+        w.observedAt >= notice.createdAt - 10_000 &&
+        w.remaining <= QUOTA_NOTICE_CONFIRM_THRESHOLD,
+      );
+      if (confirmedZeroOrLow) {
+        await this.#deps.state.update((draft) => {
+          const item = draft.pendingResumes.find((r) => r.agentId === notice.agentId && r.turnId === notice.turnId);
+          if (item) item.confirmed = true;
+        });
+      }
+    }
+  }
+
+  /**
+   * Processes eligible confirmed `pendingResumes` as well as reconciling `dispatched` / `prepared` resumes.
+   * Serializes concurrent calls so explicit `processResumes()` callers settle deterministically.
+   */
+  async processResumes(onlyAgentIds?: readonly string[]): Promise<void> {
+    if (this.#resumePromise) {
+      await this.#resumePromise.catch(() => undefined);
+    }
+    if (this.#disposed || this.#job) return;
+    const tx = this.transaction;
+    if (tx && !["ready", "canceled"].includes(tx.phase)) return;
+    const pendingAll = this.#deps.state.current.pendingResumes.filter((r) =>
+      (!onlyAgentIds || onlyAgentIds.includes(r.agentId)) &&
+      r.confirmed &&
+      r.dispatchState !== "needs-user-check",
+    );
+    if (!pendingAll.length) return;
+
+    const run = (async () => {
+      const currentEmail = await this.#deps.readCurrentEmail(false);
+      if (!currentEmail) return;
+      const activeAccount = this.#deps.getAccountByEmail(currentEmail);
+      if (!activeAccount || activeAccount.needsAuth) return;
+
+      // Ensure we have a fresh quota reading for the active account before resuming.
+      let activeQuota = this.#deps.getCachedQuota(activeAccount.id);
+      const now = this.#now();
+      if (!activeQuota || now - activeQuota.fetchedAt > ACTIVE_FRESH_MAX_AGE_MS) {
+        activeQuota = await this.#deps.fetchFreshQuota(activeAccount.id).catch(() => activeQuota);
+      }
+
+      for (const resume of pendingAll) {
+        if (this.#disposed || this.#job) break;
+        await this.#processOneResume(resume, currentEmail, activeAccount.id, activeQuota, tx);
+      }
+    })().finally(() => {
+      if (this.#resumePromise === run) this.#resumePromise = null;
+    });
+    this.#resumePromise = run;
+    await run;
+  }
+
+  async retryNeedsUserCheck(agentId: string): Promise<void> {
+    await this.#deps.state.update((draft) => {
+      for (const r of draft.pendingResumes) {
+        if (r.agentId === agentId && r.dispatchState === "needs-user-check") {
+          r.dispatchState = "pending";
+          r.dispatchedAt = undefined;
+          r.lastError = undefined;
+        }
+      }
+    });
+    await this.processResumes([agentId]);
+  }
+
+  /**
+   * Drops stalled `needs-user-check` entries once the underlying session is archived or has progressed.
+   */
+  async pruneStaleResumes(): Promise<void> {
+    const staleCandidates = this.#deps.state.current.pendingResumes.filter((r) => r.dispatchState === "needs-user-check");
+    if (!staleCandidates.length) return;
+    for (const r of staleCandidates) {
+      const tail = await this.#deps.fetchTailTimeline(r.agentId).catch(() => null);
+      if (tail && (!tail.agent || tail.agent.archivedAt || timelineHasMessageId(tail, r.messageId) ||
+          hasNewActivityAfterTurn(tail, r.turnId, r.lastUserMessageAt))) {
+        await this.#removePending(r.agentId, r.turnId, true);
+      }
+    }
+  }
+
+  async #reconcileInterruptedOnStartup(tx: SwitchTransaction): Promise<void> {
+    const currentEmail = await this.#deps.readCurrentEmail(true).catch(() => null);
+    if (tx.softSwitch && tx.phase === "draining" && tx.interruptedIds.length === 0 && sameLogin(currentEmail, tx.priorEmail)) {
+      await this.#abortSoftSwitch(tx, "插件重启前空闲预切换尚未开始，已自动取消。");
+      return;
+    }
+    const recoveryBase = tx.softSwitch ? { ...tx, allowInterrupt: true } : tx;
+    if (tx.phase === "draining" || tx.phase === "switching") {
+      if (sameEmail(currentEmail, tx.targetEmail)) {
+        await this.#saveTx({ ...recoveryBase, phase: "recovery", detail: "Paseo 重启前已写入新账号，待自动恢复原会话。" });
+      } else {
+        await this.#saveTx({ ...recoveryBase, phase: "recovery", detail: "Paseo 重启前切号未完成，未回滚到原账号，将自动继续切号。" });
+      }
+      return;
+    }
+    await this.#saveTx({ ...recoveryBase, phase: "recovery", detail: "Paseo 重启前切换未完成，未回滚到原账号，正在继续恢复。" });
+  }
+
+  async #abortByUserCancel(tx: SwitchTransaction): Promise<void> {
+    this.#deps.setGate(false);
+    await this.#saveTx({
+      ...tx,
+      phase: "canceled",
+      retryable: false,
+      detail: "已取消切换。",
+      completedAt: this.#now(),
+    });
+  }
+
+  async #abortSoftSwitch(tx: SwitchTransaction, detail: string): Promise<void> {
+    this.#deps.setGate(false);
+    await this.#saveTx({
+      ...tx,
+      phase: "canceled",
+      retryable: false,
+      detail,
+      completedAt: this.#now(),
+    });
+  }
+
+  async #runSwitch(initialTx: SwitchTransaction, api?: HostApi): Promise<void> {
+    let currentTx = initialTx;
+    const originPriorEmail = currentTx.originPriorEmail ?? currentTx.priorEmail;
+    const originPriorAccountId = currentTx.originPriorAccountId ??
+      (originPriorEmail ? this.#deps.getAccountByEmail(originPriorEmail)?.id : undefined);
+    const excluded = new Set<string>(currentTx.excludedAccountIds ?? []);
+    let nonTargetRetries = 0;
+    let targetFallbacks = 0;
+    const writeTransientRetried = new Set<string>();
+    const isCancelable = () =>
+      currentTx.interruptedIds.length === 0 &&
+      excluded.size === 0 &&
+      (currentTx.attemptCount ?? 1) <= 1 &&
+      (!originPriorEmail || sameLogin(currentTx.priorEmail, originPriorEmail));
+    const isPreCommitSoftSwitch = () =>
+      Boolean(currentTx.softSwitch && isCancelable());
+
+    const handleNonTargetFailure = async (detail: string): Promise<"retry" | "stop"> => {
+      if (this.#disposed) return "stop";
+      if (this.#cancelRequested && isCancelable()) {
+        await this.#abortByUserCancel(currentTx);
+        return "stop";
+      }
+      if (nonTargetRetries < MAX_NON_TARGET_RETRIES) {
+        nonTargetRetries++;
+        const delayMs = nonTargetRetries * 1_000;
+        currentTx = {
+          ...currentTx,
+          ...(currentTx.softSwitch ? { allowInterrupt: true } : {}),
+          phase: "draining",
+          attemptCount: (currentTx.attemptCount ?? 1) + 1,
+          detail: `${detail} 正在第 ${nonTargetRetries} 次重新走切号流程...`,
+        };
+        await this.#saveTx(currentTx);
+        await this.#waitDrainStep(delayMs);
+        if (this.#disposed) return "stop";
+        if (this.#cancelRequested && isCancelable()) {
+          await this.#abortByUserCancel(currentTx);
+          return "stop";
+        }
+        return "retry";
+      }
+      this.#deps.setGate(true);
+      if (currentTx.interruptedIds.length) {
+        await this.#confirmInterruptedResumes(currentTx);
+      }
+      currentTx = {
+        ...currentTx,
+        ...(currentTx.softSwitch ? { allowInterrupt: true } : {}),
+        phase: "recovery",
+        excludedAccountIds: [...excluded],
+        detail: `${detail} 未回滚原账号，将自动继续重试切号。`,
+      };
+      await this.#saveTx(currentTx);
+      return "stop";
+    };
+
+    const handleTargetFailure = async (
+      failedId: string,
+      failedEmail: string,
+      reasonCode: string,
+      detail: string,
+    ): Promise<"retry" | "stop"> => {
+      if (this.#disposed) return "stop";
+      excluded.add(failedId);
+      if (currentTx.interruptedIds.length) {
+        await this.#confirmInterruptedResumes(currentTx);
+      }
+      const allExcluded = [...new Set([...excluded, ...(originPriorAccountId ? [originPriorAccountId] : [])])];
+      if (targetFallbacks < MAX_TARGET_FALLBACKS && this.#deps.electFallbackTarget) {
+        const next = await this.#deps.electFallbackTarget({
+          priorAccountId: originPriorAccountId,
+          priorEmail: originPriorEmail,
+          excludedAccountIds: allExcluded,
+          requiredGroups: currentTx.requiredGroups,
+          reason: reasonCode,
+        }).catch(() => null);
+        const validNext = next &&
+          next.accountId !== failedId &&
+          !excluded.has(next.accountId) &&
+          !(originPriorEmail && sameEmail(next.email, originPriorEmail)) &&
+          next.accountId !== originPriorAccountId;
+        if (validNext) {
+          targetFallbacks++;
+          nonTargetRetries = 0;
+          const incumbent = await this.#deps.readCurrentEmail(true).catch(() => currentTx.priorEmail);
+          currentTx = {
+            ...currentTx,
+            accountId: next.accountId,
+            targetEmail: next.email,
+            priorEmail: incumbent,
+            originPriorEmail,
+            ...(originPriorAccountId ? { originPriorAccountId } : {}),
+            excludedAccountIds: [...excluded],
+            ...(currentTx.softSwitch ? { allowInterrupt: true } : {}),
+            ...(next.requiredGroups?.length ? { requiredGroups: [...next.requiredGroups] } : {}),
+            outcomes: {},
+            reloadFailureRounds: 0,
+            phase: "draining",
+            attemptCount: (currentTx.attemptCount ?? 1) + 1,
+            detail: `${detail} 已排除 ${failedEmail}，改为切换到 ${next.email}。`,
+          };
+          await this.#saveTx(currentTx);
+          return "retry";
+        }
+      }
+
+      this.#deps.setGate(true);
+      currentTx = {
+        ...currentTx,
+        ...(currentTx.softSwitch ? { allowInterrupt: true } : {}),
+        phase: "recovery",
+        excludedAccountIds: [...excluded],
+        detail: `${detail} 已排除 ${failedEmail}，暂无其他可用候选账号，未回滚原账号。`,
+      };
+      await this.#saveTx(currentTx);
+      return "stop";
+    };
+
+    while (!this.#disposed) {
+      let externalBlocked = false;
+      let pidCheckFailed = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const allPids = await this.#deps.listAgyPids().catch(() => null);
+        if (allPids === null) {
+          pidCheckFailed = true;
+          break;
+        }
+        const managedPids = new Set(
+          this.#deps.bridges().map((b) => b.childPid).filter((p): p is number => typeof p === "number" && p > 0),
+        );
+        externalBlocked = allPids.some((pid) => !managedPids.has(pid));
+        if (!externalBlocked) break;
+        if (attempt < 2) await this.#waitDrainStep(150);
+      }
+      if (pidCheckFailed) {
+        if (isPreCommitSoftSwitch()) {
+          await this.#abortSoftSwitch(currentTx, "无法检查本机 AGY 进程状态，已放弃本次空闲预切换。");
+          return;
+        }
+        if (await handleNonTargetFailure("无法检查本机 AGY 进程状态。") === "retry") continue;
+        return;
+      }
+      if (externalBlocked) {
+        if (isPreCommitSoftSwitch()) {
+          await this.#abortSoftSwitch(currentTx, "检测到 Paseo 外部仍有 AGY 进程运行，已放弃本次空闲预切换。");
+          return;
+        }
+        if (await handleNonTargetFailure("检测到 Paseo 外部仍有正在运行的 AGY 进程。") === "retry") continue;
+        return;
+      }
+
+      const drainDeadline = this.#now() + (currentTx.interruptedIds.length > 0 ? 0 : isPreCommitSoftSwitch() ? 2_000 : 5_000);
+      let interruptAttempted = false;
+      let hardDeadline = drainDeadline + 12_000;
+      let verifiedSessions: ManagedSessionSummary[] = [];
+      let verifiedNativeIds: Record<string, string[]> = { ...currentTx.originalNativeIds };
+      let drainOutcome: "ready" | "retry" | "stop" = "stop";
+
+      while (true) {
+        if (this.#disposed) return;
+        if (this.#cancelRequested && isCancelable()) {
+          await this.#abortByUserCancel(currentTx);
+          return;
+        }
+
+        const [sessions, bridges] = await Promise.all([
+          this.#deps.listSessions(api).catch(() => null),
+          Promise.resolve(this.#deps.bridges()),
+        ]);
+        if (!sessions) {
+          if (isPreCommitSoftSwitch()) {
+            await this.#abortSoftSwitch(currentTx, "无法读取 Paseo 会话列表，已放弃本次空闲预切换。");
+            drainOutcome = "stop";
+            break;
+          }
+          drainOutcome = await handleNonTargetFailure("无法读取 Paseo 会话列表。");
+          break;
+        }
+
+        const pendingQuotaIds = new Set(
+          this.#deps.state.current.pendingResumes.filter((r) => r.confirmed && r.origin !== "switch").map((r) => r.agentId),
+        );
+        const live = sessions.filter((s) =>
+          !s.archived &&
+          (pendingQuotaIds.has(s.id) ? true : s.status !== "closed" && (s.status !== "error" || currentTx.ids.includes(s.id))),
+        );
+
+        const bridgeByAgent = new Map(bridges.filter((b) => b.agentId).map((b) => [b.agentId!, b]));
+        for (const b of bridges) {
+          if (b.agentId && b.ready && b.sessionIds.length) verifiedNativeIds[b.agentId] = [...b.sessionIds];
+        }
+        // Also preserve nativeIds from pending resumes if bridge is temporarily detached.
+        for (const r of this.#deps.state.current.pendingResumes) {
+          if (r.nativeIds.length && !verifiedNativeIds[r.agentId]?.length) {
+            verifiedNativeIds[r.agentId] = [...r.nativeIds];
+          }
+        }
+
+        const busyAgents = live.filter((s) => {
+          const b = bridgeByAgent.get(s.id);
+          return s.status === "running" || s.status === "waiting_permission" || Boolean(b?.busy);
+        });
+        if (isPreCommitSoftSwitch() && busyAgents.length > 0) {
+          await this.#abortSoftSwitch(currentTx, "检测到会话已开始运行，已放弃本次空闲预切换。");
+          drainOutcome = "stop";
+          break;
+        }
+        const unreadyAttached = live.some((s) => {
+          const b = bridgeByAgent.get(s.id);
+          if (!b) return false;
+          const hasKnownNative = Boolean(verifiedNativeIds[s.id]?.length);
+          if (excluded.size > 0 && !b.ready) return false;
+          if (hasKnownNative && !b.ready) return false;
+          return !b.ready || (!hasKnownNative && !b.sessionIds.length);
+        });
+
+        if (!busyAgents.length && !unreadyAttached) {
+          if (currentTx.interruptedIds.length) {
+            await this.#confirmInterruptedResumes(currentTx);
+          }
+          verifiedSessions = live;
+          drainOutcome = "ready";
+          break;
+        }
+
+        const now = this.#now();
+        if (now >= hardDeadline) {
+          if (isPreCommitSoftSwitch()) {
+            await this.#abortSoftSwitch(currentTx, "会话尚未就绪，已放弃本次空闲预切换。");
+            drainOutcome = "stop";
+            break;
+          }
+          drainOutcome = await handleNonTargetFailure("等待运行中的回合结束超时。");
+          break;
+        }
+
+        if (now >= drainDeadline && !interruptAttempted) {
+          interruptAttempted = true;
+          if (!currentTx.allowInterrupt) {
+            if (isPreCommitSoftSwitch()) {
+              await this.#abortSoftSwitch(currentTx, "会话尚未就绪，已放弃本次空闲预切换。");
+              drainOutcome = "stop";
+              break;
+            }
+            drainOutcome = await handleNonTargetFailure("仍有运行中的回合等待结束。");
+            break;
+          }
+          if (this.#cancelRequested && isCancelable()) {
+            await this.#abortByUserCancel(currentTx);
+            drainOutcome = "stop";
+            break;
+          }
+          this.#cancelRequested = false;
+          currentTx = await this.#interruptBusySessions(currentTx, busyAgents, bridgeByAgent);
+          hardDeadline = this.#now() + 10_000;
+          continue;
+        }
+
+        await this.#waitDrainStep(200);
+      }
+
+      if (drainOutcome === "retry") continue;
+      if (drainOutcome === "stop") return;
+
+      // Re-check automatic target freshness before committing destructive bridge shutdown.
+      if (currentTx.auto && this.#deps.isTargetFreshForSwitch) {
+        const stillFresh = await this.#deps.isTargetFreshForSwitch(
+          currentTx.accountId,
+          currentTx.requiredGroups,
+          { softSwitch: isPreCommitSoftSwitch() },
+        ).catch(() => false);
+        if (!stillFresh) {
+          if (isPreCommitSoftSwitch()) {
+            await this.#abortSoftSwitch(currentTx, "候选账号核验后不再满足预切换条件，已放弃本次空闲预切换。");
+            return;
+          }
+          if (await handleTargetFailure(currentTx.accountId, currentTx.targetEmail, "target-not-fresh", "候选账号额度在切号前已变化或不可用。") === "retry") continue;
+          return;
+        }
+      }
+
+      // Final instantaneous idle check right before shutting down bridges on a soft switch.
+      if (isPreCommitSoftSwitch()) {
+        const bridgesBusy = this.#deps.bridges().some((b) => b.busy);
+        const latestSessions = bridgesBusy ? null : await this.#deps.listSessions(api).catch(() => null);
+        const sessionsBusy = !latestSessions || latestSessions.some(
+          (s) => !s.archived && (s.status === "running" || s.status === "waiting_permission"),
+        );
+        if (bridgesBusy || sessionsBusy || this.#deps.bridges().some((b) => b.busy)) {
+          await this.#abortSoftSwitch(currentTx, "检测到会话已开始运行，已放弃本次空闲预切换。");
+          return;
+        }
+      }
+
+      const allIds = [...new Set([...currentTx.ids, ...verifiedSessions.map((s) => s.id)])];
+      currentTx = {
+        ...currentTx,
+        phase: "switching",
+        ids: allIds,
+        originalNativeIds: verifiedNativeIds,
+        detail: "正在安全关闭旧会话进程并写入新登录。",
+      };
+      await this.#saveTx(currentTx);
+
+      let bridgeClosedOk = false;
+      try {
+        await this.#deps.closeBridges(8_000);
+        // Brief grace wait for OS process handle cleanup.
+        for (let i = 0; i < PID_EXIT_POLL_ATTEMPTS; i++) {
+          const pids = await this.#deps.listAgyPids();
+          if (!pids.length) break;
+          if (i === PID_EXIT_POLL_ATTEMPTS - 1) throw new Error("仍有 AGY 进程未完全退出。");
+          await this.#sleep(PID_EXIT_POLL_INTERVAL_MS);
+        }
+        bridgeClosedOk = true;
+      } catch {
+        bridgeClosedOk = false;
+      }
+      if (!bridgeClosedOk) {
+        if (await handleNonTargetFailure("旧会话进程退出未完成。") === "retry") continue;
+        return;
+      }
+
+      let incumbent: string | null | undefined;
+      try {
+        incumbent = await this.#deps.readCurrentEmail(true);
+      } catch {
+        if (await handleNonTargetFailure("读取当前登录状态失败。") === "retry") continue;
+        return;
+      }
+
+      const alreadyOnTarget = sameEmail(incumbent, currentTx.targetEmail);
+      if (!alreadyOnTarget && incumbent !== null && !sameLogin(incumbent, currentTx.priorEmail)) {
+        this.#deps.setGate(true);
+        await this.#saveTx({
+          ...currentTx,
+          phase: "recovery",
+          excludedAccountIds: [...excluded],
+          detail: "切换期间检测到本机登录已变化，请核对后重试。",
+        });
+        return;
+      }
+
+      // Write target credential (unless target is already committed) and verify deterministically.
+      if (!alreadyOnTarget) {
+        let writeError: unknown = null;
+        try {
+          await this.#deps.writeAccountCredential(currentTx.accountId);
+        } catch (err) {
+          writeError = err;
+        }
+
+        let actualEmail: string | null = null;
+        let verifyReadFailed = false;
+        try {
+          actualEmail = await this.#deps.readCurrentEmail(true);
+        } catch {
+          verifyReadFailed = true;
+        }
+        if (verifyReadFailed) {
+          if (isDefiniteTargetWriteError(writeError)) {
+            if (await handleTargetFailure(currentTx.accountId, currentTx.targetEmail, "target-write-failed", "写入目标账号凭据失败。") === "retry") continue;
+            return;
+          }
+          if (await handleNonTargetFailure("写入后核对当前登录状态失败。") === "retry") continue;
+          return;
+        }
+        if (!sameEmail(actualEmail, currentTx.targetEmail)) {
+          if (sameLogin(actualEmail, currentTx.priorEmail) || actualEmail === null) {
+            if (isDefiniteTargetWriteError(writeError) || writeTransientRetried.has(currentTx.accountId)) {
+              if (await handleTargetFailure(currentTx.accountId, currentTx.targetEmail, "target-write-failed", "写入目标账号凭据失败。") === "retry") continue;
+              return;
+            }
+            writeTransientRetried.add(currentTx.accountId);
+            if (await handleNonTargetFailure("写入新账号凭据遇到临时错误。") === "retry") continue;
+            return;
+          }
+          this.#deps.setGate(true);
+          await this.#saveTx({
+            ...currentTx,
+            phase: "recovery",
+            excludedAccountIds: [...excluded],
+            detail: "账号凭据状态不确定，请检查本机登录并点击重试恢复。",
+          });
+          return;
+        }
+      }
+
+      // Credential committed! Only automatic switches trigger the 5m cooldown & departed list;
+      // manual switches clear stale cooldown so automation remains unblocked on the user-chosen account.
+      const committedAt = this.#now();
+      const priorAcct = this.#deps.getAccountByEmail(currentTx.priorEmail);
+      await this.#deps.state.update((draft) => {
+        if (currentTx.auto) {
+          const prevDeparted = committedAt < draft.cooldown.until ? draft.cooldown.departedAccountIds : [];
+          const departedSet = new Set(prevDeparted);
+          if (originPriorAccountId && originPriorAccountId !== currentTx.accountId) departedSet.add(originPriorAccountId);
+          if (priorAcct && priorAcct.id !== currentTx.accountId) departedSet.add(priorAcct.id);
+          for (const ex of excluded) {
+            if (ex !== currentTx.accountId) departedSet.add(ex);
+          }
+          departedSet.delete(currentTx.accountId);
+          draft.cooldown = {
+            until: committedAt + COOLDOWN_MS,
+            departedAccountIds: [...departedSet],
+            lastAutoSwitchAt: committedAt,
+          };
+        } else {
+          draft.cooldown = {
+            until: 0,
+            departedAccountIds: [],
+            ...(draft.cooldown.lastAutoSwitchAt ? { lastAutoSwitchAt: draft.cooldown.lastAutoSwitchAt } : {}),
+          };
+        }
+        draft.lastUsedAt[currentTx.accountId] = committedAt;
+        if (draft.transaction) {
+          draft.transaction = {
+            ...currentTx,
+            excludedAccountIds: [...excluded],
+            phase: "reloading",
+            detail: "已切换到目标账号，正在恢复原会话并核对登录。",
+          };
+        }
+      });
+      currentTx = this.transaction!;
+
+      const verifyRes = await this.#reloadAndVerify(currentTx, api);
+      if (verifyRes.allVerified) return;
+
+      const outcomeValues = Object.values(verifyRes.outcomes);
+      const verifiedCount = outcomeValues.filter((o) => o.verified).length;
+      const hasLoginMismatch = outcomeValues.some((o) => !o.verified && o.reason === "login-mismatch");
+      const hasNativeMismatch = outcomeValues.some((o) => !o.verified && o.reason === "native-id-mismatch");
+      if (verifiedCount === 0 && currentTx.ids.length > 0 && !hasNativeMismatch) {
+        const nextRounds = (currentTx.reloadFailureRounds ?? 0) + 1;
+        if (hasLoginMismatch || nextRounds >= MAX_POST_WRITE_RELOAD_ROUNDS) {
+          if (await handleTargetFailure(
+            currentTx.accountId,
+            currentTx.targetEmail,
+            hasLoginMismatch ? "target-auth-failed" : "target-runtime-not-ready",
+            hasLoginMismatch ? "新账号登录核验失败。" : "新账号会话连续多次未能就绪，判定为目标账号异常。",
+          ) === "retry") continue;
+          return;
+        }
+        await this.#saveTx({
+          ...currentTx,
+          phase: "recovery",
+          excludedAccountIds: [...excluded],
+          outcomes: verifyRes.outcomes,
+          reloadFailureRounds: nextRounds,
+          detail: "新账号会话尚未就绪，将自动重试一次，若仍失败将排除该账号并改切备用账号。",
+        });
+        return;
+      }
+      return;
+    }
+  }
+
+  async #interruptBusySessions(
+    tx: SwitchTransaction,
+    busyAgents: readonly ManagedSessionSummary[],
+    bridgeByAgent: ReadonlyMap<string, BridgeSnapshot>,
+  ): Promise<SwitchTransaction> {
+    const interrupted: string[] = [...tx.interruptedIds];
+    const nativeMap = { ...tx.originalNativeIds };
+    const newResumes: PendingResume[] = [];
+
+    await Promise.allSettled(busyAgents.map(async (session) => {
+      const agent = await this.#deps.fetchAgent(session.id).catch(() => null);
+      const bridge = bridgeByAgent.get(session.id);
+      const turnId = agent?.activeTurn?.turnId;
+      const nativeIds = bridge?.sessionIds.length ? [...bridge.sessionIds] : (nativeMap[session.id] ?? []);
+      if (!agent || !turnId || !nativeIds.length) return;
+      const tail = await this.#deps.fetchTailTimeline(session.id).catch(() => null);
+      const seqEnd = tail?.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0) ?? 0;
+
+      await this.#deps.cancelAgent(session.id);
+      interrupted.push(session.id);
+      nativeMap[session.id] = nativeIds;
+      newResumes.push({
+        agentId: session.id,
+        turnId,
+        origin: "switch",
+        switchId: tx.id,
+        nativeIds,
+        failedEmail: bridge?.email ?? tx.priorEmail ?? undefined,
+        modelId: agent.model ?? session.modelId,
+        timelineSeqEnd: seqEnd,
+        lastUserMessageAt: agent.lastUserMessageAt ?? undefined,
+        createdAt: this.#now(),
+        confirmed: false,
+        dispatchState: "pending",
+        messageId: deterministicResumeMessageId(session.id, turnId),
+      });
+    }));
+
+    const nextTx: SwitchTransaction = {
+      ...tx,
+      ids: [...new Set([...tx.ids, ...interrupted])],
+      interruptedIds: [...new Set(interrupted)],
+      originalNativeIds: nativeMap,
+      detail: "正在中止未结束的回合，准备安全切换。",
+    };
+
+    await this.#deps.state.update((draft) => {
+      draft.transaction = nextTx;
+      for (const r of newResumes) {
+        const dedup = resumeDedupKey(r.agentId, r.turnId);
+        if (!draft.sentKeys.includes(dedup) && !draft.pendingResumes.some((x) => x.agentId === r.agentId && x.turnId === r.turnId)) {
+          draft.pendingResumes.push(r);
+        }
+      }
+    });
+    return nextTx;
+  }
+
+  async settleTurnOutcome(agentId: string, turnId: string, kind: "completed" | "failed" | "canceled"): Promise<void> {
+    await this.#deps.state.update((draft) => {
+      const idx = draft.pendingResumes.findIndex((r) => r.agentId === agentId && r.turnId === turnId && r.origin === "switch");
+      if (idx === -1) return;
+      if (kind === "canceled") {
+        draft.pendingResumes[idx]!.confirmed = true;
+      } else if (kind === "completed") {
+        draft.pendingResumes.splice(idx, 1);
+      }
+    });
+  }
+
+  async #confirmInterruptedResumes(tx: SwitchTransaction): Promise<void> {
+    const unconfirmed = this.#deps.state.current.pendingResumes.filter(
+      (r) => r.origin === "switch" && r.switchId === tx.id && !r.confirmed,
+    );
+    if (!unconfirmed.length) return;
+    for (const row of unconfirmed) {
+      const tail = await this.#deps.fetchTailTimeline(row.agentId).catch(() => null);
+      const completedNormally = tail?.entries.some((e) => e.turnId === row.turnId && e.item.type === "turn_completed");
+      const stillRunningOriginal = Boolean(
+        tail?.agent && (tail.agent.activeTurn?.turnId === row.turnId || tail.agent.status === "running"),
+      );
+      await this.#deps.state.update((draft) => {
+        const idx = draft.pendingResumes.findIndex((r) => r.agentId === row.agentId && r.turnId === row.turnId);
+        if (idx === -1) return;
+        if (completedNormally || stillRunningOriginal) draft.pendingResumes.splice(idx, 1);
+        else draft.pendingResumes[idx]!.confirmed = true;
+      });
+    }
+  }
+
+  async #reloadAndVerify(
+    tx: SwitchTransaction,
+    api?: HostApi,
+  ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"] }> {
+    const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
+
+    await this.#saveTx({ ...tx, phase: "reloading", detail: "正在恢复原会话并核对新登录账号。" });
+
+    const runVerifyPass = async () => {
+      const targetsToReload = tx.ids.filter((id) => !outcomes[id]?.verified);
+      for (let offset = 0; offset < targetsToReload.length; offset += 4) {
+        if (this.#disposed) return;
+        const batch = targetsToReload.slice(offset, offset + 4);
+        await Promise.all(batch.map(async (id) => {
+          const expectedNatives = tx.originalNativeIds[id] ?? [];
+          const existing = this.#deps.bridges().find((b) => b.agentId === id);
+          if (existing?.ready && sameEmail(existing.email, tx.targetEmail) &&
+              (!expectedNatives.length || expectedNatives.every((nid) => existing.sessionIds.includes(nid)))) {
+            outcomes[id] = { email: existing.email, verified: true };
+            return;
+          }
+          try {
+            await this.#deps.reloadAgent(id, api);
+            const ok = await this.#waitForBridge(id, tx.targetEmail, expectedNatives, 10_000);
+            outcomes[id] = ok;
+          } catch {
+            outcomes[id] = { email: null, verified: false, reason: "reload-failed" };
+          }
+        }));
+      }
+    };
+
+    await runVerifyPass();
+    if (!this.#disposed && !tx.ids.every((id) => outcomes[id]?.verified)) {
+      await this.#sleep(1_000);
+      if (!this.#disposed) await runVerifyPass();
+    }
+
+    const allVerified = tx.ids.every((id) => outcomes[id]?.verified);
+    if (!allVerified) {
+      await this.#saveTx({
+        ...tx,
+        phase: "recovery",
+        outcomes,
+        detail: "部分会话尚未完成新账号核验，将自动重试恢复。",
+      });
+      return { allVerified: false, outcomes };
+    }
+
+    this.#deps.setGate(false);
+    await this.#saveTx({
+      ...tx,
+      phase: "ready",
+      outcomes,
+      reloadFailureRounds: 0,
+      completedAt: this.#now(),
+      detail: "已切换账号并核对全部会话。",
+    });
+    this.#triggerResumes("all");
+    return { allVerified: true, outcomes };
+  }
+
+  async #waitForBridge(
+    agentId: string,
+    expectedEmail: string,
+    expectedNatives: readonly string[],
+    timeoutMs: number,
+  ): Promise<{ email: string | null; verified: boolean; reason?: string }> {
+    const deadline = this.#now() + timeoutMs;
+    let lastReason = "runtime-not-ready";
+    let lastEmail: string | null = null;
+    while (this.#now() < deadline && !this.#disposed) {
+      const bridge = this.#deps.bridges().find((b) => b.agentId === agentId);
+      if (bridge && !bridge.busy && bridge.ready) {
+        lastEmail = bridge.email;
+        if (!sameEmail(bridge.email, expectedEmail)) {
+          lastReason = "login-mismatch";
+        } else if (expectedNatives.length && !expectedNatives.every((nid) => bridge.sessionIds.includes(nid))) {
+          lastReason = "native-id-mismatch";
+        } else {
+          return { email: bridge.email, verified: true };
+        }
+      }
+      await this.#sleep(200);
+    }
+    return { email: lastEmail, verified: false, reason: lastReason };
+  }
+
+  async #processOneResume(
+    resume: PendingResume,
+    currentEmail: string,
+    activeAccountId: string,
+    activeQuota: NormalizedAccountQuota | undefined,
+    tx: SwitchTransaction | null,
+  ): Promise<void> {
+    // Reconcile previously dispatched or prepared resumes first.
+    if (resume.dispatchState === "prepared") {
+      await this.#deps.state.update((draft) => {
+        const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+        if (item && item.dispatchState === "prepared") item.dispatchState = "pending";
+      });
+      resume = { ...resume, dispatchState: "pending" };
+    } else if (resume.dispatchState === "dispatched") {
+      const tail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+      if (tail && timelineHasMessageId(tail, resume.messageId)) {
+        await this.#markSent(resume);
+        return;
+      }
+      if (tail && (!tail.agent || tail.agent.archivedAt || hasNewActivityAfterTurn(tail, resume.turnId, resume.lastUserMessageAt))) {
+        await this.#removePending(resume.agentId, resume.turnId, true);
+        return;
+      }
+      if (resume.dispatchedAt && this.#now() - resume.dispatchedAt >= DISPATCH_CHECK_TIMEOUT_MS) {
+        await this.#deps.state.update((draft) => {
+          const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+          if (item && item.dispatchState === "dispatched") {
+            item.dispatchState = "needs-user-check";
+            item.lastError = "未在 60 秒内确认续跑消息已启动，请核对会话后决定是否手动补发。";
+          }
+        });
+      }
+      return;
+    }
+
+    // Eligibility checks for `pending` resumes: never resume a switch-interrupted turn on the original exhausted account.
+    if (resume.origin === "switch" && resume.switchId) {
+      const switchedAway = !sameEmail(resume.failedEmail, currentEmail) && (!tx || tx.phase === "ready");
+      if (!switchedAway) {
+        // Also allow if original account is reached after a verified intermediate handoff.
+        const returnedAfterHandoff = tx?.phase === "ready" && sameEmail(tx.targetEmail, currentEmail) &&
+          tx.priorEmail && !sameEmail(tx.priorEmail, currentEmail) && (tx.completedAt ?? 0) > resume.createdAt;
+        if (!returnedAfterHandoff) return;
+      }
+    } else if (resume.origin !== "switch" && sameEmail(resume.failedEmail, currentEmail)) {
+      // Same-account quota recovery requires a real verified return after failure AND fresh positive quota.
+      const returned = tx?.phase === "ready" && sameEmail(tx.targetEmail, currentEmail) &&
+        tx.priorEmail && !sameEmail(tx.priorEmail, currentEmail) && (tx.completedAt ?? 0) > resume.createdAt;
+      if (!returned) return;
+    }
+
+    const tail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+    const agent = tail?.agent;
+    if (!agent || agent.archivedAt || hasNewActivityAfterTurn(tail, resume.turnId, resume.lastUserMessageAt)) {
+      await this.#removePending(resume.agentId, resume.turnId, true);
+      return;
+    }
+    if (agent.activeTurn || agent.pendingPermissions?.length || !["idle", "closed", "error"].includes(agent.status)) {
+      return;
+    }
+
+    // Verify positive balance for the session's CURRENT model (handles model changes before resume).
+    if (!activeQuota || activeQuota.forbidden || activeQuota.restricted) return;
+    const modelId = agent.model ?? resume.modelId;
+    const groupId = resolveGroupForModel(modelId, activeQuota.groups);
+    const group = groupId ? activeQuota.groups.find((g) => g.groupId === groupId) : activeQuota.groups[0];
+    if (!group) return;
+    const now = this.#now();
+    const hasPositive = [group.w5h, group.weekly].every((w) =>
+      isWindowUsable(w, now, ACTIVE_FRESH_MAX_AGE_MS) && w.remaining > 0,
+    );
+    if (!hasPositive) return;
+
+    // Ensure the bridge is actually reloaded on `currentEmail` and ready.
+    let bridge = this.#deps.bridges().find((b) => b.agentId === resume.agentId);
+    if (!bridge || !bridge.ready || !sameEmail(bridge.email, currentEmail) || agent.status !== "idle") {
+      try {
+        await this.#deps.reloadAgent(resume.agentId);
+        const verified = await this.#waitForBridge(resume.agentId, currentEmail, resume.nativeIds, 8_000);
+        if (!verified.verified) return;
+      } catch {
+        return;
+      }
+      bridge = this.#deps.bridges().find((b) => b.agentId === resume.agentId);
+      if (!bridge?.ready || bridge.busy || !sameEmail(bridge.email, currentEmail)) return;
+    }
+
+    // Two-phase dispatch: prepared -> recheck -> dispatched -> send -> confirm
+    await this.#deps.state.update((draft) => {
+      const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+      if (item && item.dispatchState === "pending") item.dispatchState = "prepared";
+    });
+
+    const latestTail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+    if (!latestTail?.agent || latestTail.agent.status !== "idle" || latestTail.agent.activeTurn ||
+        hasNewActivityAfterTurn(latestTail, resume.turnId, resume.lastUserMessageAt)) {
+      await this.#deps.state.update((draft) => {
+        const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+        if (item && item.dispatchState === "prepared") item.dispatchState = "pending";
+      });
+      return;
+    }
+
+    const dispatchedAt = this.#now();
+    await this.#deps.state.update((draft) => {
+      const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+      if (item && item.dispatchState === "prepared") {
+        item.dispatchState = "dispatched";
+        item.dispatchedAt = dispatchedAt;
+      }
+    });
+
+    try {
+      await this.#deps.sendResumeMessage(resume.agentId, resume.messageId, CONTINUATION_PROMPT);
+    } catch (error) {
+      // Only roll back to pending on definite pre-send schema/client rejections.
+      if (error instanceof Error && (error.name === "ZodError" || error.message.includes("Update the Paseo host"))) {
+        await this.#deps.state.update((draft) => {
+          const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+          if (item && item.dispatchState === "dispatched") {
+            item.dispatchState = "pending";
+            item.dispatchedAt = undefined;
+          }
+        });
+      }
+      return;
+    }
+
+    // Briefly wait for confirmation in timeline.
+    for (let i = 0; i < 6; i++) {
+      await this.#sleep(250);
+      const checkTail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+      if (checkTail && timelineHasMessageId(checkTail, resume.messageId)) {
+        await this.#markSent(resume);
+        return;
+      }
+    }
+  }
+
+  async #markSent(resume: PendingResume): Promise<void> {
+    await this.#removePending(resume.agentId, resume.turnId, true);
+  }
+
+  async #removePending(agentId: string, turnId: string, addSentDedup: boolean): Promise<void> {
+    const key = resumeDedupKey(agentId, turnId);
+    await this.#deps.state.update((draft) => {
+      draft.pendingResumes = draft.pendingResumes.filter((r) => !(r.agentId === agentId && r.turnId === turnId));
+      if (addSentDedup && !draft.sentKeys.includes(key)) {
+        draft.sentKeys.push(key);
+      }
+    });
+    this.#deps.onChanged?.();
+  }
+
+  async #saveTx(tx: SwitchTransaction): Promise<void> {
+    await this.#deps.state.update((draft) => {
+      draft.transaction = tx;
+    });
+    this.#deps.onChanged?.();
+  }
+}

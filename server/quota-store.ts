@@ -1,0 +1,596 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import type { Account, QuotaMonitorView, QuotaRefreshView, RefreshReadingView } from "../shared/contracts.ts";
+import { BackendError, type BackendAccount, type BackendQuota } from "./managed-backend.ts";
+
+export type CanonicalGroupId = "gemini" | "claude-gpt" | string;
+
+export interface WindowReading {
+  remaining: number | null; // 0..1 fraction
+  resetAt: number | null;   // unix ms
+  observedAt: number;       // unix ms
+}
+
+export interface NormalizedGroup {
+  groupId: CanonicalGroupId;
+  name: string;
+  w5h: WindowReading | null;
+  weekly: WindowReading | null;
+}
+
+export interface NormalizedAccountQuota {
+  fetchedAt: number;
+  tier: string | null;
+  isPro: boolean;
+  forbidden: boolean;
+  restricted: boolean;
+  groups: NormalizedGroup[];
+  modelNames: Set<string>;
+}
+
+export interface StandbySample {
+  accountId: string;
+  email: string;
+  source: "live" | "cache" | "skipped";
+  skipReason?: string;
+  quota?: NormalizedAccountQuota;
+}
+
+export const STANDBY_CACHE_MAX_AGE_MS = 15 * 60_000;
+export const ACTIVE_FRESH_MAX_AGE_MS = 3 * 60_000;
+const REFRESH_CONCURRENCY = 2;
+const REFRESH_STAGGER_MS = 250;
+const DEFAULT_FETCH_TIMEOUT_MS = 45_000;
+const ELECTION_FETCH_TIMEOUT_MS = 30_000;
+const RETRY_BACKOFF_MS = [1_500, 3_500, 5_000] as const;
+const SECOND_PASS_DELAY_MS = 2_500;
+const LOW_THRESHOLD = 0.10;
+const EXHAUSTED_THRESHOLD = 0;
+
+function hasQuotaReadings(quota: NormalizedAccountQuota | undefined): boolean {
+  return Boolean(quota?.groups.some((g) => g.w5h !== null || g.weekly !== null));
+}
+
+export function isPaidProTier(tier?: string | null): boolean {
+  return /^(?:pro|google ai pro|ultra|google ai ultra)$/i.test(tier?.trim() ?? "");
+}
+
+export function canonicalGroupId(groupName: string): CanonicalGroupId {
+  const lower = groupName.trim().toLowerCase();
+  if (lower.includes("gemini") && !lower.includes("claude") && !lower.includes("gpt")) return "gemini";
+  if (lower.includes("claude") || lower.includes("gpt") || lower.includes("3p")) return "claude-gpt";
+  return lower.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "default";
+}
+
+/**
+ * Dynamically maps any model ID (including future models like gemini-4-argon or claude-opus-5-6)
+ * to its quota group without requiring hardcoded model catalogs.
+ */
+export function resolveGroupForModel(modelId: string | undefined, availableGroups: readonly NormalizedGroup[]): CanonicalGroupId | null {
+  if (!modelId) return null;
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.includes("claude") || lower.includes("gpt") || lower.includes("opus") || lower.includes("sonnet")) {
+    return availableGroups.find((g) => g.groupId === "claude-gpt")?.groupId ?? "claude-gpt";
+  }
+  if (lower.includes("gemini") || lower.includes("orchestrator")) {
+    return availableGroups.find((g) => g.groupId === "gemini")?.groupId ?? "gemini";
+  }
+  return availableGroups.length === 1 ? availableGroups[0]!.groupId : null;
+}
+
+export function parseResetMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const iso = /^(\d{4})-(\d\d)-(\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/u.exec(value.trim());
+  if (!iso) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+export function isWindowUsable(reading: WindowReading | null | undefined, now: number, maxAgeMs: number): reading is WindowReading & { remaining: number } {
+  if (!reading || reading.remaining === null || !Number.isFinite(reading.remaining)) return false;
+  if (reading.observedAt > now + 5_000 || now - reading.observedAt > maxAgeMs) return false;
+  // If a known reset boundary has passed since observation, the old sample is stale (do NOT assume it refilled).
+  if (reading.resetAt !== null && reading.resetAt <= now && reading.observedAt < reading.resetAt) return false;
+  return true;
+}
+
+export function normalizeQuota(quota: BackendQuota, observedAtFallback: number): NormalizedAccountQuota {
+  let maxObserved = 0;
+  const groups: NormalizedGroup[] = quota.groups.map((group) => {
+    const groupId = canonicalGroupId(group.name);
+    let w5h: WindowReading | null = null;
+    let weekly: WindowReading | null = null;
+    for (const bucket of group.buckets) {
+      if (bucket.disabled) continue;
+      const win = bucket.window.trim().toLowerCase();
+      const observedAt = bucket.observedAt ?? (quota.lastUpdated ? quota.lastUpdated * 1000 : observedAtFallback);
+      maxObserved = Math.max(maxObserved, observedAt);
+      const reading: WindowReading = {
+        remaining: Number.isFinite(bucket.remainingFraction) ? Math.min(1, Math.max(0, bucket.remainingFraction)) : null,
+        resetAt: parseResetMs(bucket.resetTime),
+        observedAt,
+      };
+      if (win === "5h") w5h = reading;
+      else if (win === "weekly") weekly = reading;
+    }
+    return { groupId, name: group.name, w5h, weekly };
+  });
+
+  const fetchedAt = maxObserved > 0 ? maxObserved : (quota.lastUpdated ? quota.lastUpdated * 1000 : observedAtFallback);
+  return {
+    fetchedAt,
+    tier: quota.subscriptionTier,
+    isPro: isPaidProTier(quota.subscriptionTier),
+    forbidden: quota.forbidden,
+    restricted: Boolean(quota.automationRestricted),
+    groups,
+    modelNames: new Set(quota.models.map((m) => m.name.trim().toLowerCase())),
+  };
+}
+
+export interface BackendLike {
+  listAccounts(): Promise<BackendAccount[]>;
+  fetchQuota(accountId: string, timeoutMs?: number): Promise<BackendQuota>;
+}
+
+/**
+ * Single source of truth for account metadata & quota across UI, Monitor, Election, and Recovery.
+ */
+export class QuotaStore {
+  readonly #backend: BackendLike;
+  readonly #now: () => number;
+  readonly #sleep: (ms: number) => Promise<void>;
+  readonly #onProgress?: () => void;
+  #accounts: BackendAccount[] = [];
+  #liveQuotas = new Map<string, NormalizedAccountQuota>();
+  #inFlight = new Map<string, Promise<NormalizedAccountQuota>>();
+  #refreshView: QuotaRefreshView | undefined;
+  #refreshPromise: Promise<void> | undefined;
+  #lastRefreshAllAt = 0;
+  #lastTransientFailureIds: string[] = [];
+  #lastSyncError = "";
+
+  constructor(
+    backend: BackendLike,
+    options: { now?: () => number; sleep?: (ms: number) => Promise<void>; onProgress?: () => void } = {},
+  ) {
+    this.#backend = backend;
+    this.#now = options.now ?? Date.now;
+    this.#sleep = options.sleep ?? sleep;
+    this.#onProgress = options.onProgress;
+  }
+
+  accounts(): readonly BackendAccount[] {
+    return this.#accounts;
+  }
+
+  lastSyncError(): string {
+    return this.#lastSyncError;
+  }
+
+  lastRefreshAllAt(): number {
+    return this.#lastRefreshAllAt;
+  }
+
+  lastTransientFailureIds(): readonly string[] {
+    return this.#lastTransientFailureIds;
+  }
+
+  refreshView(): QuotaRefreshView | undefined {
+    return this.#refreshView;
+  }
+
+  getAccount(accountId: string): BackendAccount | undefined {
+    return this.#accounts.find((a) => a.id === accountId);
+  }
+
+  findAccountByEmail(email: string | null | undefined): BackendAccount | undefined {
+    if (!email) return undefined;
+    const lower = email.toLowerCase();
+    return this.#accounts.find((a) => a.email.toLowerCase() === lower);
+  }
+
+  getQuota(accountId: string): NormalizedAccountQuota | undefined {
+    const live = this.#liveQuotas.get(accountId);
+    if (live) return live;
+    const stored = this.getAccount(accountId)?.quota;
+    return stored ? normalizeQuota(stored, this.#now()) : undefined;
+  }
+
+  invalidateAccount(accountId: string): void {
+    this.#liveQuotas.delete(accountId);
+  }
+
+  async syncAccounts(): Promise<readonly BackendAccount[]> {
+    try {
+      const list = await this.#backend.listAccounts();
+      this.#accounts = list;
+      this.#lastSyncError = "";
+      const validIds = new Set(list.map((a) => a.id));
+      for (const id of this.#liveQuotas.keys()) {
+        if (!validIds.has(id)) this.#liveQuotas.delete(id);
+      }
+      for (const acct of list) {
+        if (acct.disabled) {
+          this.#liveQuotas.delete(acct.id);
+          continue;
+        }
+        if (acct.quota) {
+          const parsed = normalizeQuota(acct.quota, this.#now());
+          const prev = this.#liveQuotas.get(acct.id);
+          const wouldClobber = hasQuotaReadings(prev) && !hasQuotaReadings(parsed) && !parsed.forbidden && !parsed.restricted;
+          if (!wouldClobber && (!prev || parsed.fetchedAt > prev.fetchedAt)) {
+            this.#liveQuotas.set(acct.id, parsed);
+          }
+        }
+      }
+      return list;
+    } catch (error) {
+      this.#lastSyncError = "本机账号管理服务暂不可用，当前显示上次读取状态。";
+      throw error;
+    }
+  }
+
+  async fetchAccountQuota(
+    accountId: string,
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    options: { retries?: number; retryDelaysMs?: readonly number[] } = {},
+  ): Promise<NormalizedAccountQuota> {
+    const active = this.#inFlight.get(accountId);
+    if (active) return active;
+
+    const maxRetries = options.retries ?? 2;
+    const delays = options.retryDelaysMs ?? RETRY_BACKOFF_MS;
+    const prev = this.#liveQuotas.get(accountId);
+    const task = (async () => {
+      let attempt = 0;
+      let normalized: NormalizedAccountQuota;
+      while (true) {
+        try {
+          const raw = await this.#backend.fetchQuota(accountId, timeoutMs);
+          const now = this.#now();
+          normalized = normalizeQuota(raw, now);
+          if (hasQuotaReadings(prev) && !hasQuotaReadings(normalized) && !normalized.forbidden && !normalized.restricted) {
+            throw new BackendError("INVALID_RESPONSE", { temporary: true, detail: "empty quota groups" });
+          }
+          // Ensure live fetch timestamp reflects when the backend returned it if backend omitted per-bucket observedAt,
+          // without masking windows that already crossed their reset boundary as fresh.
+          if (normalized.fetchedAt < now - 5_000) {
+            let bumped = false;
+            for (const grp of normalized.groups) {
+              for (const w of [grp.w5h, grp.weekly]) {
+                if (!w) continue;
+                const crossedReset = w.resetAt !== null && w.resetAt <= now && w.observedAt < w.resetAt;
+                if (!crossedReset) {
+                  w.observedAt = now;
+                  bumped = true;
+                }
+              }
+            }
+            if (bumped) normalized.fetchedAt = now;
+          }
+          break;
+        } catch (error) {
+          const retryable = error instanceof BackendError &&
+            (error.code === "TIMEOUT" || error.code === "BUSY" || error.temporary);
+          if (!retryable || attempt >= maxRetries) throw error;
+          const delayMs = delays[Math.min(attempt, delays.length - 1)] ?? 1_500;
+          attempt++;
+          await this.#sleep(delayMs);
+        }
+      }
+      this.#liveQuotas.set(accountId, normalized);
+      this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
+      this.#clearStaleRefreshFailure(accountId, normalized.fetchedAt);
+      return normalized;
+    })().finally(() => {
+      if (this.#inFlight.get(accountId) === task) this.#inFlight.delete(accountId);
+    });
+    this.#inFlight.set(accountId, task);
+    return task;
+  }
+
+  #clearStaleRefreshFailure(accountId: string, fetchedAt: number): void {
+    const view = this.#refreshView;
+    if (!view?.accounts) return;
+    const idx = view.accounts.findIndex((r) => r.accountId === accountId);
+    if (idx === -1) return;
+    const row = view.accounts[idx]!;
+    if (row.status !== "failed") return;
+    const nextRows = view.accounts.slice();
+    nextRows[idx] = { accountId, status: "updated", fetchedAt: new Date(fetchedAt).toISOString() };
+    const updated = nextRows.filter((r) => r.status === "updated").length;
+    const failed = nextRows.filter((r) => r.status === "failed").length;
+    this.#refreshView = {
+      ...view,
+      ...(view.status !== "running" ? { status: updated > 0 ? (failed > 0 ? "partial" : "complete") : "failed" } : {}),
+      accounts: nextRows,
+    };
+    this.#onProgress?.();
+  }
+
+  async #runConcurrent<T>(
+    items: readonly T[],
+    concurrency: number,
+    worker: (item: T, index: number) => Promise<void>,
+    staggerMs = 0,
+  ): Promise<void> {
+    let cursor = 0;
+    const limit = Math.max(1, Math.min(concurrency, items.length));
+    await Promise.all(Array.from({ length: limit }, async (_, workerIdx) => {
+      if (staggerMs > 0 && workerIdx > 0) {
+        await this.#sleep(workerIdx * staggerMs);
+      }
+      while (cursor < items.length) {
+        const idx = cursor++;
+        await worker(items[idx]!, idx);
+      }
+    }));
+  }
+
+  /**
+   * Bounded-concurrency refresh across all (or targeted) accounts for manual button / scheduled refresh.
+   * Prioritizes `priorityAccountId` (active account), staggers worker starts, and runs a deferred serial recovery pass for transient failures.
+   */
+  refreshAll(
+    origin: "manual" | "scheduled",
+    onlyAccountId?: string | readonly string[],
+    priorityAccountId?: string,
+  ): Promise<void> | undefined {
+    if (this.#refreshPromise) {
+      if (origin === "scheduled") return undefined;
+      if (this.#refreshView && this.#refreshView.origin !== "manual") {
+        this.#refreshView = { ...this.#refreshView, origin: "manual" };
+        this.#onProgress?.();
+      }
+      return this.#refreshPromise;
+    }
+    const targetIds = onlyAccountId === undefined
+      ? null
+      : Array.isArray(onlyAccountId)
+        ? new Set(onlyAccountId)
+        : new Set([onlyAccountId]);
+    const baseTargets = targetIds
+      ? this.#accounts.filter((a) => targetIds.has(a.id))
+      : this.#accounts;
+    if (!baseTargets.length) return undefined;
+
+    const targets = priorityAccountId && !targetIds
+      ? [
+          ...baseTargets.filter((a) => a.id === priorityAccountId),
+          ...baseTargets.filter((a) => a.id !== priorityAccountId),
+        ]
+      : baseTargets;
+
+    if (!targetIds) {
+      this.#lastTransientFailureIds = [];
+    }
+
+    const requestedAt = this.#now();
+    this.#refreshView = {
+      status: "running",
+      requestedAt,
+      origin,
+      accounts: targets.map((a) => ({ accountId: a.id, status: "waiting" })),
+    };
+
+    const mapFailureReason = (error: unknown): RefreshReadingView["reason"] => {
+      const code = error instanceof BackendError ? error.code : undefined;
+      return code === "TIMEOUT" ? "timeout" : code === "AUTHENTICATION" ? "needs-auth" : "read-failed";
+    };
+
+    const run = (async () => {
+      const updateRow = (index: number, reading: RefreshReadingView) => {
+        if (!this.#refreshView?.accounts) return;
+        const next = this.#refreshView.accounts.slice();
+        next[index] = { accountId: next[index]!.accountId, ...reading };
+        this.#refreshView = { ...this.#refreshView, accounts: next };
+        this.#onProgress?.();
+      };
+
+      const retryQueue: { acct: BackendAccount; index: number }[] = [];
+      const transientFailures: string[] = [];
+
+      await this.#runConcurrent(targets, REFRESH_CONCURRENCY, async (acct, index) => {
+        if (acct.disabled) {
+          updateRow(index, { status: "failed", reason: "needs-auth" });
+          return;
+        }
+        updateRow(index, { status: "checking" });
+        try {
+          const quota = await this.fetchAccountQuota(acct.id, DEFAULT_FETCH_TIMEOUT_MS, { retries: 1 });
+          updateRow(index, { status: "updated", fetchedAt: new Date(quota.fetchedAt).toISOString() });
+        } catch (error) {
+          const reason = mapFailureReason(error);
+          if (reason === "needs-auth") {
+            updateRow(index, { status: "failed", reason });
+          } else {
+            retryQueue.push({ acct, index });
+            updateRow(index, { status: "waiting" });
+          }
+        }
+      }, REFRESH_STAGGER_MS);
+
+      if (retryQueue.length > 0) {
+        retryQueue.sort((a, b) => a.index - b.index);
+        await this.#sleep(SECOND_PASS_DELAY_MS);
+        await this.#runConcurrent(retryQueue, 1, async ({ acct, index }) => {
+          updateRow(index, { status: "checking" });
+          try {
+            const quota = await this.fetchAccountQuota(acct.id, DEFAULT_FETCH_TIMEOUT_MS, {
+              retries: 1,
+              retryDelaysMs: [2_500],
+            });
+            updateRow(index, { status: "updated", fetchedAt: new Date(quota.fetchedAt).toISOString() });
+          } catch (error) {
+            const reason = mapFailureReason(error);
+            updateRow(index, { status: "failed", reason });
+            if (reason !== "needs-auth") {
+              transientFailures.push(acct.id);
+            }
+          }
+        });
+      }
+
+      if (targetIds) {
+        const recoveredOrNonTransient = new Set(
+          targets.map((a) => a.id).filter((id) => !transientFailures.includes(id)),
+        );
+        const retained = this.#lastTransientFailureIds.filter((id) => !recoveredOrNonTransient.has(id));
+        for (const id of transientFailures) {
+          if (!retained.includes(id)) retained.push(id);
+        }
+        this.#lastTransientFailureIds = retained;
+      } else {
+        this.#lastTransientFailureIds = transientFailures;
+      }
+
+      if (!this.#refreshView) return;
+      const rows = this.#refreshView.accounts ?? [];
+      const updated = rows.filter((r) => r.status === "updated").length;
+      const failed = rows.filter((r) => r.status === "failed").length;
+      this.#lastRefreshAllAt = this.#now();
+      this.#refreshView = {
+        ...this.#refreshView,
+        status: updated > 0 ? (failed > 0 ? "partial" : "complete") : "failed",
+        finishedAt: this.#now(),
+      };
+      this.#onProgress?.();
+    })().finally(() => {
+      this.#refreshPromise = undefined;
+    });
+
+    this.#refreshPromise = run;
+    return run;
+  }
+
+  /**
+   * Refreshes standby accounts with bounded concurrency (2) for election; falls back to recent valid cache
+   * on transient network/timeout errors so a single flaky fetch doesn't drop an earlier-reset candidate.
+   */
+  async sampleCandidatesForElection(
+    excludeAccountId: string,
+    timeoutMs = ELECTION_FETCH_TIMEOUT_MS,
+    skipAccountIds?: ReadonlySet<string>,
+  ): Promise<StandbySample[]> {
+    const now = this.#now();
+    const candidates = this.#accounts.filter((a) => a.id !== excludeAccountId);
+    const samples: StandbySample[] = new Array(candidates.length);
+    await this.#runConcurrent(candidates, REFRESH_CONCURRENCY, async (acct, index) => {
+      if (skipAccountIds?.has(acct.id)) {
+        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "excluded-target-failed" };
+        return;
+      }
+      if (acct.disabled) {
+        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "account-not-ready" };
+        return;
+      }
+      try {
+        const quota = await this.fetchAccountQuota(acct.id, timeoutMs, { retries: 1, retryDelaysMs: [1_000] });
+        if (quota.forbidden || quota.restricted) {
+          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "account-not-ready" };
+          return;
+        }
+        samples[index] = { accountId: acct.id, email: acct.email, source: "live", quota };
+      } catch (error) {
+        const code = error instanceof BackendError ? error.code : undefined;
+        const transient = error instanceof BackendError ? (code === "TIMEOUT" || error.temporary) : false;
+        const cached = transient ? this.getQuota(acct.id) : undefined;
+        if (cached && !cached.forbidden && !cached.restricted && now - cached.fetchedAt <= STANDBY_CACHE_MAX_AGE_MS) {
+          samples[index] = { accountId: acct.id, email: acct.email, source: "cache", quota: cached };
+          return;
+        }
+        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: code?.toLowerCase() ?? "read-failed" };
+      }
+    }, REFRESH_STAGGER_MS);
+    return samples;
+  }
+
+  toUiAccounts(): Account[] {
+    return this.#accounts.map((acct) => {
+      const norm = this.getQuota(acct.id);
+      return {
+        id: acct.id,
+        email: acct.email,
+        label: acct.name ?? undefined,
+        subscriptionTier: norm?.tier ?? acct.quota?.subscriptionTier ?? undefined,
+        needsAuth: acct.disabled,
+        quota: norm
+          ? {
+              fetchedAt: new Date(norm.fetchedAt).toISOString(),
+              windows: norm.groups.flatMap((g) => {
+                const items: NonNullable<Account["quota"]>["windows"] = [];
+                if (g.w5h) {
+                  items.push({
+                    label: `${g.name} · 5h`,
+                    remaining: g.w5h.remaining === null ? null : g.w5h.remaining * 100,
+                    resetAt: g.w5h.resetAt ? new Date(g.w5h.resetAt).toISOString() : null,
+                  });
+                }
+                if (g.weekly) {
+                  items.push({
+                    label: `${g.name} · weekly`,
+                    remaining: g.weekly.remaining === null ? null : g.weekly.remaining * 100,
+                    resetAt: g.weekly.resetAt ? new Date(g.weekly.resetAt).toISOString() : null,
+                  });
+                }
+                return items;
+              }),
+            }
+          : undefined,
+      };
+    });
+  }
+
+  buildActiveMonitorView(activeEmail: string | null): QuotaMonitorView {
+    const active = this.findAccountByEmail(activeEmail);
+    if (!active || active.disabled) return { status: "idle", groups: [] };
+    const norm = this.getQuota(active.id);
+    if (!norm) return { status: "unavailable", accountId: active.id, groups: [], reason: "no-quota" };
+    const now = this.#now();
+    if (now - norm.fetchedAt > ACTIVE_FRESH_MAX_AGE_MS) {
+      return {
+        status: "unavailable",
+        accountId: active.id,
+        groups: [],
+        reason: "stale",
+        previous: {
+          checkedAt: new Date(norm.fetchedAt).toISOString(),
+          groups: norm.groups.map((g) => ({
+            name: g.name,
+            windows: [
+              ...(g.w5h ? [{ label: "5h", remaining: g.w5h.remaining === null ? null : g.w5h.remaining * 100, resetAt: g.w5h.resetAt ? new Date(g.w5h.resetAt).toISOString() : null }] : []),
+              ...(g.weekly ? [{ label: "weekly", remaining: g.weekly.remaining === null ? null : g.weekly.remaining * 100, resetAt: g.weekly.resetAt ? new Date(g.weekly.resetAt).toISOString() : null }] : []),
+            ],
+          })),
+        },
+      };
+    }
+
+    return {
+      status: "ready",
+      accountId: active.id,
+      checkedAt: new Date(norm.fetchedAt).toISOString(),
+      groups: norm.groups.map((g) => {
+        const w5 = g.w5h;
+        const wk = g.weekly;
+        const vals = [w5, wk].filter((w): w is WindowReading => w !== null);
+        const zeroResets = vals.filter((w) => w.remaining === 0).map((w) => w.resetAt).filter((r): r is number => r !== null);
+        const anyExhausted = vals.some((w) => w.remaining !== null && w.remaining <= EXHAUSTED_THRESHOLD);
+        const anyLow = vals.some((w) => w.remaining !== null && w.remaining <= LOW_THRESHOLD);
+        const allOk = vals.length > 0 && vals.every((w) => w.remaining !== null && w.remaining > LOW_THRESHOLD);
+        const state = anyExhausted ? "exhausted" : anyLow ? "low" : allOk ? "ok" : "unknown";
+        const recoverAt = state === "exhausted" && zeroResets.length ? new Date(Math.max(...zeroResets)).toISOString() : undefined;
+        return {
+          name: g.name,
+          state,
+          ...(recoverAt ? { recoverAt } : {}),
+          windows: [
+            ...(w5 ? [{ label: "5h", remaining: w5.remaining === null ? null : w5.remaining * 100, resetAt: w5.resetAt ? new Date(w5.resetAt).toISOString() : null }] : []),
+            ...(wk ? [{ label: "weekly", remaining: wk.remaining === null ? null : wk.remaining * 100, resetAt: wk.resetAt ? new Date(wk.resetAt).toISOString() : null }] : []),
+          ],
+        };
+      }),
+    };
+  }
+}

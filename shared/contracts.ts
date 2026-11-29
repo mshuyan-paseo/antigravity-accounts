@@ -1,0 +1,129 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+const quotaReadingSchema = z.object({ label: z.string(), remaining: z.number().nullable(), resetAt: z.string().nullable() });
+const quotaSchema = z.object({
+  windows: z.array(quotaReadingSchema),
+  fetchedAt: z.string(),
+});
+
+const quotaMonitorSchema = z.object({
+  status: z.enum(["idle", "checking", "ready", "unavailable"]),
+  accountId: z.string().optional(),
+  checkedAt: z.string().optional(),
+  reason: z.string().optional(),
+  groups: z.array(z.object({
+    name: z.string(),
+    state: z.enum(["ok", "low", "exhausted", "unknown"]),
+    recoverAt: z.string().optional(),
+    windows: z.array(quotaReadingSchema),
+  })),
+  previous: z.object({
+    checkedAt: z.string(),
+    groups: z.array(z.object({ name: z.string(), windows: z.array(quotaReadingSchema) })),
+  }).optional(),
+});
+
+const quotaAutomationSchema = z.object({
+  enabled: z.boolean(),
+  status: z.enum(["off", "watching", "evaluating", "blocked", "recommended", "switching", "cooldown"]),
+  reason: z.string().optional(),
+  recommendedAccountId: z.string().optional(),
+  standbyAccountId: z.string().optional(),
+  checkedAt: z.string().optional(),
+  nextRecoveryAt: z.string().optional(),
+  lastAutoAt: z.string().optional(),
+  lastElectionSummary: z.string().optional(),
+});
+
+const refreshReadingSchema = z.object({
+  status: z.enum(["waiting", "checking", "updated", "failed", "skipped"]),
+  fetchedAt: z.string().optional(),
+  reason: z.enum(["read-failed", "timeout", "needs-auth", "no-reading", "account-changed", "not-new"]).optional(),
+});
+
+const quotaRefreshSchema = z.object({
+  status: z.enum(["running", "complete", "partial", "failed"]),
+  requestedAt: z.number(),
+  finishedAt: z.number().optional(),
+  message: z.string().optional(),
+  accounts: z.array(refreshReadingSchema.extend({ accountId: z.string() })).optional(),
+  official: refreshReadingSchema.optional(),
+  origin: z.enum(["manual", "scheduled"]).optional(),
+});
+
+export const accountSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+  label: z.string().optional(),
+  subscriptionTier: z.string().optional(),
+  needsAuth: z.boolean().optional(),
+  quota: quotaSchema.optional(),
+});
+
+export const snapshotSchema = z.object({
+  epoch: z.string(),
+  revision: z.number(),
+  activeEmail: z.string().nullable(),
+  targetEmail: z.string().nullable(),
+  phase: z.string(),
+  message: z.string(),
+  accounts: z.array(accountSchema),
+  sessions: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    phase: z.string(),
+    accountEmail: z.string().nullable(),
+    detail: z.string().optional(),
+    needsUserCheck: z.boolean().optional(),
+  })),
+  operationId: z.string().nullable(),
+  ready: z.boolean(),
+  switchAllowed: z.boolean().optional(),
+  cancelAllowed: z.boolean().optional(),
+  runtimeManaged: z.boolean(),
+  quotaMonitor: quotaMonitorSchema.optional(),
+  quotaAutomation: quotaAutomationSchema.optional(),
+  quotaRefresh: quotaRefreshSchema.optional(),
+});
+
+const operationSchema = z.object({
+  action: z.enum([
+    "refresh", "switch", "cancel", "retry", "authorize",
+    "submit-authorization", "complete-authorization", "cancel-authorization",
+    "remove", "activate", "deactivate", "set-auto-switch", "retry-resume",
+  ]),
+  accountId: z.string().min(1).max(160).optional(),
+  agentId: z.string().min(1).max(160).optional(),
+  operationId: z.string().min(1).max(160).optional(),
+  code: z.string().min(1).max(4096).optional(),
+  authorizationClaim: z.string().min(1).max(160).optional(),
+  enabled: z.boolean().optional(),
+});
+
+export type Account = z.infer<typeof accountSchema>;
+export type Snapshot = z.infer<typeof snapshotSchema>;
+export type QuotaMonitorView = z.infer<typeof quotaMonitorSchema>;
+export type QuotaRefreshView = z.infer<typeof quotaRefreshSchema>;
+export type RefreshReadingView = z.infer<typeof refreshReadingSchema>;
+export type OperationInput = z.infer<typeof operationSchema>;
+
+export const getSnapshot = defineRpc({ name: "accounts.snapshot", input: z.object({}), output: snapshotSchema });
+export const resumeQuotaTurns = defineRpc({
+  name: "accounts.resume-quota",
+  input: z.object({
+    agentIds: z.array(z.uuid()).min(1).max(16),
+    backfill: z.array(z.object({
+      id: z.uuid(),
+      expectedLastUserAt: z.iso.datetime({ offset: true }),
+      basis: z.literal("user-confirmed"),
+    })).max(16).optional(),
+  }),
+  output: z.object({ sessions: z.array(z.object({ id: z.uuid(), state: z.enum(["pending", "reserved", "sent", "unconfirmed"]) })) }),
+});
+export const control = defineRpc({
+  name: "accounts.control",
+  input: operationSchema,
+  output: z.object({ snapshot: snapshotSchema, authorizationUrl: z.string().optional(), authorizationClaim: z.string().optional() }),
+});
+export const statusUpdates = defineSubscription({ name: "accounts.status", input: z.object({}), event: snapshotSchema });

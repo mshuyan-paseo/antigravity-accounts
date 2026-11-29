@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { RuntimeBroker, type BridgeQuotaStop } from "../server/runtime-broker.ts";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const bridgeScript = join(testDir, "..", "runtime", "agy-bridge.mjs");
+const fakeChildScript = join(testDir, "runtime-fake-acp.mjs");
+
+async function waitFor(predicate: () => boolean, timeoutMs = 8_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for condition");
+    await sleep(30);
+  }
+}
+
+test("agy-bridge survives RuntimeBroker restart (plugin reload), gates prompts, detects quota stops, and cleans logs on close", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-reload-"));
+  const quotaStops: BridgeQuotaStop[] = [];
+  let broker1: RuntimeBroker | null = new RuntimeBroker(dir, {
+    onQuotaStop: (ev) => quotaStops.push(ev),
+  });
+  await broker1.start();
+
+  const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
+    env: { ...process.env, AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-1", TEST_RUNTIME_EMAIL: "first@example.test" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const frames: Array<Record<string, unknown>> = [];
+  const rl = createInterface({ input: bridge.stdout! });
+  rl.on("line", (line) => { frames.push(JSON.parse(line)); });
+
+  const send = (msg: Record<string, unknown>) => bridge.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  const waitFrame = async (id: string | number) => {
+    await waitFor(() => frames.some((f) => f.id === id));
+    return frames.find((f) => f.id === id)!;
+  };
+
+  try {
+    send({ id: 1, method: "initialize" });
+    await waitFrame(1);
+    send({ id: 2, method: "session/load", params: { sessionId: "native-1" } });
+    const loadRes = await waitFrame(2);
+    assert.ok(loadRes.result);
+
+    await waitFor(() => broker1!.snapshot().some((b) => b.agentId === "agent-1" && b.ready && b.email === "first@example.test"));
+    const originalChildPid = broker1!.snapshot()[0]!.childPid;
+
+    // 1. Simulate plugin reload: dispose broker1, start broker2. Child PID MUST stay alive!
+    await broker1.dispose();
+    broker1 = null;
+    const broker2 = new RuntimeBroker(dir, {
+      onQuotaStop: (ev) => quotaStops.push(ev),
+    });
+    await broker2.start();
+
+    try {
+      await waitFor(() => broker2.snapshot().some((b) => b.agentId === "agent-1" && b.ready && b.childPid === originalChildPid));
+
+      // 2. Push gate blocks prompts immediately and unblocks cleanly.
+      broker2.setGate(true);
+      await sleep(80);
+      send({ id: 3, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "hi" }] } });
+      const blockedRes = await waitFrame(3);
+      assert.equal((blockedRes.error as { code?: number })?.code, -32000);
+
+      broker2.setGate(false);
+      await sleep(80);
+
+      // 3. Structured quota error triggers quota-stop.
+      send({
+        id: 4,
+        method: "session/prompt",
+        params: {
+          sessionId: "native-1",
+          testFrames: [{ id: 4, error: { code: 429, message: "Your model quota has been exhausted", data: { reason: "MODEL_QUOTA_EXHAUSTED" } } }],
+        },
+      });
+      await waitFrame(4);
+      await waitFor(() => quotaStops.some((q) => q.kind === "error"));
+
+      // 4. Terminal quota notice outside code fences triggers notice quota-stop.
+      send({
+        id: 5,
+        method: "session/prompt",
+        params: {
+          sessionId: "native-1",
+          testFrames: [
+            { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done.\n\n⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h3m4s." } } } },
+            { id: 5, result: { stopReason: "end_turn" } },
+          ],
+        },
+      });
+      await waitFrame(5);
+      await waitFor(() => quotaStops.some((q) => q.kind === "notice"));
+
+      // 4b. Quoted notice inside markdown code fence must NOT trigger quota-stop; elicitation cancel clears busy.
+      const priorCount = quotaStops.length;
+      send({
+        id: 6,
+        method: "session/prompt",
+        params: {
+          sessionId: "native-1",
+          testFrames: [
+            { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Example:\n```text\n⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h3m4s.\n```" } } } },
+            { id: 6, result: { stopReason: "end_turn" } },
+          ],
+        },
+      });
+      await waitFrame(6);
+      await sleep(80);
+      assert.equal(quotaStops.length, priorCount);
+
+      send({
+        id: 7,
+        method: "session/prompt",
+        params: {
+          sessionId: "native-1",
+          testFrames: [
+            { id: "elic-1", method: "elicitation/create", params: {} },
+            { method: "$/cancel_request", params: { requestId: "elic-1" } },
+            { id: 7, result: { stopReason: "end_turn" } },
+          ],
+        },
+      });
+      await waitFrame(7);
+      await waitFor(() => broker2.isQuiescent());
+
+      // 5. Explicit close shuts down child and cleans log file while holding ACP stdio open
+      //    until Paseo intentionally ends stdin on reload (preventing unexpected EOF errors).
+      await broker2.closeAll(5_000);
+      await waitFor(() => {
+        const snap = frames;
+        return snap.length > 0 && bridge.exitCode === null;
+      });
+      const logs = await readdir(join(dir, "agy-runtime-logs"));
+      assert.equal(logs.length, 0);
+      assert.equal(bridge.exitCode, null, "bridge must stay alive awaiting intentional parent stdin end");
+
+      // Late prompt during planned handover receives deterministic JSON-RPC error instead of EOF.
+      send({ id: 8, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "late" }] } });
+      const holdRes = await waitFrame(8);
+      assert.equal((holdRes.error as { code?: number })?.code, -32000);
+
+      // Simulate Paseo reloadAgent() closing stdin -> bridge exits 0 cleanly!
+      bridge.stdin!.end();
+      await waitFor(() => bridge.exitCode === 0);
+    } finally {
+      await broker2.dispose();
+    }
+  } finally {
+    rl.close();
+    if (bridge.exitCode === null) bridge.kill();
+    if (broker1) await broker1.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy-bridge detects nested structured quota errors in error.data and error.data.error without false positives", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-nested-quota-"));
+  const quotaStops: BridgeQuotaStop[] = [];
+  const broker = new RuntimeBroker(dir, {
+    onQuotaStop: (ev) => quotaStops.push(ev),
+  });
+  await broker.start();
+
+  const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
+    env: { ...process.env, AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-nested", TEST_RUNTIME_EMAIL: "nested@example.test" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const frames: Array<Record<string, unknown>> = [];
+  const rl = createInterface({ input: bridge.stdout! });
+  rl.on("line", (line) => { frames.push(JSON.parse(line)); });
+
+  const send = (msg: Record<string, unknown>) => bridge.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  const waitFrame = async (id: string | number) => {
+    await waitFor(() => frames.some((f) => f.id === id));
+    return frames.find((f) => f.id === id)!;
+  };
+
+  try {
+    send({ id: 1, method: "initialize" });
+    await waitFrame(1);
+    send({ id: 2, method: "session/load", params: { sessionId: "native-nested" } });
+    await waitFrame(2);
+    await waitFor(() => broker.snapshot().some((b) => b.agentId === "agent-nested" && b.ready));
+
+    // 1. Generic top-level message + error.data.reason
+    send({
+      id: 3,
+      method: "session/prompt",
+      params: {
+        sessionId: "native-nested",
+        testFrames: [{ id: 3, error: { code: 429, message: "Request failed", data: { reason: "MODEL_QUOTA_EXHAUSTED" } } }],
+      },
+    });
+    await waitFrame(3);
+    await waitFor(() => quotaStops.length === 1);
+    assert.equal(quotaStops[0]!.kind, "error");
+
+    // 2. Generic top-level message + error.data.error with google.rpc.ErrorInfo
+    send({
+      id: 4,
+      method: "session/prompt",
+      params: {
+        sessionId: "native-nested",
+        testFrames: [{
+          id: 4,
+          error: {
+            code: -32603,
+            message: "Upstream error",
+            data: {
+              error: {
+                status: "RESOURCE_EXHAUSTED",
+                details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED" }],
+              },
+            },
+          },
+        }],
+      },
+    });
+    await waitFrame(4);
+    await waitFor(() => quotaStops.length === 2);
+    assert.equal(quotaStops[1]!.kind, "error");
+
+    // 3. Non-quota nested error must NOT trigger quota-stop
+    send({
+      id: 5,
+      method: "session/prompt",
+      params: {
+        sessionId: "native-nested",
+        testFrames: [{
+          id: 5,
+          error: {
+            code: 503,
+            message: "Request failed",
+            data: { error: { status: "UNAVAILABLE", message: "Service temporarily overloaded" } },
+          },
+        }],
+      },
+    });
+    await waitFrame(5);
+    await sleep(100);
+    assert.equal(quotaStops.length, 2);
+  } finally {
+    rl.close();
+    if (bridge.exitCode === null) bridge.kill();
+    await broker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

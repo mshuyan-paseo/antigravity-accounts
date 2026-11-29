@@ -1,0 +1,1444 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { AgentDetail, ManagedSessionSummary, TimelineEntry } from "../server/paseo-client.ts";
+import type { NormalizedAccountQuota } from "../server/quota-store.ts";
+import type { BridgeSnapshot } from "../server/runtime-broker.ts";
+import { deterministicResumeMessageId, StateStore } from "../server/state.ts";
+import { SwitchEngine } from "../server/transaction.ts";
+import { WinCredError } from "../server/wincred.ts";
+
+interface SimAgent extends AgentDetail {
+  title: string;
+  entries: TimelineEntry[];
+}
+
+function makeHarness(dir: string) {
+  let now = Date.UTC(2026, 10, 26, 6, 0, 0);
+  let currentEmail: string | null = "acct-a@example.test";
+  let gateBlocked = false;
+  let externalAgyPids: number[] = [];
+  let closeBehavior: "succeed" | "fail" = "succeed";
+  let closeFailRemaining = 0;
+  let readEmailFailRemaining = 0;
+  let failReadAfterWriteIds = new Set<string>();
+  let writeBehavior: "succeed" | "fail-unchanged" | "fail-committed" | "definite-target-error" = "succeed";
+  let writeFailIds = new Set<string>();
+  let writeClearToNullIds = new Set<string>();
+  let reloadFailIds = new Set<string>();
+  let reloadEmailOverrides: Record<string, string | null> = {};
+  let reloadUnreadyEmails = new Set<string>();
+  let reloadNativeIdOverrides: Record<string, string[]> = {};
+  let fallbackDelayMs = 0;
+  let uncancelableIds = new Set<string>();
+  let uncancelableCallsRemaining = new Map<string, number>();
+  let tailErrorIds = new Set<string>();
+  let targetFresh: boolean | "by-group" = true;
+  let fallbackMode: "default" | "none" = "default";
+  let sendBehavior: "deliver" | "zod-error" | "network-timeout" = "deliver";
+  const writeCalls: string[] = [];
+  const reloadCalls: string[] = [];
+  const cancelCalls: string[] = [];
+  const freshCheckArgs: Array<{ accountId: string; requiredGroups?: readonly string[]; softSwitch?: boolean }> = [];
+  const fallbackCalls: Array<{ priorAccountId?: string; priorEmail: string | null; excludedAccountIds: readonly string[]; reason: string }> = [];
+  const sentMessages: { agentId: string; messageId: string; text: string }[] = [];
+
+  const quotas = new Map<string, NormalizedAccountQuota>();
+  const setQuota = (id: string, gem5h: number, gemWk: number, claude5h = 1, claudeWk = 1) => {
+    quotas.set(id, {
+      fetchedAt: now,
+      tier: "PRO",
+      isPro: true,
+      forbidden: false,
+      restricted: false,
+      modelNames: new Set(),
+      groups: [
+        {
+          groupId: "gemini",
+          name: "Gemini Models",
+          w5h: { remaining: gem5h, resetAt: now + 3_600_000, observedAt: now },
+          weekly: { remaining: gemWk, resetAt: now + 86_400_000, observedAt: now },
+        },
+        {
+          groupId: "claude-gpt",
+          name: "Claude and GPT models",
+          w5h: { remaining: claude5h, resetAt: now + 3_600_000, observedAt: now },
+          weekly: { remaining: claudeWk, resetAt: now + 86_400_000, observedAt: now },
+        },
+      ],
+    });
+  };
+  setQuota("acct-a", 0, 0.5);
+  setQuota("acct-b", 0.9, 0.9);
+  setQuota("acct-c", 0.95, 0.95);
+
+  const accounts = [
+    { id: "acct-a", email: "acct-a@example.test", needsAuth: false },
+    { id: "acct-b", email: "acct-b@example.test", needsAuth: false },
+    { id: "acct-c", email: "acct-c@example.test", needsAuth: false },
+  ];
+
+  const agents = new Map<string, SimAgent>();
+  const bridges = new Map<string, BridgeSnapshot>();
+
+  const addAgent = (id: string, status: string, nativeId: string, model = "gemini-4-neon", turnId?: string) => {
+    agents.set(id, {
+      id,
+      title: `Session ${id}`,
+      provider: "antigravity",
+      status,
+      model,
+      archivedAt: null,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+      activeTurn: turnId ? { turnId, startedAt: "2026-11-26T05:59:00.000Z" } : null,
+      entries: turnId ? [{ turnId, seqEnd: 10, item: { type: "user_message" } }] : [],
+    });
+    bridges.set(id, {
+      agentId: id,
+      bridgePid: 2000 + bridges.size,
+      childPid: 3000 + bridges.size,
+      email: currentEmail,
+      busy: status === "running",
+      ready: true,
+      starting: false,
+      sessionIds: [nativeId],
+    });
+  };
+
+  const state = new StateStore(dir, { now: () => now });
+  const createEngine = () =>
+    new SwitchEngine({
+      state,
+      now: () => now,
+      sleep: async (ms) => { now += ms; },
+      readCurrentEmail: async () => {
+        if (readEmailFailRemaining > 0) {
+          readEmailFailRemaining--;
+          throw new Error("wincred timeout");
+        }
+        return currentEmail;
+      },
+      writeAccountCredential: async (accountId) => {
+        writeCalls.push(accountId);
+        if (writeClearToNullIds.has(accountId)) {
+          currentEmail = null;
+          return;
+        }
+        if (writeBehavior === "definite-target-error" || writeFailIds.has(accountId)) {
+          throw new WinCredError("CONFIGURATION", "incompatible-account");
+        }
+        if (writeBehavior === "fail-unchanged") throw new Error("write failed");
+        const acct = accounts.find((a) => a.id === accountId)!;
+        currentEmail = acct.email;
+        if (failReadAfterWriteIds.delete(accountId)) {
+          readEmailFailRemaining++;
+        }
+        if (writeBehavior === "fail-committed") throw new Error("ambiguous timeout after write");
+      },
+      listAgyPids: async () => [...[...bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null), ...externalAgyPids],
+      isManagedLaunch: async () => true,
+      bridges: () => [...bridges.values()],
+      setGate: (blocked) => { gateBlocked = blocked; },
+      closeBridges: async () => {
+        if (closeFailRemaining > 0) {
+          closeFailRemaining--;
+          throw new Error("close failed transiently");
+        }
+        if (closeBehavior === "fail") throw new Error("close failed");
+        bridges.clear();
+      },
+      listSessions: async () =>
+        [...agents.values()].map((a): ManagedSessionSummary => ({
+          id: a.id, title: a.title, status: a.status, archived: Boolean(a.archivedAt), modelId: a.model ?? undefined,
+        })),
+      fetchAgent: async (id) => agents.get(id) ?? null,
+      fetchTailTimeline: async (id) => {
+        if (tailErrorIds.has(id)) throw new Error("daemon timeout");
+        const a = agents.get(id);
+        return { agent: a ?? null, entries: a?.entries ?? [] };
+      },
+      cancelAgent: async (id) => {
+        cancelCalls.push(id);
+        const rem = uncancelableCallsRemaining.get(id) ?? 0;
+        if (rem > 0) {
+          uncancelableCallsRemaining.set(id, rem - 1);
+          return;
+        }
+        if (uncancelableIds.has(id)) return;
+        const a = agents.get(id);
+        if (a) {
+          a.status = "idle";
+          a.activeTurn = null;
+        }
+        const b = bridges.get(id);
+        if (b) b.busy = false;
+      },
+      reloadAgent: async (id) => {
+        reloadCalls.push(id);
+        if (reloadFailIds.has(id)) throw new Error("reload failed");
+        const a = agents.get(id)!;
+        a.status = "idle";
+        const bridgeEmail = currentEmail && Object.hasOwn(reloadEmailOverrides, currentEmail)
+          ? reloadEmailOverrides[currentEmail]!
+          : currentEmail;
+        const unready = Boolean(currentEmail && reloadUnreadyEmails.has(currentEmail));
+        const overrideNatives = currentEmail && Object.hasOwn(reloadNativeIdOverrides, currentEmail)
+          ? reloadNativeIdOverrides[currentEmail]!
+          : [`native-${id}`];
+        bridges.set(id, {
+          agentId: id,
+          bridgePid: 4000,
+          childPid: 5000,
+          email: unready ? null : bridgeEmail,
+          busy: false,
+          ready: !unready,
+          starting: unready,
+          sessionIds: overrideNatives,
+        });
+      },
+      sendResumeMessage: async (agentId, messageId, text) => {
+        if (sendBehavior === "zod-error") {
+          const e = new Error("bad field");
+          e.name = "ZodError";
+          throw e;
+        }
+        sentMessages.push({ agentId, messageId, text });
+        if (sendBehavior === "network-timeout") throw new Error("socket timeout");
+        const a = agents.get(agentId)!;
+        a.entries.push({
+          turnId: `resume-turn-${messageId}`,
+          seqEnd: 99,
+          item: { type: "user_message", clientMessageId: messageId },
+        });
+        a.entries.push({
+          turnId: `resume-turn-${messageId}`,
+          seqEnd: 100,
+          item: { type: "assistant_message" },
+        });
+      },
+      getAccountByEmail: (email) => accounts.find((a) => a.email.toLowerCase() === email?.toLowerCase()),
+      fetchFreshQuota: async (id) => quotas.get(id)!,
+      getCachedQuota: (id) => quotas.get(id),
+      isTargetFreshForSwitch: async (accountId, requiredGroups, options) => {
+        freshCheckArgs.push({
+          accountId,
+          requiredGroups,
+          ...(options?.softSwitch ? { softSwitch: true } : {}),
+        });
+        if (targetFresh !== "by-group") return targetFresh;
+        const q = quotas.get(accountId);
+        if (!q) return false;
+        const groups = requiredGroups?.length ? requiredGroups : q.groups.map((g) => g.groupId);
+        return groups.every((gid) => {
+          const g = q.groups.find((x) => x.groupId === gid);
+          if (!g) return false;
+          return options?.softSwitch
+            ? (g.w5h?.remaining ?? 0) >= 0.20 && (g.weekly?.remaining ?? 0) >= 0.05
+            : (g.w5h?.remaining ?? 0) > 0 && (g.weekly?.remaining ?? 0) > 0;
+        });
+      },
+      electFallbackTarget: async ({ priorAccountId, priorEmail, excludedAccountIds, requiredGroups, reason }) => {
+        fallbackCalls.push({ priorAccountId, priorEmail, excludedAccountIds, reason });
+        if (fallbackDelayMs > 0) await new Promise((r) => setTimeout(r, fallbackDelayMs));
+        if (fallbackMode === "none") return null;
+        const excludedSet = new Set(excludedAccountIds);
+        const groups = requiredGroups?.length ? [...requiredGroups] : ["gemini"];
+        for (const acct of accounts) {
+          if (excludedSet.has(acct.id)) continue;
+          if (priorAccountId && acct.id === priorAccountId) continue;
+          if (priorEmail && acct.email.toLowerCase() === priorEmail.toLowerCase()) continue;
+          const q = quotas.get(acct.id);
+          const ok = q && groups.every((gid) => {
+            const g = q.groups.find((x) => x.groupId === gid);
+            return Boolean(g && (g.w5h?.remaining ?? 0) > 0 && (g.weekly?.remaining ?? 0) > 0);
+          });
+          if (ok) {
+            return { accountId: acct.id, email: acct.email, requiredGroups: groups };
+          }
+        }
+        return null;
+      },
+    });
+
+  return {
+    get now() { return now; },
+    set now(v: number) { now = v; },
+    get currentEmail() { return currentEmail; },
+    set currentEmail(v: string | null) { currentEmail = v; },
+    get gateBlocked() { return gateBlocked; },
+    set externalAgyPids(v: number[]) { externalAgyPids = v; },
+    set closeBehavior(v: "succeed" | "fail") { closeBehavior = v; },
+    set closeFailRemaining(v: number) { closeFailRemaining = v; },
+    set readEmailFailRemaining(v: number) { readEmailFailRemaining = v; },
+    set failReadAfterWriteIds(v: Set<string>) { failReadAfterWriteIds = v; },
+    set writeBehavior(v: "succeed" | "fail-unchanged" | "fail-committed" | "definite-target-error") { writeBehavior = v; },
+    set writeFailIds(v: Set<string>) { writeFailIds = v; },
+    set writeClearToNullIds(v: Set<string>) { writeClearToNullIds = v; },
+    set reloadFailIds(v: Set<string>) { reloadFailIds = v; },
+    set reloadEmailOverrides(v: Record<string, string | null>) { reloadEmailOverrides = v; },
+    set reloadUnreadyEmails(v: Set<string>) { reloadUnreadyEmails = v; },
+    set reloadNativeIdOverrides(v: Record<string, string[]>) { reloadNativeIdOverrides = v; },
+    set fallbackDelayMs(v: number) { fallbackDelayMs = v; },
+    get uncancelableCallsRemaining() { return uncancelableCallsRemaining; },
+    set uncancelableIds(v: Set<string>) { uncancelableIds = v; },
+    set uncancelableCallsRemaining(v: Map<string, number>) { uncancelableCallsRemaining = v; },
+    set tailErrorIds(v: Set<string>) { tailErrorIds = v; },
+    set targetFresh(v: boolean | "by-group") { targetFresh = v; },
+    set fallbackMode(v: "default" | "none") { fallbackMode = v; },
+    set sendBehavior(v: "deliver" | "zod-error" | "network-timeout") { sendBehavior = v; },
+    writeCalls, reloadCalls, cancelCalls, freshCheckArgs, fallbackCalls, sentMessages,
+    agents, bridges, state, setQuota, addAgent, createEngine,
+  };
+}
+
+test("normal auto-switch interrupts running turn after 5s, persists cooldown, reloads, and resumes once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-normal-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "turn-1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, false);
+    assert.deepEqual(h.cancelCalls, ["s1"]);
+    assert.ok(h.state.current.cooldown.until > h.now);
+    assert.deepEqual(h.state.current.cooldown.departedAccountIds, ["acct-a"]);
+
+    // Wait for processResumes fired after ready to settle, or invoke explicitly.
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.agentId, "s1");
+    assert.equal(h.state.current.pendingResumes.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rule 1: pre-write close failure retries without rolling back to prior account, enters recovery when exhausted, and finishes forward", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-no-rollback-close-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "turn-1");
+    h.closeFailRemaining = 2; // Succeeds on 3rd attempt (2 retries)
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.writeCalls.length, 1);
+    assert.equal(h.gateBlocked, false);
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.agentId, "s1");
+
+    // Now test persistent close failure -> enters recovery (NO rollback/resume on acct-a), then maybeAutoRecover succeeds forward!
+    h.setQuota("acct-b", 0, 0.5);
+    h.closeBehavior = "fail";
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    await engine.startSwitch({ accountId: "acct-c", targetEmail: "acct-c@example.test", auto: true });
+    const recovering = await engine.waitSettled();
+    assert.equal(recovering?.phase, "recovery");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, true);
+    assert.equal(h.sentMessages.length, 1); // Never resumed on prior account!
+
+    h.closeBehavior = "succeed";
+    await engine.maybeAutoRecover();
+    const converged = await engine.waitSettled();
+    assert.equal(converged?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.equal(h.gateBlocked, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("post-write partial reload failure enters recovery and retries ONLY failed sessions without rewriting credentials", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-partial-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "recovery");
+    assert.equal(h.writeCalls.length, 1);
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+    assert.equal(tx?.outcomes["s2"]?.verified, false);
+
+    // Next auto recovery attempt fixes s2 without touching s1 or rewriting credential.
+    h.reloadFailIds = new Set();
+    h.reloadCalls.length = 0;
+    await engine.maybeAutoRecover();
+    assert.equal(engine.transaction?.phase, "ready");
+    assert.equal(h.writeCalls.length, 1);
+    assert.deepEqual(h.reloadCalls, ["s2"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rule 2: pre-write stale candidate excludes failed target and re-elects fallback without returning to prior account", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-stale-fallback-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-1");
+    h.targetFresh = "by-group";
+    h.setQuota("acct-b", 0, 0.5, 1, 1); // acct-b gemini depleted in-flight -> must switch straight to acct-c!
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      requiredGroups: ["gemini"],
+    });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.deepEqual(h.writeCalls, ["acct-c"]);
+    assert.deepEqual(tx?.excludedAccountIds, ["acct-b"]);
+    assert.equal(h.fallbackCalls.length, 1);
+    assert.equal(h.fallbackCalls[0]?.reason, "target-not-fresh");
+    assert.ok(h.fallbackCalls[0]?.excludedAccountIds.includes("acct-b"));
+    assert.ok(h.fallbackCalls[0]?.excludedAccountIds.includes("acct-a"));
+
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.agentId, "s1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("blocks resume when user or agent started a new turn, or when natural completion beat cancel", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-guard-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s-user-moved", "idle", "native-1", "gemini-4-neon");
+    const a1 = h.agents.get("s-user-moved")!;
+    a1.entries = [
+      { turnId: "t-failed", seqEnd: 10, item: { type: "user_message" } },
+      { turnId: "t-subagent", seqEnd: 15, item: { type: "assistant_message" } },
+    ];
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s-user-moved",
+      turnId: "t-failed",
+      origin: "quota-error",
+      nativeIds: ["native-1"],
+      failedEmail: "acct-a@example.test",
+      modelId: "gemini-4-neon",
+      timelineSeqEnd: 10,
+      lastUserMessageAt: a1.lastUserMessageAt ?? undefined, // Unchanged timestamp, yet t-subagent ran!
+    });
+
+    h.currentEmail = "acct-b@example.test";
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 0);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("model change before resume validates new model's quota group, and ambiguous dispatch transitions to needs-user-check", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-model-dispatch-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.setQuota("acct-b", 0.9, 0.9, 0, 0); // acct-b has gemini quota, ZERO claude quota!
+    h.currentEmail = "acct-b@example.test";
+    h.bridges.get("s1")!.email = "acct-b@example.test";
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1",
+      turnId: "t-1",
+      origin: "quota-error",
+      nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test",
+      modelId: "gemini-4-neon",
+      timelineSeqEnd: 10,
+    });
+
+    // User switched session model to Claude while on acct-b (which has 0 claude quota) -> MUST NOT resume!
+    h.agents.get("s1")!.model = "claude-opus-5-5";
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 0);
+    assert.equal(h.state.current.pendingResumes.length, 1);
+
+    // Give acct-b claude quota, but simulate network timeout during send -> enters dispatched -> after 60s becomes needs-user-check -> manual retry succeeds!
+    h.setQuota("acct-b", 0.9, 0.9, 0.8, 0.8);
+    h.sendBehavior = "network-timeout";
+    await engine.processResumes();
+    assert.equal(h.state.current.pendingResumes[0]?.dispatchState, "dispatched");
+
+    h.now += 65_000;
+    h.setQuota("acct-b", 0.9, 0.9, 0.8, 0.8);
+    await engine.processResumes();
+    assert.equal(h.state.current.pendingResumes[0]?.dispatchState, "needs-user-check");
+
+    h.sendBehavior = "deliver";
+    await engine.retryNeedsUserCheck("s1");
+    assert.equal(h.sentMessages.length, 2);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconciles startup crash states: prepared resets to pending, and return to recovered original account resumes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-crash-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    await h.state.load();
+    await h.state.update((draft) => {
+      draft.transaction = {
+        id: "tx-prev",
+        accountId: "acct-a",
+        targetEmail: "acct-a@example.test",
+        priorEmail: "acct-b@example.test",
+        auto: true,
+        allowInterrupt: true,
+        phase: "ready",
+        detail: "returned",
+        ids: ["s1"],
+        interruptedIds: [],
+        originalNativeIds: { s1: ["native-s1"] },
+        outcomes: { s1: { email: "acct-a@example.test", verified: true } },
+        startedAt: h.now - 10_000,
+        completedAt: h.now - 1_000,
+      };
+      draft.pendingResumes.push({
+        agentId: "s1",
+        turnId: "t-old",
+        origin: "quota-error",
+        nativeIds: ["native-s1"],
+        failedEmail: "acct-a@example.test",
+        modelId: "gemini-4-neon",
+        timelineSeqEnd: 5,
+        createdAt: h.now - 20_000,
+        confirmed: true,
+        dispatchState: "prepared",
+        messageId: deterministicResumeMessageId("s1", "t-old"),
+      });
+    });
+
+    h.setQuota("acct-a", 0.95, 0.95);
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rule 1: hardDeadline drain timeout retries switch flow without resuming on prior account, then completes and resumes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-harddeadline-retry-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-1");
+    h.addAgent("s2", "running", "native-s2", "gemini-4-neon", "t-2");
+    // s2 refuses its first cancel, then cancels cleanly on the second attempt of the switch flow.
+    h.uncancelableCallsRemaining.set("s2", 1);
+    h.setQuota("acct-a", 0.5, 0.5);
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      requiredGroups: ["gemini"],
+    });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.deepEqual(h.writeCalls, ["acct-b"]);
+    assert.ok((tx?.attemptCount ?? 0) >= 2);
+
+    // Wait for post-job resume triggered on acct-b (NO explicit processResumes needed, or settle cleanly)
+    for (let i = 0; i < 30 && h.sentMessages.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 2);
+    assert.deepEqual(h.sentMessages.map((m) => m.agentId).sort(), ["s1", "s2"]);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("chained switch within cooldown accumulates departedAccountIds and requiredGroups pre-check blocks partial exhaustion", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-chain-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    // 1) acct-a -> acct-b
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    assert.equal((await engine.waitSettled())?.phase, "ready");
+    assert.deepEqual(h.state.current.cooldown.departedAccountIds, ["acct-a"]);
+
+    // 2) Within cooldown, acct-b hits 0% -> switch acct-b -> acct-c must keep BOTH acct-a and acct-b in departedAccountIds!
+    h.now += 30_000;
+    await engine.startSwitch({ accountId: "acct-c", targetEmail: "acct-c@example.test", auto: true, requiredGroups: ["gemini"] });
+    assert.equal((await engine.waitSettled())?.phase, "ready");
+    assert.deepEqual(h.state.current.cooldown.departedAccountIds.sort(), ["acct-a", "acct-b"]);
+
+    // 3) Switching to an account whose required group (gemini) is 0% excludes acct-a and falls back when no other account exists -> enters recovery (no rollback to acct-c).
+    h.targetFresh = "by-group";
+    h.fallbackMode = "none";
+    h.setQuota("acct-a", 0, 0.5, 1, 1);
+    h.now += 30_000;
+    await engine.startSwitch({ accountId: "acct-a", targetEmail: "acct-a@example.test", auto: true, requiredGroups: ["gemini"] });
+    const recoveryTx = await engine.waitSettled();
+    assert.equal(recoveryTx?.phase, "recovery");
+    assert.ok(recoveryTx?.excludedAccountIds?.includes("acct-a"));
+    assert.equal(h.writeCalls.length, 2);
+    assert.deepEqual(h.freshCheckArgs.at(-1), { accountId: "acct-a", requiredGroups: ["gemini"] });
+
+    // 4) Manual switch (auto: false) clears cooldown & departedAccountIds rather than starting a new 5m block.
+    h.targetFresh = true;
+    h.fallbackMode = "default";
+    await engine.startSwitch({ accountId: "acct-a", targetEmail: "acct-a@example.test", auto: false });
+    const manualDone = await engine.waitSettled();
+    assert.equal(manualDone?.phase, "ready");
+    assert.equal(h.state.current.cooldown.until, 0);
+    assert.deepEqual(h.state.current.cooldown.departedAccountIds, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rule 2: target credential write failure (including priorEmail === null) excludes failed target and falls back or enters recovery without rollback", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-empty-cred-"));
+  try {
+    const h = makeHarness(dir);
+    h.currentEmail = null;
+    h.bridges.clear();
+    h.writeBehavior = "definite-target-error";
+    h.fallbackMode = "none";
+
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false });
+    const inRecovery = await engine.waitSettled();
+    assert.equal(inRecovery?.phase, "recovery");
+    assert.deepEqual(inRecovery?.excludedAccountIds, ["acct-b"]);
+    assert.equal(h.reloadCalls.length, 0);
+
+    // When another account is eligible, credential write failure on acct-b falls back straight to acct-c!
+    h.writeBehavior = "succeed";
+    h.writeFailIds = new Set(["acct-b"]);
+    h.fallbackMode = "default";
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const converged = await engine.waitSettled();
+    assert.equal(converged?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.deepEqual(h.writeCalls, ["acct-b", "acct-b", "acct-c"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("prunes dispatched and needs-user-check resumes when sessions are archived or superseded", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-prune-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s-arch", "idle", "n-arch", "gemini-4-neon");
+    h.agents.get("s-arch")!.archivedAt = "2026-11-26T06:00:00.000Z";
+    h.addAgent("s-moved", "idle", "n-moved", "gemini-4-neon");
+    h.agents.get("s-moved")!.entries = [
+      { turnId: "t-old", seqEnd: 5, item: { type: "user_message" } },
+      { turnId: "t-newer", seqEnd: 10, item: { type: "user_message" } },
+    ];
+    h.currentEmail = "acct-b@example.test";
+    h.setQuota("acct-b", 0.9, 0.9);
+
+    await h.state.load();
+    await h.state.update((draft) => {
+      draft.pendingResumes.push(
+        {
+          agentId: "s-arch",
+          turnId: "t-arch",
+          origin: "switch",
+          nativeIds: ["n-arch"],
+          failedEmail: "acct-a@example.test",
+          modelId: "gemini-4-neon",
+          timelineSeqEnd: 1,
+          createdAt: h.now - 10_000,
+          confirmed: true,
+          dispatchState: "dispatched",
+          dispatchedAt: h.now - 5_000,
+          messageId: deterministicResumeMessageId("s-arch", "t-arch"),
+        },
+        {
+          agentId: "s-moved",
+          turnId: "t-old",
+          origin: "quota-error",
+          nativeIds: ["n-moved"],
+          failedEmail: "acct-a@example.test",
+          modelId: "gemini-4-neon",
+          timelineSeqEnd: 5,
+          createdAt: h.now - 10_000,
+          confirmed: true,
+          dispatchState: "needs-user-check",
+          dispatchedAt: h.now - 70_000,
+          lastError: "timed out",
+          messageId: deterministicResumeMessageId("s-moved", "t-old"),
+        },
+      );
+    });
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.processResumes();
+    assert.equal(h.state.current.pendingResumes.some((r) => r.agentId === "s-arch"), false);
+
+    // Transient RPC error must NOT wrongly drop needs-user-check rows:
+    h.tailErrorIds = new Set(["s-moved"]);
+    await engine.pruneStaleResumes();
+    assert.equal(h.state.current.pendingResumes.some((r) => r.agentId === "s-moved"), true);
+
+    // Once timeline confirms superseded activity, stale entry is pruned:
+    h.tailErrorIds = new Set();
+    await engine.pruneStaleResumes();
+    assert.equal(h.state.current.pendingResumes.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rule 1: external unmanaged AGY process retries without interrupting or closing bridges, then auto-recovers once closed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-ext-agy-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-1");
+    h.externalAgyPids = [9999];
+
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "recovery");
+    assert.match(settled?.detail ?? "", /外部/);
+    assert.equal(h.cancelCalls.length, 0);
+    assert.equal(h.writeCalls.length, 0);
+    assert.equal(h.reloadCalls.length, 0);
+    assert.equal(h.bridges.size, 1);
+    assert.equal(h.gateBlocked, true);
+
+    // Once external unmanaged process disappears, auto recovery completes forward switch!
+    h.externalAgyPids = [];
+    await engine.maybeAutoRecover();
+    const converged = await engine.waitSettled();
+    assert.equal(converged?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, false);
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rule 2: post-write login-mismatch across all sessions excludes failed target AND origin prior account, converging to acct-c", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-post-write-mismatch-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-1");
+    h.reloadEmailOverrides = { "acct-b@example.test": "wrong@example.test" };
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      requiredGroups: ["gemini"],
+    });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.deepEqual(h.writeCalls, ["acct-b", "acct-c"]);
+    assert.deepEqual(tx?.excludedAccountIds, ["acct-b"]);
+    assert.ok(h.fallbackCalls[0]?.excludedAccountIds.includes("acct-b"));
+    assert.ok(h.fallbackCalls[0]?.excludedAccountIds.includes("acct-a"));
+
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.agentId, "s1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit user cancelWaiting releases gate without resuming interrupted turn on prior exhausted account", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-user-cancel-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-1");
+    h.setQuota("acct-a", 0.5, 0.5);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    assert.equal(await engine.cancelWaiting(), true);
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "canceled");
+    assert.equal(tx?.retryable, false);
+    assert.equal(h.gateBlocked, false);
+    assert.equal(h.writeCalls.length, 0);
+
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("startup crash during pre-write switch enters recovery without rolling back and completes forward via maybeAutoRecover", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-crash-forward-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    await h.state.load();
+    await h.state.update((draft) => {
+      draft.transaction = {
+        id: "tx-crash-1",
+        accountId: "acct-b",
+        targetEmail: "acct-b@example.test",
+        priorEmail: "acct-a@example.test",
+        originPriorAccountId: "acct-a",
+        originPriorEmail: "acct-a@example.test",
+        auto: true,
+        allowInterrupt: true,
+        phase: "switching",
+        detail: "interrupted before write",
+        ids: ["s1"],
+        interruptedIds: [],
+        originalNativeIds: { s1: ["native-s1"] },
+        outcomes: {},
+        startedAt: h.now - 5_000,
+      };
+    });
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    assert.equal(engine.transaction?.phase, "recovery");
+    assert.equal(h.gateBlocked, true);
+    assert.equal(h.currentEmail, "acct-a@example.test");
+
+    await engine.maybeAutoRecover();
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rule 2: post-write runtime-not-ready escalates after 2 failed rounds while native-id-mismatch does not exclude target", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-unready-escalate-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-1");
+    h.reloadUnreadyEmails = new Set(["acct-b@example.test"]);
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      requiredGroups: ["gemini"],
+    });
+    const round1 = await engine.waitSettled();
+    assert.equal(round1?.phase, "recovery");
+    assert.equal(round1?.reloadFailureRounds, 1);
+    assert.deepEqual(round1?.excludedAccountIds, []);
+    assert.equal(h.fallbackCalls.length, 0);
+
+    // Next auto-recovery attempt sees runtime-not-ready again (round 2) -> excludes acct-b & acct-a, converges to acct-c!
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.equal(settled?.reloadFailureRounds, 0);
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.deepEqual(settled?.excludedAccountIds, ["acct-b"]);
+    assert.equal(h.fallbackCalls[0]?.reason, "target-runtime-not-ready");
+    assert.ok(h.fallbackCalls[0]?.excludedAccountIds.includes("acct-b"));
+    assert.ok(h.fallbackCalls[0]?.excludedAccountIds.includes("acct-a"));
+
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+
+    // Native ID mismatch (email matches target, sessionIds differ) must NOT exclude the target account even across 2 rounds.
+    h.reloadUnreadyEmails = new Set();
+    h.reloadNativeIdOverrides = { "acct-a@example.test": ["different-native"] };
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    await engine.startSwitch({ accountId: "acct-a", targetEmail: "acct-a@example.test", auto: true });
+    assert.equal((await engine.waitSettled())?.phase, "recovery");
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const afterNative2 = await engine.waitSettled();
+    assert.equal(afterNative2?.phase, "recovery");
+    assert.deepEqual(afterNative2?.excludedAccountIds ?? [], []);
+    assert.equal(h.fallbackCalls.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rule 2: post-write login-mismatch during maybeAutoRecover immediately excludes target and switches to fallback", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-recover-mismatch-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-1");
+    h.reloadFailIds = new Set(["s1"]);
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      requiredGroups: ["gemini"],
+    });
+    const round1 = await engine.waitSettled();
+    assert.equal(round1?.phase, "recovery");
+    assert.equal(round1?.reloadFailureRounds, 1);
+
+    // Reload now connects to a mismatched email during maybeAutoRecover -> must immediately exclude acct-b and switch to acct-c!
+    h.reloadFailIds = new Set();
+    h.reloadEmailOverrides = { "acct-b@example.test": "stale-login@example.test" };
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.deepEqual(settled?.excludedAccountIds, ["acct-b"]);
+    assert.equal(h.fallbackCalls[0]?.reason, "target-auth-failed");
+
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("non-blocking retryRecovery, null-credential recovery, and manual switch auto-recovery all converge forward", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-retry-null-manual-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.writeClearToNullIds = new Set(["acct-b"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    // 1) Write clears OS credential to null -> transient retry fails again -> excludes acct-b; fallbackMode="none" lands in recovery while current === null.
+    h.fallbackMode = "none";
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false });
+    const stuckNull = await engine.waitSettled();
+    assert.equal(stuckNull?.phase, "recovery");
+    assert.equal(h.currentEmail, null);
+    assert.ok(stuckNull?.excludedAccountIds?.includes("acct-b"));
+
+    // 2) Manual retryRecovery returns non-blockingly while electFallbackTarget runs in background, then settles on acct-c!
+    h.fallbackMode = "default";
+    h.fallbackDelayMs = 40;
+    await engine.retryRecovery();
+    assert.equal(engine.inFlight, true);
+    const recoveredByRetry = await engine.waitSettled();
+    assert.equal(recoveredByRetry?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+
+    // 3) Manual switch (auto: false) entering recovery from external close failure also auto-recovers via maybeAutoRecover!
+    h.fallbackDelayMs = 0;
+    h.closeBehavior = "fail";
+    await engine.startSwitch({ accountId: "acct-a", targetEmail: "acct-a@example.test", auto: false });
+    const manualRecovery = await engine.waitSettled();
+    assert.equal(manualRecovery?.phase, "recovery");
+    assert.equal(manualRecovery?.auto, false);
+
+    h.closeBehavior = "succeed";
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const manualConverged = await engine.waitSettled();
+    assert.equal(manualConverged?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-a@example.test");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("canCancel and cancelWaiting reject cancellation after turn interruption, retry, or fallback exclusion", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-cancel-boundary-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-1");
+    h.uncancelableCallsRemaining.set("s1", 1);
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await h.state.update((draft) => {
+      draft.transaction = {
+        id: "tx-pre-interrupt",
+        accountId: "acct-b",
+        targetEmail: "acct-b@example.test",
+        priorEmail: "acct-a@example.test",
+        originPriorAccountId: "acct-a",
+        originPriorEmail: "acct-a@example.test",
+        excludedAccountIds: [],
+        attemptCount: 1,
+        reloadFailureRounds: 0,
+        auto: true,
+        allowInterrupt: true,
+        phase: "draining",
+        detail: "draining",
+        ids: [],
+        interruptedIds: [],
+        originalNativeIds: {},
+        outcomes: {},
+        startedAt: h.now,
+      };
+    });
+    assert.equal(engine.canCancel, true);
+
+    await h.state.update((draft) => {
+      draft.transaction!.interruptedIds = ["s1"];
+    });
+    assert.equal(engine.canCancel, false);
+    assert.equal(await engine.cancelWaiting(), false);
+
+    await h.state.update((draft) => {
+      draft.transaction!.interruptedIds = [];
+      draft.transaction!.attemptCount = 2;
+    });
+    assert.equal(engine.canCancel, false);
+    assert.equal(await engine.cancelWaiting(), false);
+
+    await h.state.update((draft) => {
+      draft.transaction!.attemptCount = 1;
+      draft.transaction!.excludedAccountIds = ["acct-b"];
+    });
+    assert.equal(engine.canCancel, false);
+    assert.equal(await engine.cancelWaiting(), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeAutoRecover skips tick on transient readCurrentEmail error instead of treating it as null credential, and post-write verify read error does not wrongly exclude target", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-read-err-guard-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadFailIds = new Set(["s2"]);
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    assert.equal((await engine.waitSettled())?.phase, "recovery");
+    assert.equal(h.writeCalls.length, 1);
+
+    // Part A: Transient readCurrentEmail throw during maybeAutoRecover must skip tick WITHOUT restarting switch or closing s1!
+    h.readEmailFailRemaining = 1;
+    await engine.maybeAutoRecover();
+    assert.equal(engine.transaction?.phase, "recovery");
+    assert.equal(h.writeCalls.length, 1);
+    assert.equal(h.bridges.has("s1"), true);
+
+    // Next attempt reads cleanly and reloads only s2 -> ready!
+    h.reloadFailIds = new Set();
+    h.reloadCalls.length = 0;
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    assert.equal((await engine.waitSettled())?.phase, "ready");
+    assert.deepEqual(h.reloadCalls, ["s2"]);
+
+    // Part B: Transient readCurrentEmail throw right after writing acct-c must retry non-target instead of excluding acct-c!
+    h.failReadAfterWriteIds = new Set(["acct-c"]);
+    await engine.startSwitch({ accountId: "acct-c", targetEmail: "acct-c@example.test", auto: true });
+    const converged = await engine.waitSettled();
+    assert.equal(converged?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.deepEqual(converged?.excludedAccountIds, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeAutoRecover holds engine.inFlight while sampling fallback candidates in targetExcluded recovery and preserves detail when none available", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-recover-inflight-lock-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.writeBehavior = "definite-target-error";
+    h.fallbackMode = "none";
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const stuck = await engine.waitSettled();
+    assert.equal(stuck?.phase, "recovery");
+    assert.deepEqual(stuck?.excludedAccountIds, ["acct-b"]);
+    const initialDetail = stuck?.detail;
+
+    // While electFallbackTarget is sleeping, engine.inFlight MUST be true so concurrent retryRecovery is rejected!
+    h.fallbackDelayMs = 40;
+    h.now += 35_000;
+    const recoverPromise = engine.maybeAutoRecover();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(engine.inFlight, true);
+    await assert.rejects(() => engine.retryRecovery(), /正在进行/);
+
+    await recoverPromise;
+    assert.equal(engine.transaction?.phase, "recovery");
+    assert.equal(engine.transaction?.detail, initialDetail);
+
+    // Once fallback becomes available, next auto-recovery converges forward to acct-c.
+    h.writeBehavior = "succeed";
+    h.fallbackMode = "default";
+    h.fallbackDelayMs = 0;
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const converged = await engine.waitSettled();
+    assert.equal(converged?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("softSwitch completes seamlessly when all sessions are idle and propagates softSwitch freshness option", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-soft-idle-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      softSwitch: true,
+      requiredGroups: ["gemini"],
+    });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(tx?.softSwitch, true);
+    assert.equal(tx?.allowInterrupt, false);
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, false);
+    assert.equal(h.cancelCalls.length, 0);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+    assert.deepEqual(h.freshCheckArgs.at(-1), {
+      accountId: "acct-b",
+      requiredGroups: ["gemini"],
+      softSwitch: true,
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("softSwitch aborts cleanly as canceled without interrupting, writing credentials, locking gate, or entering recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-soft-abort-"));
+  try {
+    const h = makeHarness(dir);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    // 1) Running session -> immediate cancel without calling cancelAgent
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "turn-1");
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      softSwitch: true,
+      requiredGroups: ["gemini"],
+    });
+    const busyAbort = await engine.waitSettled();
+    assert.equal(busyAbort?.phase, "canceled");
+    assert.equal(h.gateBlocked, false);
+    assert.equal(h.cancelCalls.length, 0);
+    assert.equal(h.writeCalls.length, 0);
+    assert.equal(h.currentEmail, "acct-a@example.test");
+
+    // 2) External unmanaged AGY process -> immediate cancel
+    h.agents.get("s1")!.status = "idle";
+    h.agents.get("s1")!.activeTurn = null;
+    h.bridges.get("s1")!.busy = false;
+    h.externalAgyPids = [8888];
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      softSwitch: true,
+      requiredGroups: ["gemini"],
+    });
+    const extAbort = await engine.waitSettled();
+    assert.equal(extAbort?.phase, "canceled");
+    assert.equal(h.gateBlocked, false);
+    assert.equal(h.writeCalls.length, 0);
+
+    // 3) Target freshness fails -> immediate cancel without fallback or recovery
+    h.externalAgyPids = [];
+    h.targetFresh = false;
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      softSwitch: true,
+      requiredGroups: ["gemini"],
+    });
+    const staleAbort = await engine.waitSettled();
+    assert.equal(staleAbort?.phase, "canceled");
+    assert.equal(h.gateBlocked, false);
+    assert.equal(h.writeCalls.length, 0);
+    assert.equal(h.fallbackCalls.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcileQuotaNotices confirms at <= 5% remaining and rejects healthy 50% readings", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-notice-reconcile-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.recordQuotaStop({
+      agentId: "s1",
+      turnId: "turn-notice-1",
+      origin: "quota-notice",
+      nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test",
+      modelId: "gemini-4-neon",
+      timelineSeqEnd: 10,
+    });
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, false);
+
+    // Healthy 50% reading must NOT confirm
+    h.setQuota("acct-a", 0.50, 0.8);
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, false);
+
+    // Low 3% reading confirms immediately (<= 5% threshold)
+    h.setQuota("acct-a", 0.03, 0.8);
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconciles pre-commit softSwitch draining at startup as canceled instead of locking into recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-soft-startup-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    await h.state.load();
+    await h.state.update((draft) => {
+      draft.transaction = {
+        id: "tx-soft-startup",
+        accountId: "acct-b",
+        targetEmail: "acct-b@example.test",
+        priorEmail: "acct-a@example.test",
+        originPriorAccountId: "acct-a",
+        originPriorEmail: "acct-a@example.test",
+        excludedAccountIds: [],
+        attemptCount: 1,
+        reloadFailureRounds: 0,
+        auto: true,
+        allowInterrupt: false,
+        softSwitch: true,
+        phase: "draining",
+        detail: "soft switching",
+        ids: [],
+        interruptedIds: [],
+        originalNativeIds: {},
+        outcomes: {},
+        startedAt: h.now - 1_000,
+      };
+    });
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    assert.equal(engine.transaction?.phase, "canceled");
+    assert.equal(h.gateBlocked, false);
+    assert.equal(h.currentEmail, "acct-a@example.test");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("softSwitch upgrades allowInterrupt to true after entering switching so post-commit retries finish forward", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-soft-upgrade-interrupt-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    let closeCalls = 0;
+    let gateBlocked = false;
+    const txEngine = new SwitchEngine({
+      state: h.state,
+      now: () => h.now,
+      sleep: async (ms) => { h.now += ms; },
+      readCurrentEmail: async () => h.currentEmail,
+      writeAccountCredential: async (id) => {
+        h.writeCalls.push(id);
+        h.currentEmail = `${id}@example.test`;
+      },
+      listAgyPids: async () => [...h.bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null),
+      isManagedLaunch: async () => true,
+      bridges: () => [...h.bridges.values()],
+      setGate: (b) => { gateBlocked = b; },
+      closeBridges: async () => {
+        closeCalls++;
+        if (closeCalls === 1) {
+          // Make s1 busy before retry runs!
+          const a = h.agents.get("s1")!;
+          a.status = "running";
+          a.activeTurn = { turnId: "t-mid", startedAt: "2026-11-26T06:00:00.000Z" };
+          h.bridges.get("s1")!.busy = true;
+          throw new Error("transient close failure");
+        }
+        h.bridges.clear();
+      },
+      listSessions: async () => [...h.agents.values()].map((a) => ({
+        id: a.id, title: a.title, status: a.status, archived: Boolean(a.archivedAt), modelId: a.model ?? undefined,
+      })),
+      fetchAgent: async (id) => h.agents.get(id) ?? null,
+      fetchTailTimeline: async (id) => {
+        const a = h.agents.get(id);
+        return { agent: a ?? null, entries: a?.entries ?? [] };
+      },
+      cancelAgent: async (id) => {
+        h.cancelCalls.push(id);
+        const a = h.agents.get(id);
+        if (a) { a.status = "idle"; a.activeTurn = null; }
+        const b = h.bridges.get(id);
+        if (b) b.busy = false;
+      },
+      reloadAgent: async (id) => {
+        h.reloadCalls.push(id);
+        const a = h.agents.get(id)!;
+        a.status = "idle";
+        h.bridges.set(id, {
+          agentId: id,
+          bridgePid: 4000,
+          childPid: 5000,
+          email: h.currentEmail,
+          busy: false,
+          ready: true,
+          starting: false,
+          sessionIds: [`native-${id}`],
+        });
+      },
+      sendResumeMessage: async (agentId, messageId, text) => {
+        h.sentMessages.push({ agentId, messageId, text });
+        const a = h.agents.get(agentId)!;
+        a.entries.push({ turnId: "resume-1", seqEnd: 99, item: { type: "user_message", clientMessageId: messageId } });
+        a.entries.push({ turnId: "resume-1", seqEnd: 100, item: { type: "assistant_message" } });
+      },
+      getAccountByEmail: (email) => [
+        { id: "acct-a", email: "acct-a@example.test", needsAuth: false },
+        { id: "acct-b", email: "acct-b@example.test", needsAuth: false },
+      ].find((a) => a.email === email),
+      fetchFreshQuota: async () => ({
+        fetchedAt: h.now, tier: "PRO", isPro: true, forbidden: false, restricted: false, modelNames: new Set(),
+        groups: [{ groupId: "gemini", name: "Gemini Models", w5h: { remaining: 0.9, resetAt: h.now + 3_600_000, observedAt: h.now }, weekly: { remaining: 0.9, resetAt: h.now + 86_400_000, observedAt: h.now } }],
+      }),
+      getCachedQuota: () => ({
+        fetchedAt: h.now, tier: "PRO", isPro: true, forbidden: false, restricted: false, modelNames: new Set(),
+        groups: [{ groupId: "gemini", name: "Gemini Models", w5h: { remaining: 0.9, resetAt: h.now + 3_600_000, observedAt: h.now }, weekly: { remaining: 0.9, resetAt: h.now + 86_400_000, observedAt: h.now } }],
+      }),
+      isTargetFreshForSwitch: async () => true,
+    });
+
+    await txEngine.initialize();
+    await txEngine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      softSwitch: true,
+      requiredGroups: ["gemini"],
+    });
+    const tx = await txEngine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(tx?.allowInterrupt, true);
+    assert.equal(gateBlocked, false);
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.deepEqual(h.cancelCalls, ["s1"]);
+    await txEngine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("softSwitch fallback uses hard > 0% freshness instead of 20% soft threshold", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-soft-fallback-threshold-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.targetFresh = "by-group";
+    h.writeFailIds = new Set(["acct-b"]);
+    h.setQuota("acct-c", 0.15, 0.5); // 15% < 20% soft threshold, yet > 0% hard threshold!
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      auto: true,
+      softSwitch: true,
+      requiredGroups: ["gemini"],
+    });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.deepEqual(h.writeCalls, ["acct-b", "acct-c"]);
+    assert.equal(h.freshCheckArgs[0]?.accountId, "acct-b");
+    assert.equal(h.freshCheckArgs[0]?.softSwitch, true);
+    assert.equal(h.freshCheckArgs[1]?.accountId, "acct-c");
+    assert.equal(Boolean(h.freshCheckArgs[1]?.softSwitch), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
