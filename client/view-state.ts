@@ -579,13 +579,28 @@ function formatBadgePercent(value: number): string {
   return value > 0 && value < 1 ? "<1%" : `${Math.round(value)}%`;
 }
 
+type BadgeQuotaGroups = readonly { name: string; windows: readonly { label: string; remaining: number | null }[] }[];
+
+function fiveHourRemainingFromGroups(groups: BadgeQuotaGroups): number | null {
+  const targetGroup = groups.find((g) => g.name.toLowerCase().includes("gemini")) ?? groups[0];
+  if (!targetGroup) return null;
+  let w5hVal: number | null = null;
+  for (const w of targetGroup.windows) {
+    if (!isFiveHourWindowToken(w.label)) continue;
+    const val = remainingPercent(w.remaining);
+    if (val === null) continue;
+    w5hVal = w5hVal === null ? val : Math.min(w5hVal, val);
+  }
+  return w5hVal;
+}
+
 function deriveBadgeFromGroups(
-  groups: readonly { name: string; windows: readonly { label: string; remaining: number | null }[] }[],
+  groups: BadgeQuotaGroups,
 ): { label: string; tone: "ok" | "low" | "exhausted" } | null {
   const targetGroup = groups.find((g) => g.name.toLowerCase().includes("gemini")) ?? groups[0];
   if (!targetGroup) return null;
 
-  let w5hVal: number | null = null;
+  const w5hVal = fiveHourRemainingFromGroups(groups);
   let weeklyVal: number | null = null;
   let fallbackVal: number | null = null;
 
@@ -593,9 +608,7 @@ function deriveBadgeFromGroups(
     const val = remainingPercent(w.remaining);
     if (val === null) continue;
     fallbackVal = fallbackVal === null ? val : Math.min(fallbackVal, val);
-    if (isFiveHourWindowToken(w.label)) {
-      w5hVal = w5hVal === null ? val : Math.min(w5hVal, val);
-    } else if (isWeeklyWindowToken(w.label)) {
+    if (isWeeklyWindowToken(w.label)) {
       weeklyVal = weeklyVal === null ? val : Math.min(weeklyVal, val);
     }
   }
@@ -633,9 +646,35 @@ export function activePrimaryQuotaBadge(
   snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor"> | null,
 ): { label: string; tone: "ok" | "low" | "exhausted"; cached?: boolean } | null {
   if (!snapshot) return null;
-  const live = activeQuotaPresentation(snapshot);
+  return deriveActiveQuotaBadge(snapshot, deriveBadgeFromGroups);
+}
+
+function accountQuotaBadgeGroups(
+  windows: readonly { label: string; remaining: number | null; resetAt: string | null }[],
+): { name: string; windows: { label: string; remaining: number | null }[] }[] {
+  return groupAccountQuotaWindows(windows).map((g) => ({
+    name: g.fullName,
+    windows: [
+      ...(g.w5h ? [{ label: "5h", remaining: g.w5h.remaining }] : []),
+      ...(g.weekly ? [{ label: "weekly", remaining: g.weekly.remaining }] : []),
+    ],
+  }));
+}
+
+/**
+ * Shared trust boundary for active-account sidebar badges: verified live readings first, then
+ * identity-checked cached fallbacks (monitor.previous only when it belongs to the active account,
+ * otherwise the active account's own stored quota). Never reads another account's data.
+ */
+function deriveActiveQuotaBadge<T extends object>(
+  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor">,
+  derive: (groups: BadgeQuotaGroups) => T | null,
+  options: { disconnected?: boolean; suspended?: boolean } = {},
+): T | null {
+  const live = activeQuotaPresentation(snapshot, options);
   if (live?.state === "ready") {
-    return deriveBadgeFromGroups(live.report.groups);
+    const badge = derive(live.report.groups);
+    return badge && options.disconnected ? { ...badge, cached: true } : badge;
   }
   if (live?.state === "unverified") return null;
 
@@ -648,23 +687,65 @@ export function activePrimaryQuotaBadge(
     const monitorMatches = !snapshot.quotaMonitor?.accountId ||
       (activeAccount && snapshot.quotaMonitor.accountId === activeAccount.id);
     if (monitorMatches) {
-      const prevBadge = deriveBadgeFromGroups(live.previous.groups);
+      const prevBadge = derive(live.previous.groups);
       if (prevBadge) return { ...prevBadge, cached: true };
     }
   }
 
   if (activeAccount?.quota?.windows.length) {
-    const grouped = groupAccountQuotaWindows(activeAccount.quota.windows);
-    const groups = grouped.map((g) => ({
-      name: g.fullName,
-      windows: [
-        ...(g.w5h ? [{ label: "5h", remaining: g.w5h.remaining }] : []),
-        ...(g.weekly ? [{ label: "weekly", remaining: g.weekly.remaining }] : []),
-      ],
-    }));
-    const acctBadge = deriveBadgeFromGroups(groups);
+    const acctBadge = derive(accountQuotaBadgeGroups(activeAccount.quota.windows));
     if (acctBadge) return { ...acctBadge, cached: true };
   }
 
   return null;
+}
+
+export type SidebarQuotaBadge = {
+  label: string;
+  tone: "ok" | "low" | "exhausted";
+  cached?: boolean;
+};
+
+export type SidebarQuotaBadges = {
+  fiveHour: SidebarQuotaBadge | null;
+  overallWeekly: SidebarQuotaBadge | null;
+};
+
+function deriveFiveHourBadgeFromGroups(groups: BadgeQuotaGroups): SidebarQuotaBadge | null {
+  const w5hVal = fiveHourRemainingFromGroups(groups);
+  if (w5hVal === null) return null;
+  return {
+    label: `5h ${formatBadgePercent(w5hVal)}`,
+    tone: w5hVal <= 0 ? "exhausted" : w5hVal <= 20 ? "low" : "ok",
+  };
+}
+
+/**
+ * Derives the paired sidebar trailing badges: the active account's verified 5-hour remaining quota
+ * (left) and the all-account overall weekly remaining quota (right). The 5-hour badge never
+ * substitutes a single-account weekly reading, and the weekly badge uses the same <=5% / <=20%
+ * tone thresholds as the main WeeklySummaryHeroCard.
+ */
+export function sidebarQuotaBadges(
+  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh"> | null,
+  now = Date.now(),
+  options: { disconnected?: boolean; suspended?: boolean } = {},
+): SidebarQuotaBadges {
+  if (!snapshot) return { fiveHour: null, overallWeekly: null };
+
+  const fiveHour = deriveActiveQuotaBadge(snapshot, deriveFiveHourBadgeFromGroups, options);
+
+  let overallWeekly: SidebarQuotaBadge | null = null;
+  const summary = weeklyQuotaSummaryPresentation(snapshot, now, options);
+  if (summary && summary.groups.length > 0) {
+    const primaryGroup = summary.groups.find((g) => g.key.includes("gemini")) ?? summary.groups[0];
+    const val = primaryGroup.remainingPercent;
+    overallWeekly = {
+      label: `周 ${formatBadgePercent(val)}`,
+      tone: val <= 5 ? "exhausted" : val <= 20 ? "low" : "ok",
+      ...(options.disconnected || !primaryGroup.usesLiveActive ? { cached: true } : {}),
+    };
+  }
+
+  return { fiveHour, overallWeekly };
 }

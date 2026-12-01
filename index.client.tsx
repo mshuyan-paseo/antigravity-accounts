@@ -4,31 +4,49 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { AccountsScreen } from "./client/accounts-screen";
-import { activePrimaryQuotaBadge } from "./client/view-state";
+import { sidebarQuotaBadges, type SidebarQuotaBadge } from "./client/view-state";
 import { statusUpdates, type Snapshot } from "./shared/contracts";
 
 const screenId = "accounts";
 const title = "Antigravity 账号";
 const emptyInput = {};
 
+function badgeToneColor(tone: SidebarQuotaBadge["tone"], theme: PluginSidebarItemProps["theme"]) {
+  return tone === "exhausted"
+    ? theme.colors.statusDanger
+    : tone === "low"
+      ? theme.colors.statusWarning
+      : theme.colors.statusSuccess;
+}
+
 function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   useSubscription(statusUpdates, emptyInput, setSnapshot);
-  const badge = activePrimaryQuotaBadge(snapshot);
-  const toneColor = badge?.tone === "exhausted"
-    ? theme.colors.statusDanger
-    : badge?.tone === "low"
-      ? theme.colors.statusWarning
-      : theme.colors.statusSuccess;
+  const { fiveHour, overallWeekly } = sidebarQuotaBadges(snapshot);
 
   return (
     <SidebarRow
       icon="KeyRound"
       active={currentScreen?.screenId === screenId}
       onPress={() => openScreen({ screenId })}
-      trailing={badge ? (
-        <View style={[styles.badge, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }, badge.cached && styles.badgeCached]}>
-          <Text style={[styles.badgeText, { color: toneColor }]}>{badge.label}</Text>
+      trailing={fiveHour || overallWeekly ? (
+        <View style={styles.badgeRow}>
+          {fiveHour ? (
+            <View
+              accessibilityLabel={`当前账号 5 小时剩余额度 ${fiveHour.label}${fiveHour.cached ? "（缓存）" : ""}`}
+              style={[styles.badge, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }, fiveHour.cached && styles.badgeCached]}
+            >
+              <Text numberOfLines={1} style={[styles.badgeText, { color: badgeToneColor(fiveHour.tone, theme) }]}>{fiveHour.label}</Text>
+            </View>
+          ) : null}
+          {overallWeekly ? (
+            <View
+              accessibilityLabel={`全账号周剩余额度 ${overallWeekly.label}${overallWeekly.cached ? "（缓存）" : ""}`}
+              style={[styles.badge, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }, overallWeekly.cached && styles.badgeCached]}
+            >
+              <Text numberOfLines={1} style={[styles.badgeText, { color: badgeToneColor(overallWeekly.tone, theme) }]}>{overallWeekly.label}</Text>
+            </View>
+          ) : null}
         </View>
       ) : undefined}
     />
@@ -36,10 +54,15 @@ function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemPro
 }
 
 const styles = StyleSheet.create({
+  badgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+  },
   badge: {
     borderWidth: 1,
     borderRadius: 999,
-    paddingHorizontal: 6,
+    paddingHorizontal: 5,
     paddingVertical: 1,
   },
   badgeCached: {

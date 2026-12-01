@@ -4,8 +4,8 @@ import {
   accountGridSlots, activePrimaryQuotaBadge, activeQuotaPresentation, authorizationCompletion,
   extractSafeControlError, formatConsumed, formatRelativeReset, formatRemaining,
   groupAccountQuotaWindows, isGoogleAuthorizationUrl, quotaAutomationPresentation,
-  quotaRefreshPresentation, remainingPercent, selectNewestSnapshot, sortAccountsForDisplay,
-  standbyAccountsForDisplay, weeklyQuotaSummaryPresentation,
+  quotaRefreshPresentation, remainingPercent, selectNewestSnapshot, sidebarQuotaBadges,
+  sortAccountsForDisplay, standbyAccountsForDisplay, weeklyQuotaSummaryPresentation,
 } from '../client/view-state.ts';
 
 test('fills the last desktop row without adding a card to complete rows or the mobile list', () => {
@@ -683,4 +683,334 @@ test('derives a single authoritative nextCandidateAccountId aligned with hero pr
     }).nextCandidateAccountId,
     undefined,
   );
+});
+
+test('shows paired sidebar badges with independent tones and gemini group preference', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const futureReset = '2026-12-01T10:00:00Z';
+  const checkedAt = '2026-11-26T04:29:00Z';
+
+  // Active 5h 18% (low) alongside all-account weekly average 75% (ok).
+  const lowFiveHour = {
+    activeEmail: 'active@example.test',
+    accounts: [
+      { id: 'a1', email: 'active@example.test', quota: { fetchedAt: '2026-11-26T04:00:00Z', windows: [
+        { label: 'Gemini Models · 5h', remaining: 18, resetAt: futureReset },
+        { label: 'Gemini Models · weekly', remaining: 60, resetAt: futureReset },
+      ] } },
+      { id: 'a2', email: 'standby@example.test', quota: { fetchedAt: '2026-11-26T04:10:00Z', windows: [
+        { label: 'Gemini Models · weekly', remaining: 90, resetAt: futureReset },
+      ] } },
+    ],
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt, groups: [
+      { name: 'Gemini Models', state: 'low', windows: [
+        { label: '5h', remaining: 18, resetAt: futureReset },
+        { label: 'weekly', remaining: 60, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(lowFiveHour, now), {
+    fiveHour: { label: '5h 18%', tone: 'low' },
+    overallWeekly: { label: '周 75%', tone: 'ok' }, // (60 + 90) / 2, live active sample included
+  });
+
+  // Active 5h 90% (ok) alongside all-account weekly 4% (exhausted, <=5% hero threshold).
+  const exhaustedWeekly = {
+    activeEmail: 'active@example.test',
+    accounts: [{ id: 'a1', email: 'active@example.test' }],
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt, groups: [
+      { name: 'Gemini Models', state: 'ok', windows: [
+        { label: '5h', remaining: 90, resetAt: futureReset },
+        { label: 'weekly', remaining: 4, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(exhaustedWeekly, now), {
+    fiveHour: { label: '5h 90%', tone: 'ok' },
+    overallWeekly: { label: '周 4%', tone: 'exhausted' },
+  });
+
+  // Both badges prefer the gemini group even when another group sorts first in the report.
+  const mixedGroups = {
+    ...exhaustedWeekly,
+    quotaMonitor: { ...exhaustedWeekly.quotaMonitor, groups: [
+      { name: 'Claude and GPT models', state: 'ok', windows: [
+        { label: '5h', remaining: 5, resetAt: futureReset },
+        { label: 'weekly', remaining: 10, resetAt: futureReset },
+      ] },
+      { name: 'Gemini Models', state: 'ok', windows: [
+        { label: '5h', remaining: 80, resetAt: futureReset },
+        { label: 'weekly', remaining: 70, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(mixedGroups, now), {
+    fiveHour: { label: '5h 80%', tone: 'ok' },
+    overallWeekly: { label: '周 70%', tone: 'ok' },
+  });
+
+  // Multiple 5h windows (including the Chinese token) collapse to the minimum reading.
+  const multiWindow = {
+    ...exhaustedWeekly,
+    quotaMonitor: { ...exhaustedWeekly.quotaMonitor, groups: [
+      { name: 'Gemini Models', state: 'low', windows: [
+        { label: '5h', remaining: 80, resetAt: futureReset },
+        { label: '5小时', remaining: 20, resetAt: futureReset },
+        { label: 'weekly', remaining: 70, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(multiWindow, now).fiveHour, { label: '5h 20%', tone: 'low' });
+
+  // Tone thresholds apply to the raw value while the label rounds: 20.4% displays 20% but stays ok.
+  const rounded = {
+    ...exhaustedWeekly,
+    quotaMonitor: { ...exhaustedWeekly.quotaMonitor, groups: [
+      { name: 'Gemini Models', state: 'ok', windows: [
+        { label: '5h', remaining: 20.4, resetAt: futureReset },
+        { label: 'weekly', remaining: 70, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(rounded, now).fiveHour, { label: '5h 20%', tone: 'ok' });
+});
+
+test('keeps the active 5h badge intact when single-account weekly quota hits the old alert threshold', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const futureReset = '2026-12-01T10:00:00Z';
+  const expectedWeeklyLabel = { 0: '周 40%', 0.5: '周 40%', 1: '周 41%' };
+  for (const weeklyRemaining of [0, 0.5, 1]) {
+    const snapshot = {
+      activeEmail: 'active@example.test',
+      accounts: [
+        { id: 'a1', email: 'active@example.test' },
+        { id: 'a2', email: 'standby@example.test', quota: { fetchedAt: '2026-11-26T04:10:00Z', windows: [
+          { label: 'Gemini Models · weekly', remaining: 80, resetAt: futureReset },
+        ] } },
+      ],
+      quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt: '2026-11-26T04:29:00Z', groups: [
+        { name: 'Gemini Models', state: 'exhausted', windows: [
+          { label: '5h', remaining: 65, resetAt: futureReset },
+          { label: 'weekly', remaining: weeklyRemaining, resetAt: futureReset },
+        ] },
+      ] },
+    };
+    const badges = sidebarQuotaBadges(snapshot, now);
+    // The single-account weekly alert must not replace the 5h badge anymore.
+    assert.deepEqual(badges.fiveHour, { label: '5h 65%', tone: 'ok' });
+    // Overall weekly still averages every valid account: (weeklyRemaining + 80) / 2.
+    assert.deepEqual(badges.overallWeekly, { label: expectedWeeklyLabel[weeklyRemaining], tone: 'ok' });
+    // Contrast: the legacy single badge is still taken over by the weekly alert.
+    const legacy = activePrimaryQuotaBadge(snapshot);
+    assert.match(legacy.label, /^周/);
+    assert.equal(legacy.tone, weeklyRemaining <= 0 ? 'exhausted' : 'low');
+  }
+});
+
+test('marks cached fallbacks for unavailable previous, account quota, disconnect, suspension and non-live weekly samples', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const futureReset = '2026-12-01T10:00:00Z';
+  const accounts = [
+    { id: 'a1', email: 'active@example.test', quota: { fetchedAt: '2026-11-26T04:25:00Z', windows: [
+      { label: 'Gemini Models · 5h', remaining: 42, resetAt: futureReset },
+      { label: 'Gemini Models · weekly', remaining: 70, resetAt: futureReset },
+    ] } },
+    { id: 'a2', email: 'standby@example.test', quota: { fetchedAt: '2026-11-26T04:10:00Z', windows: [
+      { label: 'Gemini Models · weekly', remaining: 30, resetAt: futureReset },
+    ] } },
+  ];
+
+  // Unavailable monitor with matching previous: 5h comes from previous, weekly from cached samples.
+  const unavailableMatching = {
+    activeEmail: 'active@example.test',
+    accounts,
+    quotaMonitor: { status: 'unavailable', accountId: 'a1', reason: 'stale', groups: [], previous: {
+      checkedAt: '2026-11-26T04:10:00Z',
+      groups: [{ name: 'Gemini Models', windows: [
+        { label: '5h', remaining: 65, resetAt: null },
+        { label: 'weekly', remaining: 90, resetAt: null },
+      ] }],
+    } },
+  };
+  assert.deepEqual(sidebarQuotaBadges(unavailableMatching, now), {
+    fiveHour: { label: '5h 65%', tone: 'ok', cached: true },
+    overallWeekly: { label: '周 50%', tone: 'ok', cached: true }, // (70 + 30) / 2, no live sample
+  });
+
+  // Mismatched previous accountId must not leak: fall back to the active account's own 5h quota.
+  const unavailableMismatched = {
+    ...unavailableMatching,
+    quotaMonitor: { ...unavailableMatching.quotaMonitor, accountId: 'other-id', previous: {
+      checkedAt: '2026-11-26T04:10:00Z',
+      groups: [{ name: 'Gemini Models', windows: [{ label: '5h', remaining: 0, resetAt: null }] }],
+    } },
+  };
+  assert.deepEqual(sidebarQuotaBadges(unavailableMismatched, now), {
+    fiveHour: { label: '5h 42%', tone: 'ok', cached: true },
+    overallWeekly: { label: '周 50%', tone: 'ok', cached: true },
+  });
+
+  // Disconnected or suspended hosts degrade both badges to cached account samples.
+  const liveSnapshot = {
+    activeEmail: 'active@example.test',
+    accounts,
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt: '2026-11-26T04:29:00Z', groups: [
+      { name: 'Gemini Models', state: 'ok', windows: [
+        { label: '5h', remaining: 65, resetAt: futureReset },
+        { label: 'weekly', remaining: 90, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  for (const options of [{ disconnected: true }, { suspended: true }]) {
+    assert.deepEqual(sidebarQuotaBadges(liveSnapshot, now, options), {
+      fiveHour: { label: '5h 42%', tone: 'ok', cached: true },
+      overallWeekly: { label: '周 50%', tone: 'ok', cached: true },
+    });
+  }
+
+  // Live 5h stays fresh, but a weekly group built only from cached samples is marked cached.
+  const staleLiveWeekly = {
+    activeEmail: 'active@example.test',
+    accounts: [
+      { id: 'a1', email: 'active@example.test', quota: { fetchedAt: '2026-11-26T04:25:00Z', windows: [
+        { label: 'Gemini Models · weekly', remaining: 70, resetAt: futureReset },
+      ] } },
+      accounts[1],
+    ],
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt: '2026-11-26T04:29:00Z', groups: [
+      { name: 'Gemini Models', state: 'ok', windows: [
+        { label: '5h', remaining: 55, resetAt: futureReset },
+        { label: 'weekly', remaining: null, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(staleLiveWeekly, now), {
+    fiveHour: { label: '5h 55%', tone: 'ok' },
+    overallWeekly: { label: '周 30%', tone: 'ok', cached: true },
+  });
+});
+
+test('returns null fiveHour for unverified or needsAuth active accounts while overall weekly keeps aggregating', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const futureReset = '2026-12-01T10:00:00Z';
+  const accounts = [
+    { id: 'a1', email: 'active@example.test', quota: { fetchedAt: '2026-11-26T04:00:00Z', windows: [
+      { label: 'Gemini Models · weekly', remaining: 60, resetAt: futureReset },
+    ] } },
+    { id: 'a2', email: 'standby@example.test', quota: { fetchedAt: '2026-11-26T04:10:00Z', windows: [
+      { label: 'Gemini Models · weekly', remaining: 80, resetAt: futureReset },
+    ] } },
+  ];
+
+  // Monitor identity does not match activeEmail: no trusted 5h reading, weekly uses cached samples.
+  const unverified = {
+    activeEmail: 'other@example.test',
+    accounts,
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt: '2026-11-26T04:29:00Z', groups: [
+      { name: 'Gemini Models', state: 'ok', windows: [{ label: '5h', remaining: 50, resetAt: null }] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(unverified, now), {
+    fiveHour: null,
+    overallWeekly: { label: '周 70%', tone: 'ok', cached: true }, // (60 + 80) / 2
+  });
+
+  // Active account needs re-authorization: 5h hidden, weekly excludes it and aggregates the rest.
+  const needsAuth = {
+    activeEmail: 'active@example.test',
+    accounts: [{ ...accounts[0], needsAuth: true }, accounts[1]],
+    quotaMonitor: { status: 'unavailable', accountId: 'a1', groups: [] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(needsAuth, now), {
+    fiveHour: null,
+    overallWeekly: { label: '周 80%', tone: 'ok', cached: true },
+  });
+});
+
+test('returns null overallWeekly when no valid weekly window exists and never fakes 5h from weekly readings', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const futureReset = '2026-12-01T10:00:00Z';
+
+  // Every account only exposes 5h windows: weekly badge disappears, 5h badge stays live.
+  const onlyFiveHour = {
+    activeEmail: 'active@example.test',
+    accounts: [
+      { id: 'a1', email: 'active@example.test', quota: { fetchedAt: '2026-11-26T04:00:00Z', windows: [
+        { label: 'Gemini Models · 5h', remaining: 70, resetAt: futureReset },
+      ] } },
+      { id: 'a2', email: 'standby@example.test', quota: { fetchedAt: '2026-11-26T04:10:00Z', windows: [
+        { label: 'Gemini Models · 5h', remaining: 20, resetAt: futureReset },
+      ] } },
+    ],
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt: '2026-11-26T04:29:00Z', groups: [
+      { name: 'Gemini Models', state: 'ok', windows: [{ label: '5h', remaining: 70, resetAt: futureReset }] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(onlyFiveHour, now), {
+    fiveHour: { label: '5h 70%', tone: 'ok' },
+    overallWeekly: null,
+  });
+
+  // A weekly-only report must not masquerade as a 5h reading.
+  const weeklyOnly = {
+    activeEmail: 'active@example.test',
+    accounts: [{ id: 'a1', email: 'active@example.test' }],
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt: '2026-11-26T04:29:00Z', groups: [
+      { name: 'Gemini Models', state: 'ok', windows: [{ label: 'weekly', remaining: 60, resetAt: futureReset }] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(weeklyOnly, now), {
+    fiveHour: null,
+    overallWeekly: { label: '周 60%', tone: 'ok' },
+  });
+});
+
+test('formats sub-1% badges, falls back to non-gemini groups and handles a null snapshot', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const futureReset = '2026-12-01T10:00:00Z';
+
+  const fractional = {
+    activeEmail: 'active@example.test',
+    accounts: [{ id: 'a1', email: 'active@example.test' }],
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt: '2026-11-26T04:29:00Z', groups: [
+      { name: 'Gemini Models', state: 'low', windows: [
+        { label: '5h', remaining: 0.4, resetAt: futureReset },
+        { label: 'weekly', remaining: 0.6, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(fractional, now), {
+    fiveHour: { label: '5h <1%', tone: 'low' },
+    overallWeekly: { label: '周 <1%', tone: 'exhausted' },
+  });
+
+  // Zero 5h is exhausted while the fractional weekly average keeps its own tone.
+  const zeroFiveHour = {
+    ...fractional,
+    quotaMonitor: { ...fractional.quotaMonitor, groups: [
+      { name: 'Gemini Models', state: 'exhausted', windows: [
+        { label: '5h', remaining: 0, resetAt: futureReset },
+        { label: 'weekly', remaining: 0.6, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(zeroFiveHour, now).fiveHour, { label: '5h 0%', tone: 'exhausted' });
+
+  // Without any gemini group both badges fall back to the first available group.
+  const nonGemini = {
+    activeEmail: 'active@example.test',
+    accounts: [{ id: 'a1', email: 'active@example.test' }],
+    quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt: '2026-11-26T04:29:00Z', groups: [
+      { name: 'Claude and GPT models', state: 'ok', windows: [
+        { label: '5h', remaining: 30, resetAt: futureReset },
+        { label: 'weekly', remaining: 40, resetAt: futureReset },
+      ] },
+    ] },
+  };
+  assert.deepEqual(sidebarQuotaBadges(nonGemini, now), {
+    fiveHour: { label: '5h 30%', tone: 'ok' },
+    overallWeekly: { label: '周 40%', tone: 'ok' },
+  });
+
+  assert.deepEqual(sidebarQuotaBadges(null), { fiveHour: null, overallWeekly: null });
 });
