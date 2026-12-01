@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { access, copyFile, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -17,16 +17,36 @@ export const MANAGED_TOOLS_MSI_URL =
 export const MANAGED_TOOLS_EXE_SHA256 =
   "e07cb502df94933639c851c33e5db3e3509c5ab0fb9b40c41791a57fad679ba1";
 
-const MAX_MSI_BYTES = 150 * 1024 * 1024;
+/**
+ * Official v5.0.4 Linux `.deb` packages (same release as the Windows MSI). The SHA-256 values
+ * verify the downloaded package; the extracted `antigravity-server` binary hash is recorded in
+ * `deployment.json` for runtime verification. `dpkg-deb -x` extracts without root privileges.
+ */
+export const MANAGED_TOOLS_LINUX_PACKAGES: Readonly<Record<"x64" | "arm64", { url: string; sha256: string }>> = {
+  x64: {
+    url: "https://github.com/lbjlaq/Antigravity-Manager/releases/download/v5.0.4/Antigravity.Tools_5.0.4_amd64.deb",
+    sha256: "2914c8956df0be3c8238ef3dcbf5960b118c614ce3e17f2f1375673e25ed613f",
+  },
+  arm64: {
+    url: "https://github.com/lbjlaq/Antigravity-Manager/releases/download/v5.0.4/Antigravity.Tools_5.0.4_arm64.deb",
+    sha256: "62f06c003222e07da764cdf3a44ea34f2f0e0d605ae1539ed4b877a342616d03",
+  },
+};
+
+const MAX_PACKAGE_BYTES = 150 * 1024 * 1024;
 const BLOCKED_PORTS = new Set([7897]);
 
 const inFlightProvision = new Map<string, Promise<void>>();
 
 export interface BootstrapToolsOptions {
   platform?: NodeJS.Platform;
+  arch?: NodeJS.Architecture;
   expectedExeSha256?: string;
+  expectedDebSha256?: string;
   downloadMsi?: (url: string, destPath: string) => Promise<void>;
   extractMsi?: (msiPath: string, targetDir: string) => Promise<void>;
+  downloadDeb?: (url: string, destPath: string) => Promise<void>;
+  extractDeb?: (debPath: string, targetDir: string) => Promise<void>;
   pickPort?: () => Promise<number>;
 }
 
@@ -59,7 +79,7 @@ export async function atomicWriteFile(destPath: string, content: string): Promis
   }
 }
 
-async function defaultDownloadMsi(url: string, destPath: string): Promise<void> {
+async function downloadPackage(url: string, destPath: string, kind: "MSI" | ".deb"): Promise<void> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 180_000);
   timer.unref?.();
@@ -72,20 +92,20 @@ async function defaultDownloadMsi(url: string, destPath: string): Promise<void> 
     if (!response.ok || !response.body) {
       throw new BackendError("UNAVAILABLE", {
         temporary: response.status === 429 || response.status >= 500,
-        detail: `Failed to download managed-tools MSI (HTTP ${response.status})`,
+        detail: `Failed to download managed-tools ${kind} (HTTP ${response.status})`,
       });
     }
     const contentLength = Number(response.headers.get("content-length") ?? "0");
-    if (Number.isFinite(contentLength) && contentLength > MAX_MSI_BYTES) {
-      throw new BackendError("CONFIGURATION", { detail: "managed-tools MSI exceeds size limit" });
+    if (Number.isFinite(contentLength) && contentLength > MAX_PACKAGE_BYTES) {
+      throw new BackendError("CONFIGURATION", { detail: `managed-tools ${kind} exceeds size limit` });
     }
     let received = 0;
     const reader = Readable.fromWeb(response.body as never);
     const writer = createWriteStream(destPath);
     reader.on("data", (chunk: Buffer) => {
       received += chunk.byteLength;
-      if (received > MAX_MSI_BYTES) {
-        reader.destroy(new BackendError("CONFIGURATION", { detail: "managed-tools MSI exceeds size limit" }));
+      if (received > MAX_PACKAGE_BYTES) {
+        reader.destroy(new BackendError("CONFIGURATION", { detail: `managed-tools ${kind} exceeds size limit` }));
       }
     });
     await pipeline(reader, writer);
@@ -94,12 +114,28 @@ async function defaultDownloadMsi(url: string, destPath: string): Promise<void> 
   }
 }
 
+async function defaultDownloadMsi(url: string, destPath: string): Promise<void> {
+  await downloadPackage(url, destPath, "MSI");
+}
+
+async function defaultDownloadDeb(url: string, destPath: string): Promise<void> {
+  await downloadPackage(url, destPath, ".deb");
+}
+
 async function defaultExtractMsi(msiPath: string, targetDir: string): Promise<void> {
   await mkdir(targetDir, { recursive: true });
   const systemRoot = process.env.SystemRoot || "C:\\Windows";
   const msiexec = join(systemRoot, "System32", "msiexec.exe");
   await execFileAsync(msiexec, ["/a", resolve(msiPath), "/qn", `TARGETDIR=${resolve(targetDir)}`], {
     windowsHide: true,
+    timeout: 120_000,
+  });
+}
+
+async function defaultExtractDeb(debPath: string, targetDir: string): Promise<void> {
+  await mkdir(targetDir, { recursive: true });
+  // `dpkg-deb -x` extracts the package payload without root privileges or installation.
+  await execFileAsync("dpkg-deb", ["-x", resolve(debPath), resolve(targetDir)], {
     timeout: 120_000,
   });
 }
@@ -184,10 +220,39 @@ async function findVerifiedExecutable(dir: string, expectedSha256: string): Prom
 }
 
 /**
- * Ensures `managed-tools` (`antigravity-server.exe`, `deployment.json`, `gui_config.json`)
- * is ready on a fresh Windows host by downloading the official v5.0.4 MSI, verifying the
- * extracted binary's SHA-256, and generating strict loopback-only configuration.
- * Existing deployments are never overwritten.
+ * Locates the extracted Linux `antigravity-server` binary (documented at `usr/bin/antigravity-server`).
+ * Only regular files are accepted; symlinks are rejected so the staged binary cannot be redirected.
+ */
+async function findLinuxServerBinary(dir: string): Promise<string | null> {
+  const preferred = join(dir, "usr", "bin", "antigravity-server");
+  try {
+    if ((await lstat(preferred)).isFile()) return preferred;
+  } catch {
+    // Fall through to a recursive search of the extracted payload.
+  }
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const subdirs: string[] = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      subdirs.push(full);
+    } else if (entry.isFile() && entry.name === "antigravity-server") {
+      return full;
+    }
+  }
+  for (const sub of subdirs) {
+    const found = await findLinuxServerBinary(sub);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Ensures `managed-tools` (`antigravity-server[.exe]`, `deployment.json`, `gui_config.json`)
+ * is ready on a fresh Windows or Linux host. Windows downloads the official v5.0.4 MSI and verifies
+ * the extracted `antigravity-server.exe` SHA-256; Linux (x64/arm64) downloads the matching `.deb`,
+ * verifies the package SHA-256, extracts with `dpkg-deb -x`, and stages `antigravity-server` (0o755).
+ * Both generate strict loopback-only configuration. Existing deployments are never overwritten.
  */
 export async function ensureManagedToolsProvisioned(
   paths: ReturnType<typeof managedToolsPaths>,
@@ -201,9 +266,18 @@ export async function ensureManagedToolsProvisioned(
   if (hasExe && hasManifest && hasConfig) return;
 
   const platform = options?.platform ?? process.platform;
-  if (platform !== "win32") {
+  const arch = options?.arch ?? process.arch;
+  if (platform !== "win32" && platform !== "linux") {
     throw new BackendError("CONFIGURATION", {
-      detail: "antigravity-accounts only supports Windows hosts",
+      detail: "antigravity-accounts only supports Windows and Linux hosts",
+    });
+  }
+  const linuxPackage = platform === "linux"
+    ? MANAGED_TOOLS_LINUX_PACKAGES[arch as "x64" | "arm64"] ?? null
+    : null;
+  if (platform === "linux" && !linuxPackage) {
+    throw new BackendError("CONFIGURATION", {
+      detail: `antigravity-accounts on Linux requires x64 or arm64 (got ${arch})`,
     });
   }
 
@@ -211,7 +285,8 @@ export async function ensureManagedToolsProvisioned(
   const existingTask = inFlightProvision.get(key);
   if (existingTask) return existingTask;
 
-  const expectedSha = (options?.expectedExeSha256 ?? MANAGED_TOOLS_EXE_SHA256).toLowerCase();
+  const winExpectedSha = (options?.expectedExeSha256 ?? MANAGED_TOOLS_EXE_SHA256).toLowerCase();
+  const exeShaOverride = options?.expectedExeSha256?.toLowerCase() ?? null;
   const task = (async () => {
     await Promise.all([
       mkdir(paths.root, { recursive: true }),
@@ -219,29 +294,74 @@ export async function ensureManagedToolsProvisioned(
       mkdir(paths.accountsDir, { recursive: true }),
     ]);
 
-    const exeReady =
-      (await exists(paths.executable)) &&
-      (await sha256OfFile(paths.executable).catch(() => "")) === expectedSha;
+    const currentExeSha = (await exists(paths.executable))
+      ? await sha256OfFile(paths.executable).catch(() => "")
+      : "";
+    let effectiveSha: string;
+    let exeReady: boolean;
+    if (platform === "win32") {
+      effectiveSha = winExpectedSha;
+      exeReady = currentExeSha !== "" && currentExeSha === winExpectedSha;
+    } else {
+      // Linux: the binary hash is only known after extraction, so an existing deployment is
+      // trusted as-is unless an explicit override is supplied (used by tests).
+      if (currentExeSha !== "" && (exeShaOverride === null || currentExeSha === exeShaOverride)) {
+        effectiveSha = currentExeSha;
+        exeReady = true;
+      } else {
+        effectiveSha = exeShaOverride ?? "";
+        exeReady = false;
+      }
+    }
 
     if (!exeReady) {
       const stageDir = join(paths.root, `.bootstrap-${randomUUID()}`);
-      const msiPath = join(stageDir, "Antigravity.Tools.msi");
       const extractDir = join(stageDir, "extracted");
-      const downloadMsi = options?.downloadMsi ?? defaultDownloadMsi;
-      const extractMsi = options?.extractMsi ?? defaultExtractMsi;
       try {
         await mkdir(stageDir, { recursive: true });
-        await downloadMsi(MANAGED_TOOLS_MSI_URL, msiPath);
-        await extractMsi(msiPath, extractDir);
-        const verifiedExe = await findVerifiedExecutable(extractDir, expectedSha);
-        if (!verifiedExe) {
-          throw new BackendError("CONFIGURATION", {
-            detail: "verified antigravity-server.exe not found in MSI",
-          });
+        let verifiedBinary: string;
+        if (platform === "win32") {
+          const msiPath = join(stageDir, "Antigravity.Tools.msi");
+          const downloadMsi = options?.downloadMsi ?? defaultDownloadMsi;
+          const extractMsi = options?.extractMsi ?? defaultExtractMsi;
+          await downloadMsi(MANAGED_TOOLS_MSI_URL, msiPath);
+          await extractMsi(msiPath, extractDir);
+          const found = await findVerifiedExecutable(extractDir, winExpectedSha);
+          if (!found) {
+            throw new BackendError("CONFIGURATION", {
+              detail: "verified antigravity-server.exe not found in MSI",
+            });
+          }
+          verifiedBinary = found;
+          effectiveSha = winExpectedSha;
+        } else {
+          const debPath = join(stageDir, "Antigravity.Tools.deb");
+          const downloadDeb = options?.downloadDeb ?? defaultDownloadDeb;
+          const extractDeb = options?.extractDeb ?? defaultExtractDeb;
+          const expectedDebSha = (options?.expectedDebSha256 ?? linuxPackage!.sha256).toLowerCase();
+          await downloadDeb(linuxPackage!.url, debPath);
+          const actualDebSha = await sha256OfFile(debPath).catch(() => "");
+          if (actualDebSha !== expectedDebSha) {
+            throw new BackendError("CONFIGURATION", { detail: "managed-tools .deb SHA-256 mismatch" });
+          }
+          await extractDeb(debPath, extractDir);
+          const found = await findLinuxServerBinary(extractDir);
+          if (!found) {
+            throw new BackendError("CONFIGURATION", {
+              detail: "verified antigravity-server not found in .deb",
+            });
+          }
+          const binarySha = await sha256OfFile(found);
+          if (exeShaOverride !== null && binarySha !== exeShaOverride) {
+            throw new BackendError("CONFIGURATION", { detail: "antigravity-server sha256 mismatch" });
+          }
+          verifiedBinary = found;
+          effectiveSha = binarySha;
         }
         const tmpExe = `${paths.executable}.${randomUUID()}.tmp`;
         try {
-          await copyFile(verifiedExe, tmpExe);
+          await copyFile(verifiedBinary, tmpExe);
+          if (platform === "linux") await chmod(tmpExe, 0o755);
           await rename(tmpExe, paths.executable);
         } catch (err) {
           await rm(tmpExe, { force: true }).catch(() => undefined);
@@ -255,7 +375,7 @@ export async function ensureManagedToolsProvisioned(
     if (!(await exists(paths.manifest))) {
       await atomicWriteFile(
         paths.manifest,
-        JSON.stringify({ version: MANAGED_TOOLS_VERSION, sha256: expectedSha }, null, 2) + "\n",
+        JSON.stringify({ version: MANAGED_TOOLS_VERSION, sha256: effectiveSha }, null, 2) + "\n",
       );
     }
 

@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
+import { constants } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -54,6 +55,14 @@ const MANAGED_PROVIDER_IDS = ["antigravity", "antigravity-forms"] as const;
 export function isAntigravityProvider(value: unknown): value is string {
   if (typeof value !== "string") return false;
   return MANAGED_PROVIDER_IDS.some((id) => value === id || value.startsWith(`${id}/`));
+}
+
+/**
+ * Cross-platform matcher for the official `agy` executable path:
+ * Windows matches a trailing `agy.exe`, Linux matches a trailing `agy`.
+ */
+export function isAgyExecutablePath(value: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" ? /[\\/]agy\.exe$/i.test(value) : /\/agy$/.test(value);
 }
 
 function modelOf(provider: string, model: unknown): string | undefined {
@@ -116,13 +125,15 @@ export interface LoadedHostConfig {
 export async function resolveDefaultAgyExecutable(options?: {
   env?: NodeJS.ProcessEnv;
   wherePaths?: readonly string[];
+  platform?: NodeJS.Platform;
 }): Promise<string | null> {
   const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
   const candidates: string[] = [];
 
   if (options?.wherePaths) {
     candidates.push(...options.wherePaths);
-  } else if (process.platform === "win32") {
+  } else if (platform === "win32") {
     const systemRoot = env.SystemRoot || "C:\\Windows";
     const whereExe = join(systemRoot, "System32", "where.exe");
     try {
@@ -134,27 +145,126 @@ export async function resolveDefaultAgyExecutable(options?: {
     } catch {
       // Fall back to standard Antigravity install locations.
     }
+  } else if (platform === "linux") {
+    try {
+      const { stdout } = await execFileAsync("which", ["agy"], { timeout: 4_000 });
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) candidates.push(trimmed);
+      }
+    } catch {
+      // Fall back to PATH and standard Antigravity install locations.
+    }
+    if (env.PATH) {
+      for (const dir of env.PATH.split(":")) {
+        if (dir) candidates.push(posix.join(dir, "agy"));
+      }
+    }
   }
 
-  const localAppData = env.LOCALAPPDATA;
-  if (localAppData) {
-    candidates.push(join(localAppData, "Programs", "Antigravity", "resources", "app", "bin", "agy.exe"));
-    candidates.push(join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"));
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA;
+    if (localAppData) {
+      candidates.push(join(localAppData, "Programs", "Antigravity", "resources", "app", "bin", "agy.exe"));
+      candidates.push(join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"));
+    }
+    const userHome = env.USERPROFILE || homedir();
+    if (userHome) {
+      candidates.push(join(userHome, ".local", "bin", "agy.exe"));
+      candidates.push(join(userHome, ".antigravity", "bin", "agy.exe"));
+    }
+    const programFiles = env.ProgramFiles;
+    if (programFiles) {
+      candidates.push(join(programFiles, "Antigravity", "resources", "app", "bin", "agy.exe"));
+    }
+  } else if (platform === "linux") {
+    const userHome = env.HOME || homedir();
+    if (userHome) {
+      candidates.push(posix.join(userHome, ".local", "bin", "agy"));
+      candidates.push(posix.join(userHome, ".antigravity", "bin", "agy"));
+    }
+    candidates.push("/usr/local/bin/agy");
+    candidates.push("/usr/bin/agy");
   }
-  const userHome = env.USERPROFILE || homedir();
-  if (userHome) {
-    candidates.push(join(userHome, ".local", "bin", "agy.exe"));
-    candidates.push(join(userHome, ".antigravity", "bin", "agy.exe"));
+
+  const isPathAbsolute = platform === "win32" ? win32.isAbsolute : posix.isAbsolute;
+  for (const cand of [...new Set(candidates)]) {
+    if (!isPathAbsolute(cand) || !isAgyExecutablePath(cand, platform)) continue;
+    try {
+      if (platform === "win32") await access(cand);
+      else await access(cand, constants.X_OK);
+      return cand;
+    } catch {
+      // Try next candidate.
+    }
   }
-  const programFiles = env.ProgramFiles;
-  if (programFiles) {
-    candidates.push(join(programFiles, "Antigravity", "resources", "app", "bin", "agy.exe"));
+  return null;
+}
+
+/**
+ * Resolves a real `node` executable for wrapping `agy-bridge.mjs`. On Linux the Paseo daemon
+ * may run under Electron (`/opt/Paseo/Paseo.bin`), which must never be used as `node`; only
+ * genuine `node` binaries are accepted, and a bare `"node"` fallback is deliberately avoided.
+ */
+export async function resolveDefaultNodeExecutable(options?: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  whichPaths?: readonly string[];
+}): Promise<string | null> {
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const execPath = options?.execPath ?? process.execPath;
+
+  if (platform === "win32") {
+    if (execPath && /[\\/]node\.exe$/i.test(execPath)) {
+      try {
+        await access(execPath);
+        return execPath;
+      } catch {
+        // Fall through to the standard install location.
+      }
+    }
+    const standard = join(env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe");
+    try {
+      await access(standard);
+      return standard;
+    } catch {
+      return null;
+    }
   }
+
+  if (platform !== "linux") return null;
+
+  const candidates: string[] = [];
+  if (execPath && posix.isAbsolute(execPath) && /\/node$/.test(execPath)) {
+    candidates.push(execPath);
+  }
+  if (options?.whichPaths) {
+    candidates.push(...options.whichPaths);
+  } else {
+    try {
+      const { stdout } = await execFileAsync("which", ["node"], { timeout: 4_000 });
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) candidates.push(trimmed);
+      }
+    } catch {
+      // Fall back to PATH and standard install locations.
+    }
+  }
+  if (env.PATH) {
+    for (const dir of env.PATH.split(":")) {
+      if (dir) candidates.push(posix.join(dir, "node"));
+    }
+  }
+  candidates.push("/usr/local/bin/node");
+  candidates.push("/usr/bin/node");
 
   for (const cand of [...new Set(candidates)]) {
-    if (!isAbsolute(cand) || !/[\\/]agy\.exe$/i.test(cand)) continue;
+    if (!posix.isAbsolute(cand) || !/\/node$/.test(cand)) continue;
     try {
-      await access(cand);
+      await access(cand, constants.X_OK);
       return cand;
     } catch {
       // Try next candidate.
@@ -179,9 +289,25 @@ function sameCommand(a: readonly string[] | undefined, b: readonly string[] | un
 export class PaseoLocalClient {
   readonly home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   readonly dataDir = join(this.home, "plugin-data", "antigravity-accounts");
+  readonly #platform: NodeJS.Platform;
+  readonly #execPath: string;
+  readonly #env: NodeJS.ProcessEnv;
+  readonly #whichNodePaths?: readonly string[];
   #client: DaemonHostClient | null = null;
   #connecting: Promise<DaemonHostClient> | null = null;
   #disposed = false;
+
+  constructor(options: {
+    platform?: NodeJS.Platform;
+    execPath?: string;
+    env?: NodeJS.ProcessEnv;
+    whichNodePaths?: readonly string[];
+  } = {}) {
+    this.#platform = options.platform ?? process.platform;
+    this.#execPath = options.execPath ?? process.execPath;
+    this.#env = options.env ?? process.env;
+    this.#whichNodePaths = options.whichNodePaths;
+  }
 
   async connect(): Promise<DaemonHostClient> {
     if (this.#disposed) throw new Error("Paseo 客户端已释放。");
@@ -309,11 +435,11 @@ export class PaseoLocalClient {
     const configured = asCommandArray(cfg.agents?.providers?.antigravity?.command);
     if (configured) return configured;
 
-    const resolvedAgy = await resolveDefaultAgyExecutable();
+    const resolvedAgy = await resolveDefaultAgyExecutable({ platform: this.#platform });
     if (resolvedAgy) {
       return [resolvedAgy, "acp", "--disable-telemetry"];
     }
-    throw new Error("无法读取现有 Antigravity 启动命令，且未在本机找到 agy.exe。");
+    throw new Error("无法读取现有 Antigravity 启动命令，且未在本机找到 agy 可执行文件。");
   }
 
   isManagedCommand(command: readonly string[]): boolean {
@@ -321,17 +447,23 @@ export class PaseoLocalClient {
   }
 
   async prepareManagedCommand(original: readonly string[]): Promise<string[]> {
+    const platform = this.#platform;
     let resolvedExe = original[0] ?? "";
     if (!isAbsolute(resolvedExe) && /^agy(?:\.exe)?$/i.test(resolvedExe)) {
-      resolvedExe = (await resolveDefaultAgyExecutable()) ?? resolvedExe;
+      resolvedExe = (await resolveDefaultAgyExecutable({ platform })) ?? resolvedExe;
     }
-    if (!isAbsolute(resolvedExe) || !/[\\/]agy\.exe$/i.test(resolvedExe) || original[1] !== "acp") {
+    const isPathAbsolute = platform === "win32" ? win32.isAbsolute : posix.isAbsolute;
+    if (!isPathAbsolute(resolvedExe) || !isAgyExecutablePath(resolvedExe, platform) || original[1] !== "acp") {
       throw new Error("现有 Antigravity 命令有自定义适配，请先核对其登录范围。");
     }
     const bridgePath = await ensureStableBridgeFile(this.dataDir, this.home);
-    const nodeExe = process.execPath && /[\\/]node\.exe$/i.test(process.execPath)
-      ? process.execPath
-      : join(process.env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe");
+    const nodeExe = await resolveDefaultNodeExecutable({
+      env: this.#env,
+      platform,
+      execPath: this.#execPath,
+      whichPaths: this.#whichNodePaths,
+    });
+    if (!nodeExe) throw new Error("无法找到本机 node 可执行文件。");
     await Promise.all([access(nodeExe), access(bridgePath), access(resolvedExe)]);
     return [nodeExe, bridgePath, this.dataDir, resolvedExe, ...original.slice(1)];
   }
@@ -381,7 +513,7 @@ export class PaseoLocalClient {
     const stableBridge = await ensureStableBridgeFile(this.dataDir, this.home);
     const desiredCmd = [currentCmd[0]!, stableBridge, this.dataDir, ...currentCmd.slice(3)];
 
-    const norm = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+    const norm = (p: string) => (this.#platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
     const antigravityNeedsUpdate = norm(currentCmd[1]!) !== norm(stableBridge);
 
     const formsEnabled = Boolean(

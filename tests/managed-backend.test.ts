@@ -339,3 +339,70 @@ test("ManagedBackend adopts existing authenticated backend on preferred port wit
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("managedToolsPaths selects the platform-specific server executable name", () => {
+  const dir = join(tmpdir(), "ag-paths-probe");
+  assert.ok(managedToolsPaths(dir, "win32").executable.endsWith("antigravity-server.exe"));
+  const linuxExe = managedToolsPaths(dir, "linux").executable;
+  assert.ok(linuxExe.endsWith("antigravity-server"));
+  assert.ok(!linuxExe.endsWith(".exe"));
+});
+
+test("ManagedBackend starts a Linux-named deployment via injected spawn and keeps strict loopback config", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-mb-linux-"));
+  const paths = managedToolsPaths(dir, "linux");
+  const preferredPort = await pickLoopbackPort();
+  await mkdir(paths.accountsDir, { recursive: true });
+  const fakeBinary = Buffer.from("fake-linux-antigravity-server");
+  const sha256 = createHash("sha256").update(fakeBinary).digest("hex");
+  await writeFile(paths.executable, fakeBinary);
+  await writeFile(paths.manifest, JSON.stringify({ version: "5.0.4", sha256 }, null, 2), "utf8");
+  const apiKey = randomBytes(32).toString("hex");
+  const adminPassword = randomBytes(32).toString("hex");
+  await writeFile(
+    paths.config,
+    JSON.stringify(
+      {
+        auto_refresh: false,
+        startup_refresh: false,
+        scheduled_warmup: { enabled: false },
+        proxy: {
+          enabled: true,
+          allow_lan_access: false,
+          auth_mode: "strict",
+          port: preferredPort,
+          api_key: apiKey,
+          admin_password: adminPassword,
+        },
+      },
+      null,
+      2,
+    ) + "\n",
+    "utf8",
+  );
+
+  const spawnedPorts: number[] = [];
+  const fake = createFakeSpawn({
+    expectedToken: adminPassword,
+    accounts: [{ id: "acct-linux", email: "linux@example.test" }],
+    onSpawnPort: (p) => spawnedPorts.push(p),
+  });
+  const backend = new ManagedBackend(dir, {
+    platform: "linux",
+    autoProvision: false,
+    spawnProcess: fake.spawnProcess,
+  });
+
+  try {
+    assert.ok(backend.paths.executable.endsWith("antigravity-server"));
+    assert.ok(!backend.paths.executable.endsWith(".exe"));
+    const accounts = await backend.listAccounts();
+    assert.deepEqual(spawnedPorts, [preferredPort]);
+    assert.equal(accounts.length, 1);
+    assert.equal(accounts[0]?.email, "linux@example.test");
+  } finally {
+    await backend.dispose();
+    await fake.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -6,7 +6,7 @@ import {
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
-import { isAntigravityProvider, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
+import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
 import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
@@ -485,8 +485,8 @@ export default function contribute(server: PluginServerContext) {
 
   const initialized = (async () => {
     try {
-      if (process.platform !== "win32") {
-        hostProblem = "antigravity-accounts 仅支持 Windows 主机。";
+      if (process.platform !== "win32" && process.platform !== "linux") {
+        hostProblem = "antigravity-accounts 仅支持 Windows 与 Linux 主机。";
         return;
       }
       await broker.start();
@@ -1084,7 +1084,7 @@ export default function contribute(server: PluginServerContext) {
     await requireNoLiveAgy();
     broker.setGate(true);
     const original = command.slice(3);
-    if (!/[\\/]agy\.exe$/i.test(original[0] ?? "") || original[1] !== "acp") {
+    if (!isAgyExecutablePath(original[0] ?? "") || original[1] !== "acp") {
       throw new Error("无法还原官方启动命令。");
     }
     await paseoClient.patchProviderCommand(api, command, original);

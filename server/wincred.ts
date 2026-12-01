@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdir, readdir, readFile, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, win32 } from "node:path";
+import { dirname, join, posix, win32 } from "node:path";
 import { promisify } from "node:util";
 import { resolveRuntimeFile } from "./runtime-paths.ts";
 
@@ -41,15 +41,18 @@ function defaultCompilerPath(): string {
 }
 
 /**
- * Compiles `runtime/WinCredHelper.cs` once per source hash into `<dataDir>/bin/`
- * and executes lightweight Win32 CredReadW/CredWriteW/Process lookups in < 100ms
- * without runtime PowerShell/Add-Type C# compilation.
+ * Cross-platform native credential service. On Windows it compiles `runtime/WinCredHelper.cs`
+ * once per source hash into `<dataDir>/bin/` and executes lightweight Win32
+ * CredReadW/CredWriteW/Process lookups. On Linux it runs `runtime/linux-cred-helper.py`
+ * with `python3` (GNOME Keyring / fallback file), preserving the identical JSON protocol.
  */
 export class WinCredService {
   readonly #binDir: string;
   readonly #sourcePath?: string;
   readonly #paseoHome: string;
   readonly #compilerPath: string;
+  readonly #platform: NodeJS.Platform;
+  readonly #pythonPath: string;
   readonly #injectedRunner?: WinCredRunner;
   readonly #now: () => number;
   #compiledExe: string | null = null;
@@ -61,6 +64,8 @@ export class WinCredService {
     sourcePath?: string;
     paseoHome?: string;
     compilerPath?: string;
+    platform?: NodeJS.Platform;
+    pythonPath?: string;
     runner?: WinCredRunner;
     now?: () => number;
   }) {
@@ -68,6 +73,8 @@ export class WinCredService {
     this.#sourcePath = options.sourcePath;
     this.#paseoHome = options.paseoHome ?? (process.env.PASEO_HOME || join(homedir(), ".paseo"));
     this.#compilerPath = options.compilerPath ?? defaultCompilerPath();
+    this.#platform = options.platform ?? process.platform;
+    this.#pythonPath = options.pythonPath ?? "python3";
     this.#injectedRunner = options.runner;
     this.#now = options.now ?? Date.now;
   }
@@ -109,7 +116,8 @@ export class WinCredService {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(accountId)) {
       throw new WinCredError("INVALID_INPUT");
     }
-    if (!accountJsonPath || !win32.isAbsolute(accountJsonPath)) {
+    const isPathAbsolute = this.#platform === "win32" ? win32.isAbsolute : posix.isAbsolute;
+    if (!accountJsonPath || !isPathAbsolute(accountJsonPath)) {
       throw new WinCredError("INVALID_INPUT");
     }
     this.invalidateCache();
@@ -138,7 +146,8 @@ export class WinCredService {
   }
 
   async #compileOnce(): Promise<string> {
-    if (process.platform !== "win32") throw new WinCredError("CONFIGURATION", "Windows required");
+    if (this.#platform === "linux") return this.#resolveLinuxHelper();
+    if (this.#platform !== "win32") throw new WinCredError("CONFIGURATION", "Windows or Linux required");
     let sourcePath: string;
     if (this.#sourcePath) {
       sourcePath = this.#sourcePath;
@@ -187,19 +196,48 @@ export class WinCredService {
     }
   }
 
+  async #resolveLinuxHelper(): Promise<string> {
+    let scriptPath: string;
+    if (this.#sourcePath) {
+      scriptPath = this.#sourcePath;
+    } else {
+      try {
+        scriptPath = await resolveRuntimeFile("linux-cred-helper.py", this.#paseoHome);
+      } catch {
+        throw new WinCredError("CONFIGURATION", "linux-cred-helper.py not found");
+      }
+    }
+    await access(scriptPath).catch(() => {
+      throw new WinCredError("CONFIGURATION", "linux-cred-helper.py not found");
+    });
+    try {
+      await execFileAsync(this.#pythonPath, ["--version"], { timeout: 5_000, maxBuffer: 64 * 1024 });
+    } catch {
+      throw new WinCredError("CONFIGURATION", "python3 not found");
+    }
+    this.#compiledExe = scriptPath;
+    return scriptPath;
+  }
+
   async #invoke(args: readonly string[], operation: "read" | "write" | "agy-pids"): Promise<Record<string, unknown>> {
     let raw: string;
     try {
       if (this.#injectedRunner) {
         raw = await this.#injectedRunner.run(args, operation);
       } else {
-        const exe = await this.ensureCompiled();
-        const { stdout } = await execFileAsync(exe, [...args], {
-          cwd: dirname(exe),
-          windowsHide: true,
-          timeout: 10_000,
-          maxBuffer: 64 * 1024,
-        });
+        const helper = await this.ensureCompiled();
+        const { stdout } = this.#platform === "win32"
+          ? await execFileAsync(helper, [...args], {
+            cwd: dirname(helper),
+            windowsHide: true,
+            timeout: 10_000,
+            maxBuffer: 64 * 1024,
+          })
+          : await execFileAsync(this.#pythonPath, [helper, ...args], {
+            cwd: dirname(helper),
+            timeout: 10_000,
+            maxBuffer: 64 * 1024,
+          });
         raw = stdout;
       }
     } catch (error) {

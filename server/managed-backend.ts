@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   atomicWriteFile,
@@ -93,13 +93,13 @@ export interface ManagedToolsConfig {
   sha256: string;
 }
 
-export function managedToolsPaths(pluginDataDir: string) {
+export function managedToolsPaths(pluginDataDir: string, platform: NodeJS.Platform = process.platform) {
   const root = join(pluginDataDir, "managed-tools");
   const dataDir = join(root, "data");
   return {
     root,
     dataDir,
-    executable: join(root, "antigravity-server.exe"),
+    executable: join(root, platform === "win32" ? "antigravity-server.exe" : "antigravity-server"),
     manifest: join(root, "deployment.json"),
     config: join(dataDir, "gui_config.json"),
     accountsDir: join(dataDir, "accounts"),
@@ -360,7 +360,8 @@ async function persistManagedPort(configPath: string, nextPort: number): Promise
 }
 
 /**
- * Manages the local loopback `antigravity-server.exe` daemon and exposes typed account/quota/OAuth operations.
+ * Manages the local loopback `antigravity-server` daemon (`antigravity-server.exe` on Windows)
+ * and exposes typed account/quota/OAuth operations.
  * Supports `adoptExisting` for read-only diagnostics when another instance already owns the loopback port.
  */
 export class ManagedBackend {
@@ -387,13 +388,14 @@ export class ManagedBackend {
       fetch?: typeof fetch;
       adoptExisting?: boolean;
       autoProvision?: boolean;
+      platform?: NodeJS.Platform;
       pickPort?: (excludePorts?: Iterable<number>) => Promise<number>;
       portWaitAttempts?: number;
       portWaitIntervalMs?: number;
       spawnProcess?: typeof spawn;
     } = {},
   ) {
-    this.paths = managedToolsPaths(pluginDataDir);
+    this.paths = managedToolsPaths(pluginDataDir, options.platform);
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.#adoptExisting = options.adoptExisting === true;
     this.#autoProvision = options.autoProvision !== false;
@@ -554,7 +556,7 @@ export class ManagedBackend {
 
     const actualHash = await computeSha256(this.paths.executable).catch(() => "");
     if (actualHash !== cfg.sha256) {
-      throw new BackendError("CONFIGURATION", { detail: "antigravity-server.exe sha256 mismatch" });
+      throw new BackendError("CONFIGURATION", { detail: `${basename(this.paths.executable)} sha256 mismatch` });
     }
 
     const isPortOccupied = async (port: number): Promise<boolean> =>

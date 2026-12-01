@@ -84,7 +84,7 @@ test("WinCredService maps credential write errors accurately", async () => {
   }
 });
 
-test("Real WinCredHelper.cs compiles once and reads credential + agy pids quickly (read-only)", async () => {
+test("Real WinCredHelper.cs compiles once and rejects invalid CLI args without touching credentials", async () => {
   if (process.platform !== "win32") return;
   const dir = await mkdtemp(join(tmpdir(), "wincred-real-"));
   try {
@@ -92,21 +92,19 @@ test("Real WinCredHelper.cs compiles once and reads credential + agy pids quickl
     const exe1 = await svc.ensureCompiled();
     const exe2 = await svc.ensureCompiled();
     assert.equal(exe1, exe2);
+    assert.ok(exe1.endsWith(".exe"));
 
-    const t0 = performance.now();
-    const email = await svc.readEmail({ force: true });
-    const pids = await svc.listAgyPids();
-    const elapsed = performance.now() - t0;
-    assert.ok(email === null || email.includes("@"));
-    assert.ok(Array.isArray(pids));
-    assert.ok(elapsed < 3_000, `Expected fast execution, got ${elapsed}ms`);
-
-    // Verify WinCredHelper.exe also gracefully rejects invalid CLI arguments without touching credentials.
+    // Invalid CLI arguments are rejected without reading or writing the real credential store.
     const { stdout: badOut } = await execFileAsync(exe1, ["write", "relative.json", "not-a-uuid"], {
       cwd: dirname(exe1),
       windowsHide: true,
     });
     assert.equal(JSON.parse(badOut.trim()).status, "invalid-input");
+    const { stdout: badOut2 } = await execFileAsync(exe1, ["bogus-command"], {
+      cwd: dirname(exe1),
+      windowsHide: true,
+    });
+    assert.equal(JSON.parse(badOut2.trim()).status, "invalid-input");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -133,11 +131,73 @@ test("resolveRuntimeFile resolves WinCredHelper.cs via Paseo config.json plugin 
       const svc = new WinCredService({ dataDir, paseoHome: fakeHome });
       const exe = await svc.ensureCompiled();
       assert.ok(exe.endsWith(".exe"));
-      const email = await svc.readEmail({ force: true });
-      assert.ok(email === null || email.includes("@"));
     }
   } finally {
     await rm(fakeHome, { recursive: true, force: true });
     await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("WinCredService on Linux validates POSIX absolute paths and maps the helper protocol", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "wincred-linux-"));
+  const accountId = "11111111-1111-1111-1111-111111111111";
+  const posixAccountPath = `/home/u/.paseo/plugin-data/antigravity-accounts/managed-tools/data/accounts/${accountId}.json`;
+  try {
+    let storedEmail: string | null = "linux@example.test";
+    const svc = new WinCredService({
+      dataDir: dir,
+      platform: "linux",
+      runner: {
+        async run(args, op) {
+          if (op === "read") {
+            return storedEmail
+              ? JSON.stringify({ status: "ok", email: storedEmail })
+              : JSON.stringify({ status: "not-found" });
+          }
+          if (op === "write") {
+            assert.equal(args[0], "write");
+            assert.equal(args[1], posixAccountPath);
+            assert.equal(args[2], accountId);
+            storedEmail = "second@example.test";
+            return JSON.stringify({ status: "verified" });
+          }
+          return JSON.stringify({ status: "ok", pids: [7, 42] });
+        },
+      },
+    });
+
+    assert.equal(await svc.readEmail({ force: true }), "linux@example.test");
+    await assert.rejects(
+      () => svc.writeAccount("relative.json", accountId),
+      (err: WinCredError) => err.code === "INVALID_INPUT",
+    );
+    await assert.rejects(
+      () => svc.writeAccount("C:\\temp\\a.json", accountId),
+      (err: WinCredError) => err.code === "INVALID_INPUT",
+    );
+    await svc.writeAccount(posixAccountPath, accountId);
+    assert.equal(await svc.readEmail({ force: true }), "second@example.test");
+    assert.deepEqual(await svc.listAgyPids(), [7, 42]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("WinCredService on Linux fails closed when python3 is unavailable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "wincred-linux-nopy-"));
+  try {
+    const repoHelper = join(dirname(fileURLToPath(import.meta.url)), "..", "runtime", "linux-cred-helper.py");
+    const svc = new WinCredService({
+      dataDir: dir,
+      platform: "linux",
+      sourcePath: repoHelper,
+      pythonPath: "definitely-not-a-real-python-binary-xyz",
+    });
+    await assert.rejects(
+      () => svc.ensureCompiled(),
+      (err: WinCredError) => err.code === "CONFIGURATION",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

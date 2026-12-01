@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, open, readdir, readFile, stat, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, readFile, stat, unlink } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -92,6 +92,7 @@ export class RuntimeBroker {
     this.#disposed = false;
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await this.#cleanupStaleEndpoint();
+    await this.#cleanupStaleSockets();
     void this.#cleanupStaleLogs().catch(() => undefined);
 
     const server = createServer((socket) => this.#accept(socket));
@@ -102,6 +103,10 @@ export class RuntimeBroker {
         resolve();
       });
     });
+    if (process.platform !== "win32") {
+      // Restrict the Unix socket to the owning user (the data dir is already 0o700).
+      await chmod(this.address, 0o600).catch(() => undefined);
+    }
 
     try {
       const handle = await open(this.#endpointFile, "wx", 0o600);
@@ -134,6 +139,10 @@ export class RuntimeBroker {
     this.#connections.clear();
     this.#sockets.clear();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (process.platform !== "win32") {
+      // Node does not remove Unix socket files on close; clean up our own endpoint socket.
+      await unlink(this.address).catch(() => undefined);
+    }
     try {
       const raw = JSON.parse(await readFile(this.#endpointFile, "utf8")) as Record<string, unknown>;
       if (raw.token === this.token) await unlink(this.#endpointFile);
@@ -203,6 +212,19 @@ export class RuntimeBroker {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         await unlink(this.#endpointFile).catch(() => undefined);
+      }
+    }
+  }
+
+  async #cleanupStaleSockets(): Promise<void> {
+    if (process.platform === "win32") return;
+    const entries = await readdir(this.dataDir).catch(() => []);
+    for (const name of entries) {
+      const match = /^agy-(\d+)-[0-9a-f]+\.sock$/.exec(name);
+      if (!match) continue;
+      const ownerPid = Number(match[1]);
+      if (Number.isSafeInteger(ownerPid) && ownerPid > 0 && !pidExists(ownerPid)) {
+        await unlink(join(this.dataDir, name)).catch(() => undefined);
       }
     }
   }

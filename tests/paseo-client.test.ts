@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import test from "node:test";
-import { isAntigravityProvider, PaseoLocalClient, resolveDefaultAgyExecutable, type HostApi } from "../server/paseo-client.ts";
+import { fileURLToPath } from "node:url";
+import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, resolveDefaultAgyExecutable, resolveDefaultNodeExecutable, type HostApi } from "../server/paseo-client.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+// On a Windows host, a drive-less rooted path (e.g. "/ai-workspace/...") resolves against the
+// process current drive, letting us exercise Linux POSIX-absolute path logic with real fixtures.
+function posixAlias(winPath: string): string {
+  return winPath.replace(/^[A-Za-z]:/, "").split(sep).join("/");
+}
 
 test("recognizes both antigravity and antigravity-forms providers and lists their sessions", async () => {
   assert.equal(isAntigravityProvider("antigravity"), true);
@@ -171,5 +180,155 @@ test("reconcileManagedProviders migrates legacy checkout bridge path and syncs n
     if (prevHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = prevHome;
     await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("isAgyExecutablePath matches agy.exe on Windows and agy on Linux", () => {
+  assert.equal(isAgyExecutablePath("C:\\Program Files\\Antigravity\\bin\\agy.exe", "win32"), true);
+  assert.equal(isAgyExecutablePath("C:/agy/agy.exe", "win32"), true);
+  assert.equal(isAgyExecutablePath("/usr/bin/agy", "win32"), false);
+  assert.equal(isAgyExecutablePath("/home/u/.local/bin/agy", "linux"), true);
+  assert.equal(isAgyExecutablePath("/usr/bin/agy", "linux"), true);
+  assert.equal(isAgyExecutablePath("/usr/bin/agy.exe", "linux"), false);
+  assert.equal(isAgyExecutablePath("C:\\agy\\agy.exe", "linux"), false);
+  assert.equal(isAgyExecutablePath("/usr/bin/other", "linux"), false);
+});
+
+test("resolveDefaultAgyExecutable finds Linux agy under ~/.local/bin via HOME", async () => {
+  const fakeHome = await mkdtemp(join(repoRoot, ".tmp-linux-home-"));
+  try {
+    const binDir = join(fakeHome, ".local", "bin");
+    await mkdir(binDir, { recursive: true });
+    await writeFile(join(binDir, "agy"), "stub-agy", "utf8");
+    const aliasHome = posixAlias(fakeHome);
+    const found = await resolveDefaultAgyExecutable({
+      platform: "linux",
+      env: { HOME: aliasHome, PATH: "" },
+      wherePaths: [],
+    });
+    assert.equal(found, `${aliasHome}/.local/bin/agy`);
+  } finally {
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("prepareManagedCommand on Linux ignores Electron Paseo.bin and wraps a real node", async () => {
+  const prevHome = process.env.PASEO_HOME;
+  const fakeHome = await mkdtemp(join(repoRoot, ".tmp-linux-cmd-"));
+  process.env.PASEO_HOME = fakeHome;
+  try {
+    const agyDir = join(fakeHome, "bin");
+    await mkdir(agyDir, { recursive: true });
+    const fakeAgyWin = join(agyDir, "agy");
+    await writeFile(fakeAgyWin, "stub-agy", "utf8");
+    const resolvedExe = posixAlias(fakeAgyWin);
+    const fakeNodeWin = join(agyDir, "node");
+    await writeFile(fakeNodeWin, "stub-node", "utf8");
+    const nodeAlias = posixAlias(fakeNodeWin);
+    await writeFile(
+      join(fakeHome, "config.json"),
+      JSON.stringify({ plugins: { "antigravity-accounts": { path: repoRoot } } }),
+      "utf8",
+    );
+
+    const client = new PaseoLocalClient({
+      platform: "linux",
+      execPath: "/opt/Paseo/Paseo.bin",
+      env: { PATH: "" },
+      whichNodePaths: [nodeAlias],
+    });
+    const cmd = await client.prepareManagedCommand([resolvedExe, "acp", "--disable-telemetry"]);
+    assert.equal(cmd[0], nodeAlias);
+    assert.notEqual(cmd[0], "/opt/Paseo/Paseo.bin");
+    assert.equal(cmd[2], client.dataDir);
+    assert.equal(cmd[3], resolvedExe);
+    assert.equal(cmd[4], "acp");
+    assert.equal(cmd[5], "--disable-telemetry");
+    assert.match(cmd[1]!, /runtime[\\/]agy-bridge\.mjs$/);
+    assert.equal(client.isManagedCommand(cmd), true);
+  } finally {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("prepareManagedCommand on Linux refuses when no genuine node exists (no Paseo.bin or bare node fallback)", async () => {
+  const prevHome = process.env.PASEO_HOME;
+  const fakeHome = await mkdtemp(join(repoRoot, ".tmp-linux-nonode-"));
+  process.env.PASEO_HOME = fakeHome;
+  try {
+    const agyDir = join(fakeHome, "bin");
+    await mkdir(agyDir, { recursive: true });
+    const fakeAgyWin = join(agyDir, "agy");
+    await writeFile(fakeAgyWin, "stub-agy", "utf8");
+    const resolvedExe = posixAlias(fakeAgyWin);
+    await writeFile(
+      join(fakeHome, "config.json"),
+      JSON.stringify({ plugins: { "antigravity-accounts": { path: repoRoot } } }),
+      "utf8",
+    );
+
+    const client = new PaseoLocalClient({
+      platform: "linux",
+      execPath: "/opt/Paseo/Paseo.bin",
+      env: { PATH: "" },
+      whichNodePaths: [],
+    });
+    await assert.rejects(
+      () => client.prepareManagedCommand([resolvedExe, "acp", "--disable-telemetry"]),
+      /无法找到本机 node 可执行文件。/,
+    );
+  } finally {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("resolveDefaultNodeExecutable rejects Electron binaries and finds node via injected paths on Linux", async () => {
+  const fakeDir = await mkdtemp(join(repoRoot, ".tmp-node-"));
+  try {
+    const fakeNodeWin = join(fakeDir, "node");
+    await writeFile(fakeNodeWin, "stub-node", "utf8");
+    const nodeAlias = posixAlias(fakeNodeWin);
+    const found = await resolveDefaultNodeExecutable({
+      platform: "linux",
+      execPath: "/opt/Paseo/Paseo.bin",
+      env: { PATH: "" },
+      whichPaths: [nodeAlias],
+    });
+    assert.equal(found, nodeAlias);
+    const none = await resolveDefaultNodeExecutable({
+      platform: "linux",
+      execPath: "/opt/Paseo/Paseo.bin",
+      env: { PATH: "" },
+      whichPaths: [],
+    });
+    assert.equal(none, null);
+  } finally {
+    await rm(fakeDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveDefaultNodeExecutable on win32 prefers a node.exe execPath and fails closed otherwise", async () => {
+  const fakeDir = await mkdtemp(join(repoRoot, ".tmp-node-win-"));
+  try {
+    const fakeNodeExe = join(fakeDir, "node.exe");
+    await writeFile(fakeNodeExe, "stub-node", "utf8");
+    const found = await resolveDefaultNodeExecutable({
+      platform: "win32",
+      execPath: fakeNodeExe,
+      env: { ProgramFiles: join(fakeDir, "empty") },
+    });
+    assert.equal(found, fakeNodeExe);
+    const none = await resolveDefaultNodeExecutable({
+      platform: "win32",
+      execPath: join(fakeDir, "Paseo.bin"),
+      env: { ProgramFiles: join(fakeDir, "empty") },
+    });
+    assert.equal(none, null);
+  } finally {
+    await rm(fakeDir, { recursive: true, force: true });
   }
 });
