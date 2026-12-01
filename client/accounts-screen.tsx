@@ -294,6 +294,11 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     [snapshot?.sessions],
   );
 
+  const activeSessionCount = useMemo(
+    () => snapshot?.sessions.filter((s) => s.phase !== "closed").length ?? 0,
+    [snapshot?.sessions],
+  );
+
   const selectedAccount = confirmation && "account" in confirmation
     ? snapshot?.accounts.find((account) => account.id === confirmation.account.id && account.email === confirmation.account.email)
     : undefined;
@@ -371,7 +376,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
           <View style={[styles.banner, styles.bannerWarning]} accessibilityLiveRegion="polite">
             <View style={styles.bannerBody}>
               <Icon name="WifiOff" size={16} color={theme.colors.statusWarning} />
-              <Text style={styles.body}>{snapshot ? "暂时无法同步主机，当前展示最近缓存。" : "无法读取主机状态，请检查本机服务。"}</Text>
+              <Text style={[styles.body, styles.bannerText]}>{snapshot ? "暂时无法同步主机，当前展示最近缓存。" : "无法读取主机状态，请检查本机服务。"}</Text>
             </View>
             <Action styles={styles} theme={theme} icon="RotateCw" label="重新连接" onPress={() => void read()} />
           </View>
@@ -381,7 +386,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
           <View style={[styles.banner, styles.bannerDanger]} accessibilityLiveRegion="polite">
             <View style={styles.bannerBody}>
               <Icon name="AlertCircle" size={16} color={theme.colors.statusDanger} />
-              <Text style={[styles.body, styles.dangerText]}>{actionError}</Text>
+              <Text style={[styles.body, styles.dangerText, styles.bannerText]}>{actionError}</Text>
             </View>
           </View>
         )}
@@ -690,7 +695,16 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
         }
         onOpenChange={(open) => { if (!open) setConfirmation(null); }}>
         <Modal.Content>
-          {confirmation?.action === "activate" && <Text style={styles.body}>接入本机 Antigravity 会话，主机会安全托管切号与续跑边界。</Text>}
+          {confirmation?.action === "activate" && (
+            <>
+              <Text style={styles.body}>接入本机 Antigravity 会话，主机会安全托管切号与续跑边界。</Text>
+              {activeSessionCount > 0 && (
+                <Text style={[styles.body, styles.dangerText]}>
+                  当前仍有 {activeSessionCount} 个未关闭的 Antigravity 会话，请先在「会话状态」中关闭后再接入。
+                </Text>
+              )}
+            </>
+          )}
           {confirmation?.action === "deactivate" && <Text style={styles.body}>还原官方 AGY 启动命令，需先确保没有运行中的 Antigravity 会话。</Text>}
           {confirmation?.action === "enable-auto-switch" && (
             <Text style={styles.body}>
@@ -1339,8 +1353,15 @@ function makeStyles({ colors }: Theme, compact: boolean) {
     bannerAccent: { borderColor: colors.accent },
     bannerWarning: { borderColor: colors.statusWarning },
     bannerDanger: { borderColor: colors.statusDanger },
-    bannerBody: { flexDirection: "row", alignItems: "center", gap: 9, flex: 1, minWidth: 0 },
-    bannerCopy: { flex: 1, gap: 2 },
+    bannerBody: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 9,
+      ...(compact ? { alignSelf: "stretch" as const } : { flex: 1 }),
+      minWidth: 0,
+    },
+    bannerCopy: { flex: 1, minWidth: 0, gap: 2 },
+    bannerText: { flex: 1, flexShrink: 1 },
     bannerTitle: { fontSize: 13, fontWeight: "700", color: colors.foreground },
     dangerText: { color: colors.statusDanger },
 

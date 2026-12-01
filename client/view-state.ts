@@ -560,7 +560,13 @@ export function standbyAccountsForDisplay<T extends Snapshot["accounts"][number]
  * Surfaces safe Chinese validation/action errors returned by the plugin server while hiding transport internals.
  */
 export function extractSafeControlError(error: unknown, isAuthorizationCompletion: boolean): string {
-  const msg = error instanceof Error ? error.message.trim() : "";
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "object" && error !== null && "message" in error && typeof (error as { message?: unknown }).message === "string"
+        ? (error as { message: string }).message
+        : "";
+  const msg = raw.trim().replace(/^(?:Request failed:\s*)+/i, "").trim();
   if (msg && msg.length <= 160 && /[\u4e00-\u9fff]/.test(msg) && !/[\\/:]|https?/i.test(msg)) {
     return msg;
   }

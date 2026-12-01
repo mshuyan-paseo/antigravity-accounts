@@ -1014,3 +1014,40 @@ test('formats sub-1% badges, falls back to non-gemini groups and handles a null 
 
   assert.deepEqual(sidebarQuotaBadges(null), { fiveHour: null, overallWeekly: null });
 });
+
+test('unwraps Paseo RPC Request failed prefixes while still rejecting internal paths, URLs, and colons', () => {
+  assert.equal(
+    extractSafeControlError(
+      new Error('Request failed: 请先关闭所有运行中的 Antigravity 会话后，再更改接管状态。'),
+      false,
+    ),
+    '请先关闭所有运行中的 Antigravity 会话后，再更改接管状态。',
+  );
+  assert.equal(
+    extractSafeControlError(
+      { message: '  Request failed: Request failed: 当前仍有未完成的切号操作。  ' },
+      false,
+    ),
+    '当前仍有未完成的切号操作。',
+  );
+  assert.equal(
+    extractSafeControlError(new Error('Request failed: Google 返回了另一个账号，原账号授权未更新。'), true),
+    'Google 返回了另一个账号，原账号授权未更新。',
+  );
+
+  const defaultActionFallback = '没有收到操作回执。正在重新读取主机状态，请核对结果后再操作。';
+  const defaultAuthFallback = '主机尚未确认授权结果。请核对账号列表和授权状态。';
+
+  for (const unsafe of [
+    new Error('Request failed: 写入 C:\\Users\\test\\config.json 失败'),
+    new Error('Request failed: /home/ubuntu/.paseo 权限不足'),
+    new Error('Request failed: 状态异常: timeout'),
+    new Error('Request failed: 回调 https://accounts.google.com/error'),
+    new Error('Request failed: socket hang up'),
+    new Error(`Request failed: ${'错'.repeat(161)}`),
+    null,
+  ]) {
+    assert.equal(extractSafeControlError(unsafe, false), defaultActionFallback);
+    assert.equal(extractSafeControlError(unsafe, true), defaultAuthFallback);
+  }
+});
