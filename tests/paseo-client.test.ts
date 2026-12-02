@@ -319,15 +319,68 @@ test("resolveDefaultNodeExecutable on win32 prefers a node.exe execPath and fail
     const found = await resolveDefaultNodeExecutable({
       platform: "win32",
       execPath: fakeNodeExe,
-      env: { ProgramFiles: join(fakeDir, "empty") },
+      env: { ProgramFiles: join(fakeDir, "empty"), PATH: "" },
+      whichPaths: [],
     });
     assert.equal(found, fakeNodeExe);
     const none = await resolveDefaultNodeExecutable({
       platform: "win32",
       execPath: join(fakeDir, "Paseo.bin"),
-      env: { ProgramFiles: join(fakeDir, "empty") },
+      env: { ProgramFiles: join(fakeDir, "empty"), PATH: "" },
+      whichPaths: [],
     });
     assert.equal(none, null);
+  } finally {
+    await rm(fakeDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveDefaultNodeExecutable on win32 resolves nvm-windows via whichPaths or PATH and skips non-node.exe", async () => {
+  const fakeDir = await mkdtemp(join(repoRoot, ".tmp-node-win-nvm-"));
+  try {
+    const nvmDir = join(fakeDir, "nvm4w", "nodejs");
+    await mkdir(nvmDir, { recursive: true });
+    const nvmNode = join(nvmDir, "node.exe");
+    await writeFile(nvmNode, "stub-node", "utf8");
+
+    const paseoExe = join(fakeDir, "Paseo.exe");
+    await writeFile(paseoExe, "stub-paseo", "utf8");
+
+    // 1. Resolves via injected whichPaths when execPath is Paseo.exe and ProgramFiles lacks node.exe.
+    const fromWhich = await resolveDefaultNodeExecutable({
+      platform: "win32",
+      execPath: paseoExe,
+      env: { ProgramFiles: join(fakeDir, "empty"), PATH: "" },
+      whichPaths: [nvmNode],
+    });
+    assert.equal(fromWhich, nvmNode);
+
+    // 2. Resolves via env.PATH (including quoted directories) when whichPaths is empty.
+    const fromPath = await resolveDefaultNodeExecutable({
+      platform: "win32",
+      execPath: paseoExe,
+      env: { ProgramFiles: join(fakeDir, "empty"), PATH: `;"${nvmDir}"` },
+      whichPaths: [],
+    });
+    assert.equal(fromPath, nvmNode);
+
+    // 3. Rejects non-node.exe entries like Paseo.exe in whichPaths and keeps searching PATH.
+    const filtered = await resolveDefaultNodeExecutable({
+      platform: "win32",
+      execPath: paseoExe,
+      env: { ProgramFiles: join(fakeDir, "empty"), PATH: nvmDir },
+      whichPaths: [paseoExe],
+    });
+    assert.equal(filtered, nvmNode);
+
+    // 4. Rejects non-node.exe entries when no valid fallback exists.
+    const rejectedOnly = await resolveDefaultNodeExecutable({
+      platform: "win32",
+      execPath: paseoExe,
+      env: { ProgramFiles: join(fakeDir, "empty"), PATH: "" },
+      whichPaths: [paseoExe],
+    });
+    assert.equal(rejectedOnly, null);
   } finally {
     await rm(fakeDir, { recursive: true, force: true });
   }

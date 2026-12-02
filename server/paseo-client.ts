@@ -217,21 +217,41 @@ export async function resolveDefaultNodeExecutable(options?: {
   const execPath = options?.execPath ?? process.execPath;
 
   if (platform === "win32") {
-    if (execPath && /[\\/]node\.exe$/i.test(execPath)) {
+    const candidates: string[] = [];
+    if (execPath && win32.isAbsolute(execPath) && /[\\/]node\.exe$/i.test(execPath)) {
+      candidates.push(execPath);
+    }
+    if (options?.whichPaths) {
+      candidates.push(...options.whichPaths);
+    } else {
+      const systemRoot = env.SystemRoot || "C:\\Windows";
+      const whereExe = join(systemRoot, "System32", "where.exe");
       try {
-        await access(execPath);
-        return execPath;
+        const { stdout } = await execFileAsync(whereExe, ["node.exe"], { env, windowsHide: true, timeout: 4_000 });
+        for (const line of stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) candidates.push(trimmed);
+        }
       } catch {
-        // Fall through to the standard install location.
+        // Fall back to PATH and standard install locations.
       }
     }
-    const standard = join(env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe");
-    try {
-      await access(standard);
-      return standard;
-    } catch {
-      return null;
+    for (const rawDir of (env.PATH ?? env.Path ?? "").split(";")) {
+      const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+      if (dir) candidates.push(win32.join(dir, "node.exe"));
     }
+    candidates.push(win32.join(env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe"));
+
+    for (const cand of [...new Set(candidates)]) {
+      if (!win32.isAbsolute(cand) || !/[\\/]node\.exe$/i.test(cand)) continue;
+      try {
+        await access(cand);
+        return cand;
+      } catch {
+        // Try next candidate.
+      }
+    }
+    return null;
   }
 
   if (platform !== "linux") return null;
