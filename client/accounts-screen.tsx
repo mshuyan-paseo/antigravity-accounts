@@ -176,6 +176,10 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
       setConnectionError(false);
       if (input.action === "set-auto-switch") {
         toast.show(input.enabled ? "已开启自动切号" : "已关闭自动切号", { variant: "info" });
+      } else if (input.action === "activate") {
+        toast.show("已完成本机接入", { variant: "success" });
+      } else if (input.action === "deactivate") {
+        toast.show("已还原官方启动方式", { variant: "info" });
       } else if (input.action === "cancel") {
         toast.show("已请求取消切换", { variant: "info" });
       } else if (input.action === "retry-resume") {
@@ -294,8 +298,13 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     [snapshot?.sessions],
   );
 
-  const activeSessionCount = useMemo(
-    () => snapshot?.sessions.filter((s) => s.phase !== "closed").length ?? 0,
+  const runningSessionCount = useMemo(
+    () => snapshot?.sessions.filter((s) => ["running", "initializing", "waiting_permission"].includes(s.phase)).length ?? 0,
+    [snapshot?.sessions],
+  );
+
+  const idleSessionCount = useMemo(
+    () => snapshot?.sessions.filter((s) => s.phase === "idle").length ?? 0,
     [snapshot?.sessions],
   );
 
@@ -698,14 +707,31 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
           {confirmation?.action === "activate" && (
             <>
               <Text style={styles.body}>接入本机 Antigravity 会话，主机会安全托管切号与续跑边界。</Text>
-              {activeSessionCount > 0 && (
+              {runningSessionCount > 0 ? (
                 <Text style={[styles.body, styles.dangerText]}>
-                  当前仍有 {activeSessionCount} 个未关闭的 Antigravity 会话，请先在「会话状态」中关闭后再接入。
+                  当前有 {runningSessionCount} 个正在运行中的 Antigravity 会话，请等待回合结束后再接入。
                 </Text>
-              )}
+              ) : idleSessionCount > 0 ? (
+                <Text style={styles.muted}>
+                  当前有 {idleSessionCount} 个空闲 Antigravity 会话，接入时将自动重载到托管模式，对话记录不会丢失。
+                </Text>
+              ) : null}
             </>
           )}
-          {confirmation?.action === "deactivate" && <Text style={styles.body}>还原官方 AGY 启动命令，需先确保没有运行中的 Antigravity 会话。</Text>}
+          {confirmation?.action === "deactivate" && (
+            <>
+              <Text style={styles.body}>还原官方 AGY 启动命令，退出本机切号托管。</Text>
+              {runningSessionCount > 0 ? (
+                <Text style={[styles.body, styles.dangerText]}>
+                  当前有 {runningSessionCount} 个正在运行中的 Antigravity 会话，请等待回合结束后再还原。
+                </Text>
+              ) : idleSessionCount > 0 ? (
+                <Text style={styles.muted}>
+                  当前有 {idleSessionCount} 个空闲 Antigravity 会话，还原时将自动切回官方直连，对话记录不会丢失。
+                </Text>
+              ) : null}
+            </>
+          )}
           {confirmation?.action === "enable-auto-switch" && (
             <Text style={styles.body}>
               对当前主机生效（桌面和手机共用）。低额度（≤ 10%）后台预热备用账号；所有会话空闲且 5h ≤ 5%（或周额度 ≤ 1%）并有更充裕备用号时，在回合间隙静默预切；耗尽（0%）或明确限额时优先用预取缓存立即切至最优备用账号。切号期间最多等待 5 秒后中止未完成回合，切号失败时不回滚原账号（自动重试或排除故障目标重新选号），在新账号就绪后自动续跑。
@@ -917,7 +943,13 @@ function ActiveHeroCard({
                 <Text style={styles.autoTitle}>自动切号 · {autoLabels[automation.status]}</Text>
               </View>
               <Text style={styles.muted} numberOfLines={2}>
-                {automation.reason ?? (automation.enabled ? "空闲低额度静默预切，耗尽或限额时立即切换续跑" : "开启后额度不足自动切号")}
+                {automation.reason ?? (
+                  automation.status === "offline"
+                    ? "主机离线，重连后可调整自动切号"
+                    : automation.enabled
+                      ? "空闲低额度静默预切，耗尽或限额时立即切换续跑"
+                      : "开启后额度不足自动切号"
+                )}
               </Text>
               {automation.nextRecoveryAt && (
                 <Text style={styles.muted}>预计可查 · {formatRelativeReset(automation.nextRecoveryAt, now)}</Text>

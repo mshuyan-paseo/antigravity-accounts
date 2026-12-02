@@ -6,6 +6,7 @@ import {
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
+import { inspectManagementChangeGuard, type ManagementChangeMode } from "./server/management-guard.ts";
 import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
 import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
@@ -438,7 +439,8 @@ export default function contribute(server: PluginServerContext) {
     if (hooksRegistered) return;
     hooksRegistered = true;
     server.addHook("agent.open.before", async ({ request }) => {
-      if (!isAntigravityProvider(request.provider)) return;
+      await initialized;
+      if (disposed || !runtimeManaged || !isAntigravityProvider(request.provider)) return;
       return { ...request, env: { ...request.env, AGY_ACCOUNT_MANAGER_AGENT_ID: request.agentId } };
     });
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
@@ -496,7 +498,6 @@ export default function contribute(server: PluginServerContext) {
         await paseoClient.reconcileManagedProviders().catch((err) => {
           console.error("[antigravity-accounts] startup reconcileManagedProviders failed:", err instanceof Error ? err.message : String(err));
         });
-        registerHooks();
       }
       activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
         console.error("[antigravity-accounts] startup readEmail failed:", err instanceof Error ? err.message : String(err));
@@ -511,6 +512,7 @@ export default function contribute(server: PluginServerContext) {
       hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
     }
   })();
+  registerHooks();
 
   function wakeTick() {
     if (disposed) return;
@@ -1055,13 +1057,50 @@ export default function contribute(server: PluginServerContext) {
     };
   }
 
-  async function requireNoLiveAgy() {
+  async function assertCanChangeManagement(api: HostApi, mode: ManagementChangeMode): Promise<string[]> {
     const [rows, pids] = await Promise.all([
-      paseoClient.listAntigravitySessions(),
+      paseoClient.listAntigravitySessions(api),
       wincred.listAgyPids(),
     ]);
-    if (rows.some((r) => !r.archived && r.status !== "closed") || pids.length > 0) {
-      throw new Error("请先关闭所有运行中的 Antigravity 会话后，再更改接管状态。");
+    const result = inspectManagementChangeGuard({
+      sessions: rows,
+      agyPids: pids,
+      bridges: broker.snapshot(),
+      mode,
+    });
+    if (!result.ok) throw new Error(result.reason);
+    return result.reloadSessionIds;
+  }
+
+  async function reloadIdleSessionsAfterManagementChange(
+    api: HostApi,
+    sessionIds: readonly string[],
+    mode: ManagementChangeMode,
+  ): Promise<void> {
+    let failedCount = 0;
+    if (sessionIds.length > 0) {
+      const settled = await Promise.allSettled(
+        sessionIds.map((id) => paseoClient.reloadAgent(id, api)),
+      );
+      for (let i = 0; i < settled.length; i++) {
+        const outcome = settled[i]!;
+        if (outcome.status === "rejected") {
+          failedCount++;
+          console.error(
+            `[antigravity-accounts] ${mode} reloadAgent failed for ${sessionIds[i]}:`,
+            outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+          );
+        }
+      }
+    }
+    sessionsCache = await paseoClient.listAntigravitySessions(api).catch(() => sessionsCache);
+    wakeTick();
+    if (failedCount > 0) {
+      throw new Error(
+        mode === "activate"
+          ? `已完成本机接入，但有 ${failedCount} 个空闲会话未能自动重载，请在会话页重新打开或关闭后重试。`
+          : `已还原官方启动命令，但有 ${failedCount} 个空闲会话未能自动重载，请手动关闭或重试。`,
+      );
     }
   }
 
@@ -1069,26 +1108,32 @@ export default function contribute(server: PluginServerContext) {
     if (hostProblem) throw new Error(hostProblem);
     const original = await paseoClient.getProviderCommand();
     if (runtimeManaged && paseoClient.isManagedCommand(original)) return;
-    await requireNoLiveAgy();
+    await assertCanChangeManagement(api, "activate");
     const next = await paseoClient.prepareManagedCommand(original);
-    await requireNoLiveAgy();
+    const reloadSessionIds = await assertCanChangeManagement(api, "activate");
     await paseoClient.patchProviderCommand(api, original, next);
     runtimeManaged = true;
-    registerHooks();
     broker.setGate(false);
+    await reloadIdleSessionsAfterManagementChange(api, reloadSessionIds, "activate");
   }
 
   async function deactivate(api: HostApi) {
     const command = await paseoClient.getProviderCommand();
     if (!paseoClient.isManagedCommand(command)) throw new Error("启动命令已改变，请先核对当前配置。");
-    await requireNoLiveAgy();
-    broker.setGate(true);
+    const reloadSessionIds = await assertCanChangeManagement(api, "deactivate");
     const original = command.slice(3);
     if (!isAgyExecutablePath(original[0] ?? "") || original[1] !== "acp") {
       throw new Error("无法还原官方启动命令。");
     }
-    await paseoClient.patchProviderCommand(api, command, original);
+    broker.setGate(true);
+    try {
+      await paseoClient.patchProviderCommand(api, command, original);
+    } catch (err) {
+      broker.setGate(false);
+      throw err;
+    }
     runtimeManaged = false;
+    await reloadIdleSessionsAfterManagementChange(api, reloadSessionIds, "deactivate");
   }
 
   function clearAuthorization() {

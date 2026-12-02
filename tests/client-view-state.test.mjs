@@ -176,9 +176,22 @@ test('shows only current candidate phases, using a known label or masked email r
 
 test('cannot enable while offline or unmanaged, but an enabled setting can be stopped without claiming a running switch was canceled', () => {
   const snapshot = { phase: 'ready', runtimeManaged: true, accounts: [], quotaAutomation: { enabled: false, status: 'off' } };
-  assert.equal(quotaAutomationPresentation(snapshot).canToggle, true);
-  assert.equal(quotaAutomationPresentation({ ...snapshot, runtimeManaged: false }).canToggle, false);
-  assert.equal(quotaAutomationPresentation({ ...snapshot, phase: 'external-login' }).canToggle, false);
+  const readyOff = quotaAutomationPresentation(snapshot);
+  assert.equal(readyOff.canToggle, true);
+  assert.equal(readyOff.reason, undefined);
+
+  const unmanaged = quotaAutomationPresentation({ ...snapshot, runtimeManaged: false });
+  assert.equal(unmanaged.canToggle, false);
+  assert.equal(unmanaged.reason, '请先完成上方「接入会话」，接管本机后再开启自动切号');
+
+  const drifted = quotaAutomationPresentation({ ...snapshot, phase: 'external-login' });
+  assert.equal(drifted.canToggle, false);
+  assert.equal(drifted.reason, '检测到桌面登录已变化，请先核对或切换目标账号后再开启');
+
+  const busySwitching = quotaAutomationPresentation({ ...snapshot, phase: 'authorizing' });
+  assert.equal(busySwitching.canToggle, false);
+  assert.equal(busySwitching.reason, '请等待当前操作完成后再开启自动切号');
+
   assert.deepEqual(quotaAutomationPresentation(snapshot, { disconnected: true }), { enabled: false, status: 'offline', canToggle: false });
   const switching = { ...snapshot, phase: 'switching', quotaAutomation: { enabled: true, status: 'switching' } };
   assert.equal(quotaAutomationPresentation(switching).canToggle, true);
@@ -1015,13 +1028,27 @@ test('formats sub-1% badges, falls back to non-gemini groups and handles a null 
   assert.deepEqual(sidebarQuotaBadges(null), { fiveHour: null, overallWeekly: null });
 });
 
-test('unwraps Paseo RPC Request failed prefixes while still rejecting internal paths, URLs, and colons', () => {
+test('unwraps Paseo RPC Request failed prefixes and trailing transport metadata while still rejecting internal paths, URLs, and colons', () => {
   assert.equal(
     extractSafeControlError(
       new Error('Request failed: 请先关闭所有运行中的 Antigravity 会话后，再更改接管状态。'),
       false,
     ),
     '请先关闭所有运行中的 Antigravity 会话后，再更改接管状态。',
+  );
+  assert.equal(
+    extractSafeControlError(
+      new Error('Request failed: 还有正在运行中的 Antigravity 会话，请等待当前回合结束后再更改接管状态。 requestType=plugin.rpc.invoke.request code=handler_error'),
+      false,
+    ),
+    '还有正在运行中的 Antigravity 会话，请等待当前回合结束后再更改接管状态。',
+  );
+  assert.equal(
+    extractSafeControlError(
+      new Error('还有正在运行中的 Antigravity 会话，请等待当前回合结束后再更改接管状态。 requestType=plugin.rpc.invoke.request code=handler_error requestId=req_123 status=500'),
+      false,
+    ),
+    '还有正在运行中的 Antigravity 会话，请等待当前回合结束后再更改接管状态。',
   );
   assert.equal(
     extractSafeControlError(
@@ -1039,11 +1066,11 @@ test('unwraps Paseo RPC Request failed prefixes while still rejecting internal p
   const defaultAuthFallback = '主机尚未确认授权结果。请核对账号列表和授权状态。';
 
   for (const unsafe of [
-    new Error('Request failed: 写入 C:\\Users\\test\\config.json 失败'),
+    new Error('Request failed: 写入 C:\\Users\\test\\config.json 失败 requestType=plugin.rpc.invoke.request code=handler_error'),
     new Error('Request failed: /home/ubuntu/.paseo 权限不足'),
     new Error('Request failed: 状态异常: timeout'),
     new Error('Request failed: 回调 https://accounts.google.com/error'),
-    new Error('Request failed: socket hang up'),
+    new Error('Request failed: socket hang up requestType=plugin.rpc.invoke.request code=handler_error'),
     new Error(`Request failed: ${'错'.repeat(161)}`),
     null,
   ]) {

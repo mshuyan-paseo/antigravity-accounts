@@ -195,6 +195,13 @@ export function quotaAutomationPresentation(
   const staleCandidate = enabled && reportStatus === "recommended" && !settled;
   const status = staleCandidate ? "blocked" : enabled || reportStatus === "switching" ? reportStatus : "off";
   const canEnable = settled && status !== "switching";
+  const disabledOffReason = !canEnable
+    ? !snapshot.runtimeManaged
+      ? "请先完成上方「接入会话」，接管本机后再开启自动切号"
+      : snapshot.phase === "external-login"
+        ? "检测到桌面登录已变化，请先核对或切换目标账号后再开启"
+        : "请等待当前操作完成后再开启自动切号"
+    : undefined;
   const hasRecommended = status === "recommended" || status === "switching";
   const hasStandby = !staleCandidate && (status === "switching" || (settled && (status === "watching" || status === "recommended")));
   const recommendedAccount = hasRecommended && automation.recommendedAccountId
@@ -206,7 +213,11 @@ export function quotaAutomationPresentation(
   const nextCandidateAccountId = recommendedAccount?.id ?? standbyAccount?.id;
   return {
     enabled, status, canToggle: !pending && (enabled || canEnable),
-    reason: staleCandidate ? "主机会话状态已变化，等待重新评估。" : status === "off" ? undefined : automation.reason,
+    reason: staleCandidate
+      ? "主机会话状态已变化，等待重新评估。"
+      : status === "off"
+        ? disabledOffReason
+        : automation.reason,
     recommendedLabel: hasRecommended ? knownAccountLabel(snapshot.accounts, automation.recommendedAccountId) : undefined,
     standbyLabel: hasStandby ? knownAccountLabel(snapshot.accounts, automation.standbyAccountId) : undefined,
     ...(nextCandidateAccountId ? { nextCandidateAccountId } : {}),
@@ -566,7 +577,11 @@ export function extractSafeControlError(error: unknown, isAuthorizationCompletio
       : typeof error === "object" && error !== null && "message" in error && typeof (error as { message?: unknown }).message === "string"
         ? (error as { message: string }).message
         : "";
-  const msg = raw.trim().replace(/^(?:Request failed:\s*)+/i, "").trim();
+  const msg = raw
+    .trim()
+    .replace(/^(?:Request failed:\s*)+/i, "")
+    .replace(/(?:\s+(?:requestType|code|requestId|status)=[^\s]+)+\s*$/i, "")
+    .trim();
   if (msg && msg.length <= 160 && /[\u4e00-\u9fff]/.test(msg) && !/[\\/:]|https?/i.test(msg)) {
     return msg;
   }
