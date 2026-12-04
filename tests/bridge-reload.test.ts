@@ -8,9 +8,9 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { RuntimeBroker, type BridgeQuotaStop } from "../server/runtime-broker.ts";
+import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
-const bridgeScript = join(testDir, "..", "runtime", "agy-bridge.mjs");
 const fakeChildScript = join(testDir, "runtime-fake-acp.mjs");
 
 async function waitFor(predicate: () => boolean, timeoutMs = 8_000) {
@@ -29,6 +29,7 @@ test("agy-bridge survives RuntimeBroker restart (plugin reload), gates prompts, 
   });
   await broker1.start();
 
+  const bridgeScript = await ensureStableBridgeFile(dir);
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
     env: { ...process.env, AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-1", TEST_RUNTIME_EMAIL: "first@example.test" },
     stdio: ["pipe", "pipe", "pipe"],
@@ -172,6 +173,7 @@ test("agy-bridge detects nested structured quota errors in error.data and error.
   });
   await broker.start();
 
+  const bridgeScript = await ensureStableBridgeFile(dir);
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
     env: { ...process.env, AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-nested", TEST_RUNTIME_EMAIL: "nested@example.test" },
     stdio: ["pipe", "pipe", "pipe"],

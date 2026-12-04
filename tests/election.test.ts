@@ -362,7 +362,7 @@ test("previewStandbyCandidate returns #1 standby purely from cached quota follow
   assert.equal(afterCooldown?.reasonCode, "highest-weekly-among-max-5h");
 });
 
-test("QuotaStore limits concurrency to 2 with priority, auto-recovers transient failures in pass 2, and clears stale failures", async () => {
+test("QuotaStore limits refresh concurrency to 7 with priority, auto-recovers transient failures in pass 2, and clears stale failures", async () => {
   let now = NOW;
   let attemptsForA1 = 0;
   let attemptsForA2 = 0;
@@ -386,7 +386,7 @@ test("QuotaStore limits concurrency to 2 with priority, auto-recovers transient 
     ],
   });
 
-  const ids = ["a1", "a2", "a3", "a4", "a5", "a6"];
+  const ids = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"];
   const store = new QuotaStore({
     async listAccounts() {
       return ids.map((id) => ({ id, email: `${id}@example.test`, name: null, disabled: false, quota: null }));
@@ -399,13 +399,13 @@ test("QuotaStore limits concurrency to 2 with priority, auto-recovers transient 
         await new Promise((r) => setTimeout(r, 15));
         if (id === "a1") {
           attemptsForA1++;
-          // Fails Pass 1 (2 attempts) and Pass 2 (2 attempts) = 4 attempts total, recovers on 5th call
-          if (attemptsForA1 <= 4) throw new BackendError("TIMEOUT", { temporary: true });
+          // Fails once per pass and recovers on the next independent read.
+          if (attemptsForA1 <= 2) throw new BackendError("TIMEOUT", { temporary: true });
         }
         if (id === "a2") {
           attemptsForA2++;
-          // Fails Pass 1 (2 attempts), succeeds on Pass 2 (3rd attempt)!
-          if (attemptsForA2 <= 2) throw new BackendError("UNAVAILABLE", { temporary: true });
+          // First attempt fails, deferred recovery succeeds.
+          if (attemptsForA2 === 1) throw new BackendError("UNAVAILABLE", { temporary: true });
         }
         return mkBackendQuota(0.8);
       } finally {
@@ -417,13 +417,15 @@ test("QuotaStore limits concurrency to 2 with priority, auto-recovers transient 
   await store.syncAccounts();
   await store.refreshAll("manual", undefined, "a4");
   assert.equal(startOrder[0], "a4");
-  assert.ok(maxConcurrent <= 2, `Expected concurrency <= 2, got ${maxConcurrent}`);
+  assert.equal(maxConcurrent, 7);
+  assert.equal(attemptsForA1, 2);
+  assert.equal(attemptsForA2, 2);
   assert.equal(store.refreshView()?.status, "partial");
   assert.equal(store.refreshView()?.accounts?.find((r) => r.accountId === "a2")?.status, "updated");
   assert.equal(store.refreshView()?.accounts?.find((r) => r.accountId === "a1")?.status, "failed");
   assert.deepEqual(store.lastTransientFailureIds(), ["a1"]);
 
-  // Single-account recovery for a1 succeeds on 5th call -> clears stale failure and transient list!
+  // Single-account recovery for a1 succeeds on 3rd call -> clears stale failure and transient list!
   await store.fetchAccountQuota("a1", 30_000, { retries: 1 });
   assert.equal(store.refreshView()?.status, "complete");
   assert.equal(store.refreshView()?.accounts?.find((r) => r.accountId === "a1")?.status, "updated");

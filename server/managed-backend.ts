@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { awaitWithAbort } from "./await-with-abort.ts";
 import {
   atomicWriteFile,
   ensureManagedToolsProvisioned,
@@ -41,12 +42,18 @@ const TRANSIENT_ERROR_NAMES = new Set([
 export class BackendError extends Error {
   readonly code: BackendErrorCode;
   readonly temporary: boolean;
+  readonly httpStatus?: number;
+  readonly failureKind?: "EMPTY_QUOTA";
+  readonly transportCode?: string;
 
-  constructor(code: BackendErrorCode, options?: { temporary?: boolean; detail?: string }) {
+  constructor(code: BackendErrorCode, options?: { temporary?: boolean; detail?: string; httpStatus?: number; transportCode?: string; failureKind?: "EMPTY_QUOTA" }) {
     super(options?.detail ? `Backend error (${code}): ${options.detail}` : `Backend error (${code})`);
     this.name = "BackendError";
     this.code = code;
     this.temporary = options?.temporary === true;
+    this.httpStatus = options?.httpStatus;
+    this.failureKind = options?.failureKind;
+    this.transportCode = options?.transportCode;
   }
 }
 
@@ -305,15 +312,15 @@ function controlledEnv(dataDir: string): NodeJS.ProcessEnv {
   return { ...env, ABV_DATA_DIR: resolve(dataDir), ABV_BIND_LOCAL_ONLY: "1", ABV_AUTH_MODE: "strict" };
 }
 
-function isTransient(error: unknown): boolean {
+function knownTransportCode(error: unknown): string | undefined {
   let cur: unknown = error;
   for (let depth = 0; depth < 3 && cur && typeof cur === "object"; depth++) {
-    const rec = cur as { code?: unknown; name?: unknown; cause?: unknown };
-    if (typeof rec.code === "string" && TRANSIENT_CODES.has(rec.code)) return true;
-    if (typeof rec.name === "string" && TRANSIENT_ERROR_NAMES.has(rec.name)) return true;
-    cur = rec.cause;
+    const { code, name, cause } = cur as { code?: unknown; name?: unknown; cause?: unknown };
+    if (typeof code === "string" && TRANSIENT_CODES.has(code)) return code;
+    if (typeof name === "string" && TRANSIENT_ERROR_NAMES.has(name)) return name;
+    cur = cause;
   }
-  return false;
+  return undefined;
 }
 
 async function readJsonLimited(response: Response, signal: AbortSignal, readOnly: boolean): Promise<unknown> {
@@ -339,7 +346,8 @@ async function readJsonLimited(response: Response, signal: AbortSignal, readOnly
     if (signal.aborted) {
       throw new BackendError(readOnly ? "TIMEOUT" : "UNKNOWN_RESULT", { temporary: readOnly });
     }
-    if (readOnly && isTransient(error)) throw new BackendError("UNAVAILABLE", { temporary: true });
+    const transportCode = knownTransportCode(error);
+    if (readOnly && transportCode) throw new BackendError("UNAVAILABLE", { temporary: true, transportCode });
     throw new BackendError("INVALID_RESPONSE");
   } finally {
     signal.removeEventListener("abort", abort);
@@ -445,15 +453,15 @@ export class ManagedBackend {
     await Promise.race([closed, sleep(3_000)]);
   }
 
-  async listAccounts(timeoutMs = 15_000): Promise<BackendAccount[]> {
-    const data = asRecord(await this.#request("/api/accounts", { method: "GET", timeoutMs }));
+  async listAccounts(timeoutMs = 15_000, signal?: AbortSignal): Promise<BackendAccount[]> {
+    const data = asRecord(await this.#request("/api/accounts", { method: "GET", timeoutMs, signal }));
     if (!Array.isArray(data.accounts)) throw new BackendError("INVALID_RESPONSE");
     return data.accounts.map(parseAccount);
   }
 
-  async fetchQuota(accountId: string, timeoutMs = 15_000): Promise<BackendQuota> {
+  async fetchQuota(accountId: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<BackendQuota> {
     if (!isAccountId(accountId)) throw new BackendError("INVALID_INPUT");
-    return parseQuota(await this.#request(`/api/accounts/${accountId}/quota`, { method: "GET", timeoutMs }));
+    return parseQuota(await this.#request(`/api/accounts/${accountId}/quota`, { method: "GET", timeoutMs, signal }));
   }
 
   async beginAuthorization(): Promise<BackendAuthorization> {
@@ -653,18 +661,25 @@ export class ManagedBackend {
     }
   }
 
-  async #request(path: string, opts: { method: "GET" | "POST" | "DELETE"; timeoutMs: number; json?: boolean; mutates?: boolean }): Promise<unknown> {
-    const cfg = await this.ensureReady();
+  async #request(path: string, opts: { method: "GET" | "POST" | "DELETE"; timeoutMs: number; json?: boolean; mutates?: boolean; signal?: AbortSignal }): Promise<unknown> {
+    const deadlineError = new BackendError("TIMEOUT", { temporary: true });
+    if (opts.signal?.aborted) throw deadlineError;
+    const cfg = await awaitWithAbort(this.ensureReady(), opts.signal, deadlineError);
+    if (opts.signal?.aborted) throw deadlineError;
     return this.#send(`http://${LOOPBACK}:${cfg.port}${path}`, opts, { Authorization: `Bearer ${cfg.token}` });
   }
 
   async #send(
     url: string,
-    opts: { method: "GET" | "POST" | "DELETE"; timeoutMs: number; json?: boolean; mutates?: boolean },
+    opts: { method: "GET" | "POST" | "DELETE"; timeoutMs: number; json?: boolean; mutates?: boolean; signal?: AbortSignal },
     headers: Record<string, string>,
   ): Promise<unknown> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+    const signal = controller.signal;
+    const abort = () => controller.abort();
+    if (opts.signal?.aborted) abort();
+    else opts.signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, opts.timeoutMs);
     try {
       let response: Response;
       try {
@@ -672,28 +687,32 @@ export class ManagedBackend {
           method: opts.method,
           headers,
           redirect: "error",
-          signal: controller.signal,
+          signal,
         });
       } catch (error) {
-        if (controller.signal.aborted) {
+        if (signal.aborted) {
           throw new BackendError(opts.mutates ? "UNKNOWN_RESULT" : "TIMEOUT", { temporary: !opts.mutates });
         }
+        const transportCode = knownTransportCode(error);
         throw new BackendError(opts.mutates ? "UNKNOWN_RESULT" : "UNAVAILABLE", {
-          temporary: !opts.mutates && isTransient(error),
+          temporary: !opts.mutates && transportCode !== undefined,
+          transportCode,
         });
       }
       if (!response.ok || opts.json === false) {
         void response.body?.cancel().catch(() => undefined);
         if (response.ok) return undefined;
-        if (response.status === 401 || response.status === 403) throw new BackendError("AUTHENTICATION");
-        if (response.status === 409) throw new BackendError("BUSY");
-        if (response.status === 429) throw new BackendError("UNAVAILABLE", { temporary: !opts.mutates, detail: "rate-limited" });
-        if (opts.mutates && (response.status === 408 || response.status >= 500)) throw new BackendError("UNKNOWN_RESULT");
-        if (response.status === 408 || response.status === 504) throw new BackendError("TIMEOUT", { temporary: true });
-        throw new BackendError("UNAVAILABLE", { temporary: response.status >= 500 });
+        const httpStatus = response.status;
+        if (httpStatus === 401 || httpStatus === 403) throw new BackendError("AUTHENTICATION", { httpStatus });
+        if (httpStatus === 409) throw new BackendError("BUSY", { httpStatus });
+        if (httpStatus === 429) throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates, detail: "rate-limited" });
+        if (opts.mutates && (httpStatus === 408 || httpStatus >= 500)) throw new BackendError("UNKNOWN_RESULT", { httpStatus });
+        if (httpStatus === 408 || httpStatus === 504) throw new BackendError("TIMEOUT", { httpStatus, temporary: true });
+        throw new BackendError("UNAVAILABLE", { httpStatus, temporary: httpStatus >= 500 });
       }
-      return await readJsonLimited(response, controller.signal, !opts.mutates);
+      return await readJsonLimited(response, signal, !opts.mutates);
     } finally {
+      opts.signal?.removeEventListener("abort", abort);
       clearTimeout(timer);
     }
   }

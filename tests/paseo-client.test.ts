@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, resolveDefaultAgyExecutable, resolveDefaultNodeExecutable, type HostApi } from "../server/paseo-client.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
+import { AGY_BRIDGE } from "../server/runtime-assets.generated.ts";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -113,9 +114,10 @@ test("ensureStableBridgeFile stages runtime/agy-bridge.mjs under dataDir and res
     );
 
     const dataDir = join(fakeHome, "plugin-data", "antigravity-accounts");
-    const staged = await ensureStableBridgeFile(dataDir, { paseoHome: fakeHome, importMetaUrl: null });
+    await rm(pluginCheckout, { recursive: true, force: true });
+    const staged = await ensureStableBridgeFile(dataDir);
     assert.match(staged, /plugin-data[\\/]antigravity-accounts[\\/]runtime[\\/]agy-bridge\.mjs$/i);
-    assert.equal(await readFile(staged, "utf8"), "console.log('bridge-v1');\n");
+    assert.equal(await readFile(staged, "utf8"), AGY_BRIDGE);
 
     // Simulate missing config override: resolveDefaultAgyExecutable locates agy.exe under LOCALAPPDATA.
     const fakeLocalAppData = join(fakeHome, "LocalAppData");
@@ -161,6 +163,7 @@ test("reconcileManagedProviders migrates legacy checkout bridge path and syncs n
       "utf8",
     );
 
+    await rm(checkoutDir, { recursive: true, force: true });
     let patched: unknown = null;
     const fakeApi = {
       config: {

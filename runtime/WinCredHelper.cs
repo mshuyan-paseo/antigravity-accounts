@@ -81,8 +81,12 @@ internal static class WinCredHelper
       Reply("invalid-input", null, null);
       return 0;
     }
-    catch
+    catch (Exception ex)
     {
+      var native = ex as Win32Exception;
+      Console.Error.WriteLine("credential-helper win32 {0} {1}", ex.GetType().Name,
+        native != null ? "win32=" + native.NativeErrorCode.ToString(CultureInfo.InvariantCulture)
+                       : "hresult=0x" + ex.HResult.ToString("x8", CultureInfo.InvariantCulture));
       Reply(writeAttempted ? "unknown-result" : "unavailable", null, null);
       return 0;
     }

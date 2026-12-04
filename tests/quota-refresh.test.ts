@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { BackendError, type BackendAccount, type BackendQuota } from "../server/managed-backend.ts";
+import { QuotaStore, type QuotaReadEvent } from "../server/quota-store.ts";
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+const now = Date.UTC(2026, 11, 4);
+const quota: BackendQuota = {
+  lastUpdated: now / 1_000, subscriptionTier: "PRO", forbidden: false, models: [],
+  groups: [{
+    name: "Gemini",
+    buckets: [{ id: "bucket", window: "5h", remainingFraction: 0.65, resetTime: new Date(now + 60_000).toISOString() }],
+  }],
+};
+const list = (ids: string[]): BackendAccount[] => ids.map((id) => ({
+  id, email: id + "@example.test", name: null, disabled: id === "disabled", quota,
+}));
+
+test("refresh runs transient recovery concurrently and keeps the same deadline and privacy-safe per-row outcomes", { timeout: 5_000 }, async () => {
+  const events: QuotaReadEvent[] = [];
+  const calls = new Map<string, number>();
+  const recoveryStarted = deferred<void>();
+  const finishRecovery = deferred<void>();
+  const signals = new Set<AbortSignal>();
+  const retrying: string[] = [];
+  const progress: Array<string | undefined> = [];
+  const store = new QuotaStore({
+    async listAccounts() { return list(["a", "b", "empty", "limited", "denied", "disabled"]); },
+    async fetchQuota(id, timeoutMs, signal) {
+      const nth = (calls.get(id) ?? 0) + 1;
+      calls.set(id, nth);
+      assert.equal(timeoutMs, 27_000);
+      assert.ok(signal);
+      signals.add(signal);
+      if (id === "empty") return { ...quota, groups: [] };
+      if (id === "limited") throw new BackendError("UNAVAILABLE", { temporary: true, httpStatus: 429 });
+      if (id === "denied") throw new BackendError("AUTHENTICATION", { httpStatus: 403, detail: "dont-log@example.test private-token" });
+      if (nth === 1) throw new BackendError("TIMEOUT", { temporary: true });
+      retrying.push(id);
+      if (retrying.length === 2) recoveryStarted.resolve();
+      await finishRecovery.promise;
+      return quota;
+    },
+  }, {
+    now: () => now,
+    sleep: async () => {},
+    onRead: (event) => events.push(event),
+    onProgress: () => progress.push(store.refreshView()?.accounts?.[0]?.status),
+  });
+  await store.syncAccounts();
+  const task = store.refreshAll("manual", undefined, "b");
+  await recoveryStarted.promise;
+  assert.deepEqual(retrying, ["b", "a"]);
+  assert.equal(store.refreshView()?.status, "running");
+  assert.equal(store.refreshView()?.accounts?.[0]?.accountId, "b");
+  assert.equal(store.refreshView()?.accounts?.[0]?.status, "checking");
+  assert.equal(calls.get("empty"), 1);
+  assert.equal(calls.get("limited"), 1);
+  assert.equal(calls.get("denied"), 1);
+  assert.equal(calls.get("disabled"), undefined);
+  assert.equal(signals.size, 1);
+  finishRecovery.resolve();
+  await task;
+  assert.equal(store.refreshView()?.status, "partial");
+  assert.deepEqual(store.lastTransientFailureIds(), ["empty", "limited"]);
+  assert.equal(store.getQuota("empty")?.groups[0]?.w5h?.remaining, 0.65);
+  assert.ok(progress.includes("checking") && progress.includes("waiting") && progress.includes("updated"));
+  assert.equal(events.filter((e) => e.pass === "recovery" && e.result === "ok").length, 2);
+  assert.ok(events.some((e) => e.reason === "EMPTY_QUOTA"));
+  assert.ok(events.some((e) => e.httpStatus === 429));
+  assert.ok(events.some((e) => e.httpStatus === 403 && e.reason === "AUTHENTICATION"));
+  assert.ok(events.every((e) => e.durationMs >= 0 && /^email#[0-9a-f]{10}$/.test(e.account)));
+  assert.doesNotMatch(JSON.stringify(events), /@example\.test|private-token/);
+});
+
+test("refresh deadline cancels owned quota I/O and stops waiting for an existing independent read", { timeout: 5_000 }, async () => {
+  const independent = deferred<BackendQuota>();
+  const ownedStarted = deferred<void>();
+  let ownedAborted = false;
+  const requests: Array<{ id: string; timeoutMs?: number }> = [];
+  const store = new QuotaStore({
+    async listAccounts() { return list(["independent", "owned"]); },
+    async fetchQuota(id, timeoutMs, signal) {
+      requests.push({ id, timeoutMs });
+      if (id === "independent") {
+        assert.equal(signal, undefined);
+        return independent.promise;
+      }
+      assert.ok(signal);
+      signal.addEventListener("abort", () => { ownedAborted = true; }, { once: true });
+      ownedStarted.resolve();
+      return new Promise<BackendQuota>(() => {});
+    },
+  }, { now: () => now, sleep: async () => {}, refreshBudgetMs: 100 });
+  await store.syncAccounts();
+  const existing = store.fetchAccountQuota("independent", undefined, { retries: 0 });
+  const run = store.refreshAll("manual");
+  await ownedStarted.promise;
+  await run;
+  assert.equal(ownedAborted, true);
+  assert.deepEqual(store.refreshView()?.accounts?.map((r) => [r.status, r.reason]), [
+    ["failed", "timeout"], ["failed", "timeout"],
+  ]);
+  assert.equal(requests.length, 2);
+  assert.ok(requests[1]!.timeoutMs! > 0 && requests[1]!.timeoutMs! <= 100);
+  assert.deepEqual(store.lastTransientFailureIds(), ["independent", "owned"]);
+  independent.resolve(quota);
+  assert.equal((await existing).groups[0]?.w5h?.remaining, 0.65);
+});
+
+test("election retains two workers and the existing per-attempt timeout", async () => {
+  const pair = deferred<void>();
+  const releasePair = deferred<void>();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const store = new QuotaStore({
+    async listAccounts() { return list(["active", "a", "b", "c"]); },
+    async fetchQuota(id, timeoutMs) {
+      assert.equal(timeoutMs, 30_000);
+      maxInFlight = Math.max(maxInFlight, ++inFlight);
+      if (id === "b") pair.resolve();
+      await releasePair.promise;
+      --inFlight;
+      return quota;
+    },
+  }, { now: () => now, sleep: async () => {} });
+  await store.syncAccounts();
+  const sampling = store.sampleCandidatesForElection("active");
+  await pair.promise;
+  assert.equal(inFlight, 2);
+  releasePair.resolve();
+  assert.deepEqual((await sampling).map((s) => s.source), ["live", "live", "live"]);
+  assert.equal(maxInFlight, 2);
+});

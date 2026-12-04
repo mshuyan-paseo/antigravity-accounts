@@ -8,7 +8,7 @@ import {
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { inspectManagementChangeGuard, type ManagementChangeMode } from "./server/management-guard.ts";
 import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
-import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "./server/quota-store.ts";
+import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
@@ -121,7 +121,14 @@ export default function contribute(server: PluginServerContext) {
   const dataDir = paseoClient.dataDir;
   const wincred = new WinCredService({ dataDir });
   const backend = new ManagedBackend(dataDir);
-  const quotaStore = new QuotaStore(backend, { onProgress: notifySubscribers });
+  const quotaStore = new QuotaStore(backend, {
+    onProgress: notifySubscribers,
+    onRead: (event) => {
+      const message = "[antigravity-accounts] quota " + JSON.stringify(event);
+      if (event.result === "failed") console.warn(message);
+      else console.info(message);
+    },
+  });
   const stateStore = new StateStore(dataDir);
   const epoch = randomUUID();
 
@@ -149,6 +156,7 @@ export default function contribute(server: PluginServerContext) {
   let autoSwitchBackoffAccountId: string | null = null;
   let lastAutoSwitchError = "";
   let lastSyncedAccountsAt = 0;
+  let lastBridgeFailureAt = -Infinity;
   let exclusive = false;
   let authorization: { id: string; claim: string; state: string; targetId?: string; expires: number; completing: boolean } | null = null;
   let authorizationTimer: ReturnType<typeof setTimeout> | undefined;
@@ -485,6 +493,20 @@ export default function contribute(server: PluginServerContext) {
     });
   }
 
+  async function reconcileRuntimeBridge(): Promise<void> {
+    try {
+      await paseoClient.reconcileManagedProviders();
+      lastBridgeFailureAt = -Infinity;
+    } catch (error) {
+      const now = Date.now();
+      if (now - lastBridgeFailureAt < 5 * 60_000) return;
+      lastBridgeFailureAt = now;
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      const detail = typeof code === "string" && /^E[A-Z0-9_]{1,30}$/.test(code) ? " code=" + code : "";
+      console.warn("[antigravity-accounts] reconcile agy bridge failed" + detail);
+    }
+  }
+
   const initialized = (async () => {
     try {
       if (process.platform !== "win32" && process.platform !== "linux") {
@@ -495,9 +517,7 @@ export default function contribute(server: PluginServerContext) {
       await engine.initialize();
       runtimeManaged = paseoClient.isManagedCommand(await paseoClient.getProviderCommand());
       if (runtimeManaged) {
-        await paseoClient.reconcileManagedProviders().catch((err) => {
-          console.error("[antigravity-accounts] startup reconcileManagedProviders failed:", err instanceof Error ? err.message : String(err));
-        });
+        await reconcileRuntimeBridge();
       }
       activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
         console.error("[antigravity-accounts] startup readEmail failed:", err instanceof Error ? err.message : String(err));
@@ -538,7 +558,7 @@ export default function contribute(server: PluginServerContext) {
 
       if (!exclusive && !authorization && !engine.inFlight) {
         if (runtimeManaged) {
-          await paseoClient.reconcileManagedProviders().catch(() => undefined);
+          await reconcileRuntimeBridge();
           await engine.maybeAutoRecover().catch(() => undefined);
         }
         activeEmail = await wincred.readEmail({ force: false }).catch((err) => {
@@ -1252,9 +1272,10 @@ export default function contribute(server: PluginServerContext) {
     await initialized;
     if (input.action === "refresh") {
       if (exclusive || authorization || engine.inFlight) throw new Error("请在当前操作完成后刷新额度。");
-      await quotaStore.syncAccounts().catch(() => undefined);
+      const startedAt = performance.now();
+      await quotaStore.syncAccounts(REFRESH_ACCOUNT_SYNC_TIMEOUT_MS).catch(() => undefined);
       const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
-      const task = quotaStore.refreshAll("manual", input.accountId, priorityId);
+      const task = quotaStore.refreshAll("manual", input.accountId, priorityId, startedAt);
       if (!task) throw new Error("已有刷新操作正在进行。");
       void task.then(notifySubscribers).catch(() => undefined);
       return { snapshot: await buildSnapshot(false) };

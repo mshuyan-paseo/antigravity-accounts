@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
-import { resolveRuntimeFile } from "../server/runtime-paths.ts";
+import { safeStderrTail, subprocessFailure } from "../server/credential-diagnostics.ts";
 import { WinCredError, WinCredService } from "../server/wincred.ts";
 
 const execFileAsync = promisify(execFile);
@@ -105,36 +104,12 @@ test("Real WinCredHelper.cs compiles once and rejects invalid CLI args without t
       windowsHide: true,
     });
     assert.equal(JSON.parse(badOut2.trim()).status, "invalid-input");
+    await rm(dirname(exe1), { recursive: true, force: true });
+    await assert.rejects(access(exe1), { code: "ENOENT" });
+    assert.ok(Array.isArray(await svc.listAgyPids()));
+    await access(exe1);
   } finally {
     await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("resolveRuntimeFile resolves WinCredHelper.cs via Paseo config.json plugin path even under custom paseoHome", async () => {
-  const fakeHome = await mkdtemp(join(tmpdir(), "paseo-home-"));
-  const dataDir = await mkdtemp(join(tmpdir(), "wincred-cfg-"));
-  try {
-    const repoPluginRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-    await mkdir(fakeHome, { recursive: true });
-    await writeFile(join(fakeHome, "config.json"), `\uFEFF${JSON.stringify({
-      plugins: { "antigravity-accounts": { path: repoPluginRoot, enabled: true } },
-    })}`);
-
-    const resolvedBridge = await resolveRuntimeFile("agy-bridge.mjs", fakeHome);
-    assert.ok(resolvedBridge.toLowerCase().endsWith("agy-bridge.mjs"));
-
-    // Simulate Paseo CJS plugin bundle where import.meta.url is undefined!
-    const resolvedCjs = await resolveRuntimeFile("WinCredHelper.cs", { paseoHome: fakeHome, importMetaUrl: null });
-    assert.ok(resolvedCjs.toLowerCase().endsWith("wincredhelper.cs"));
-
-    if (process.platform === "win32") {
-      const svc = new WinCredService({ dataDir, paseoHome: fakeHome });
-      const exe = await svc.ensureCompiled();
-      assert.ok(exe.endsWith(".exe"));
-    }
-  } finally {
-    await rm(fakeHome, { recursive: true, force: true });
-    await rm(dataDir, { recursive: true, force: true });
   }
 });
 
@@ -186,18 +161,29 @@ test("WinCredService on Linux validates POSIX absolute paths and maps the helper
 test("WinCredService on Linux fails closed when python3 is unavailable", async () => {
   const dir = await mkdtemp(join(tmpdir(), "wincred-linux-nopy-"));
   try {
-    const repoHelper = join(dirname(fileURLToPath(import.meta.url)), "..", "runtime", "linux-cred-helper.py");
     const svc = new WinCredService({
       dataDir: dir,
       platform: "linux",
-      sourcePath: repoHelper,
       pythonPath: "definitely-not-a-real-python-binary-xyz",
     });
     await assert.rejects(
-      () => svc.ensureCompiled(),
-      (err: WinCredError) => err.code === "CONFIGURATION",
+      () => svc.readEmail(),
+      (err: WinCredError) => err.code === "CONFIGURATION" && /code=ENOENT/.test(err.message),
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+test("credential process diagnostics preserve only safe stderr and real failure metadata", () => {
+  const unsafe = "test@example.com Bearer token_should_never_log refresh_token=fake-secret";
+  const nativeLine = "credential-helper win32 Win32Exception win32=5";
+  const stderr = (nativeLine + "\n").repeat(25) + unsafe + "\nPermission denied: " + unsafe;
+  const tail = safeStderrTail(stderr);
+  assert.ok(tail.length <= 500);
+  assert.match(tail, /Win32Exception win32=5.*Permission denied/);
+  assert.doesNotMatch(tail, /example|token_should|fake-secret/);
+  assert.match(subprocessFailure({ code: "EACCES", stderr }, "read helper", 10_000), /code=EACCES/);
+  assert.match(subprocessFailure({ code: 23, stderr }, "read helper", 10_000), /exit=23/);
+  assert.match(subprocessFailure({ signal: "SIGTERM", killed: true }, "read helper", 10_000), /signal=SIGTERM timeout=10000ms/);
+  assert.match(subprocessFailure({ signal: "SIGKILL" }, "read helper", 10_000), /signal=SIGKILL$/);
 });

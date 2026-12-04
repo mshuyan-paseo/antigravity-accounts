@@ -595,7 +595,9 @@ def main(argv):
             handle_agy_pids()
         else:
             reply("invalid-input")
-    except Exception:
+    except Exception as exc:
+        errno = exc.errno if isinstance(exc, OSError) and exc.errno is not None else "none"
+        print(f"credential-helper python {type(exc).__name__} errno={errno}", file=sys.stderr)
         reply("unknown-result" if state["write_attempted"] else "unavailable")
     return 0
 

@@ -472,7 +472,7 @@ async function runAcp() {
       return;
     }
     const found = await readEmailFromLog(logPath, null);
-    if (found) {
+    if (found && !ended) {
       email = found;
       clearInterval(pollTimer);
       publish(true);
@@ -485,11 +485,12 @@ async function runAcp() {
   clearInterval(pollTimer);
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (forceKillTimer) clearTimeout(forceKillTimer);
-  sendControl({ type: 'exited', agentId, bridgePid: process.pid });
-  try { socket?.end(); } catch {}
   for (let i = 0; i < 3; i++) {
     try { await unlink(logPath); break; } catch { if (i < 2) await delay(50); }
   }
+  // closeAll() treats this receipt as completion. Finish log cleanup before acknowledging.
+  sendControl({ type: 'exited', agentId, bridgePid: process.pid });
+  try { socket?.end(); } catch {}
   if (closing && !parentEnded) {
     // Keep the outer ACP stdio transport open until Paseo's intentional reload/session.close
     // closes stdin, preventing `[System Error] ACP transport closed unexpectedly`.

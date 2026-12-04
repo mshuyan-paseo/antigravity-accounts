@@ -14,9 +14,13 @@
     "client/",
     "server/",
     "shared/",
-    "runtime/"
+    "runtime/agy-bridge.mjs",
+    "runtime/linux-cred-helper.py",
+    "runtime/WinCredHelper.cs",
+    "scripts/embed-runtime.mjs"
   ],
   "scripts": {
+    "generate:runtime": "node scripts/embed-runtime.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"tests/*.test.ts\" \"tests/*.test.mjs\""
   },

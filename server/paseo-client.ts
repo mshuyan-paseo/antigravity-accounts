@@ -113,7 +113,7 @@ export function timelineHasMessageId(tail: TimelineTail, messageId: string): boo
 
 export interface LoadedHostConfig {
   daemon?: { listen?: unknown };
-  plugins?: Record<string, { enabled?: unknown; path?: unknown }>;
+  plugins?: Record<string, { enabled?: unknown }>;
   agents?: {
     providers?: Record<string, { command?: unknown }> & {
       antigravity?: { command?: unknown };
@@ -137,7 +137,7 @@ export async function resolveDefaultAgyExecutable(options?: {
     const systemRoot = env.SystemRoot || "C:\\Windows";
     const whereExe = join(systemRoot, "System32", "where.exe");
     try {
-      const { stdout } = await execFileAsync(whereExe, ["agy.exe"], { windowsHide: true, timeout: 4_000 });
+      const { stdout } = await execFileAsync(whereExe, ["agy.exe"], { cwd: systemRoot, env, windowsHide: true, timeout: 4_000 });
       for (const line of stdout.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (trimmed) candidates.push(trimmed);
@@ -147,7 +147,7 @@ export async function resolveDefaultAgyExecutable(options?: {
     }
   } else if (platform === "linux") {
     try {
-      const { stdout } = await execFileAsync("which", ["agy"], { timeout: 4_000 });
+      const { stdout } = await execFileAsync("which", ["agy"], { cwd: posix.sep, env, timeout: 4_000 });
       for (const line of stdout.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (trimmed) candidates.push(trimmed);
@@ -227,7 +227,7 @@ export async function resolveDefaultNodeExecutable(options?: {
       const systemRoot = env.SystemRoot || "C:\\Windows";
       const whereExe = join(systemRoot, "System32", "where.exe");
       try {
-        const { stdout } = await execFileAsync(whereExe, ["node.exe"], { env, windowsHide: true, timeout: 4_000 });
+        const { stdout } = await execFileAsync(whereExe, ["node.exe"], { cwd: systemRoot, env, windowsHide: true, timeout: 4_000 });
         for (const line of stdout.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (trimmed) candidates.push(trimmed);
@@ -264,7 +264,7 @@ export async function resolveDefaultNodeExecutable(options?: {
     candidates.push(...options.whichPaths);
   } else {
     try {
-      const { stdout } = await execFileAsync("which", ["node"], { timeout: 4_000 });
+      const { stdout } = await execFileAsync("which", ["node"], { cwd: posix.sep, env, timeout: 4_000 });
       for (const line of stdout.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (trimmed) candidates.push(trimmed);
@@ -476,7 +476,6 @@ export class PaseoLocalClient {
     if (!isPathAbsolute(resolvedExe) || !isAgyExecutablePath(resolvedExe, platform) || original[1] !== "acp") {
       throw new Error("现有 Antigravity 命令有自定义适配，请先核对其登录范围。");
     }
-    const bridgePath = await ensureStableBridgeFile(this.dataDir, this.home);
     const nodeExe = await resolveDefaultNodeExecutable({
       env: this.#env,
       platform,
@@ -484,7 +483,8 @@ export class PaseoLocalClient {
       whichPaths: this.#whichNodePaths,
     });
     if (!nodeExe) throw new Error("无法找到本机 node 可执行文件。");
-    await Promise.all([access(nodeExe), access(bridgePath), access(resolvedExe)]);
+    await Promise.all([access(nodeExe), access(resolvedExe)]);
+    const bridgePath = await ensureStableBridgeFile(this.dataDir);
     return [nodeExe, bridgePath, this.dataDir, resolvedExe, ...original.slice(1)];
   }
 
@@ -530,7 +530,7 @@ export class PaseoLocalClient {
     const currentCmd = asCommandArray(cfg.agents?.providers?.antigravity?.command);
     if (!currentCmd || !this.isManagedCommand(currentCmd)) return false;
 
-    const stableBridge = await ensureStableBridgeFile(this.dataDir, this.home);
+    const stableBridge = await ensureStableBridgeFile(this.dataDir);
     const desiredCmd = [currentCmd[0]!, stableBridge, this.dataDir, ...currentCmd.slice(3)];
 
     const norm = (p: string) => (this.#platform === "win32" ? resolve(p).toLowerCase() : resolve(p));

@@ -127,6 +127,7 @@ async function defaultExtractMsi(msiPath: string, targetDir: string): Promise<vo
   const systemRoot = process.env.SystemRoot || "C:\\Windows";
   const msiexec = join(systemRoot, "System32", "msiexec.exe");
   await execFileAsync(msiexec, ["/a", resolve(msiPath), "/qn", `TARGETDIR=${resolve(targetDir)}`], {
+    cwd: resolve(targetDir),
     windowsHide: true,
     timeout: 120_000,
   });
@@ -136,6 +137,7 @@ async function defaultExtractDeb(debPath: string, targetDir: string): Promise<vo
   await mkdir(targetDir, { recursive: true });
   // `dpkg-deb -x` extracts the package payload without root privileges or installation.
   await execFileAsync("dpkg-deb", ["-x", resolve(debPath), resolve(targetDir)], {
+    cwd: resolve(targetDir),
     timeout: 120_000,
   });
 }
