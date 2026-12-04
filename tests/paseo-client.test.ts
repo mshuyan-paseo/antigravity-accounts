@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import test from "node:test";
@@ -124,7 +124,11 @@ test("ensureStableBridgeFile stages runtime/agy-bridge.mjs under dataDir and res
     const fakeAgy = join(fakeLocalAppData, "Programs", "Antigravity", "resources", "app", "bin", "agy.exe");
     await mkdir(join(fakeLocalAppData, "Programs", "Antigravity", "resources", "app", "bin"), { recursive: true });
     await writeFile(fakeAgy, "stub-exe", "utf8");
-    const found = await resolveDefaultAgyExecutable({ env: { LOCALAPPDATA: fakeLocalAppData }, wherePaths: [] });
+    const found = await resolveDefaultAgyExecutable({
+      platform: "win32",
+      env: { LOCALAPPDATA: fakeLocalAppData, USERPROFILE: fakeHome },
+      wherePaths: [],
+    });
     assert.equal(found, fakeAgy);
   } finally {
     if (prevHome === undefined) delete process.env.PASEO_HOME;
@@ -202,7 +206,9 @@ test("resolveDefaultAgyExecutable finds Linux agy under ~/.local/bin via HOME", 
   try {
     const binDir = join(fakeHome, ".local", "bin");
     await mkdir(binDir, { recursive: true });
-    await writeFile(join(binDir, "agy"), "stub-agy", "utf8");
+    const fakeAgy = join(binDir, "agy");
+    await writeFile(fakeAgy, "stub-agy", "utf8");
+    await chmod(fakeAgy, 0o755);
     const aliasHome = posixAlias(fakeHome);
     const found = await resolveDefaultAgyExecutable({
       platform: "linux",
@@ -224,9 +230,11 @@ test("prepareManagedCommand on Linux ignores Electron Paseo.bin and wraps a real
     await mkdir(agyDir, { recursive: true });
     const fakeAgyWin = join(agyDir, "agy");
     await writeFile(fakeAgyWin, "stub-agy", "utf8");
+    await chmod(fakeAgyWin, 0o755);
     const resolvedExe = posixAlias(fakeAgyWin);
     const fakeNodeWin = join(agyDir, "node");
     await writeFile(fakeNodeWin, "stub-node", "utf8");
+    await chmod(fakeNodeWin, 0o755);
     const nodeAlias = posixAlias(fakeNodeWin);
     await writeFile(
       join(fakeHome, "config.json"),
@@ -265,6 +273,7 @@ test("prepareManagedCommand on Linux refuses when no genuine node exists (no Pas
     await mkdir(agyDir, { recursive: true });
     const fakeAgyWin = join(agyDir, "agy");
     await writeFile(fakeAgyWin, "stub-agy", "utf8");
+    await chmod(fakeAgyWin, 0o755);
     const resolvedExe = posixAlias(fakeAgyWin);
     await writeFile(
       join(fakeHome, "config.json"),
@@ -277,6 +286,7 @@ test("prepareManagedCommand on Linux refuses when no genuine node exists (no Pas
       execPath: "/opt/Paseo/Paseo.bin",
       env: { PATH: "" },
       whichNodePaths: [],
+      systemNodePaths: [],
     });
     await assert.rejects(
       () => client.prepareManagedCommand([resolvedExe, "acp", "--disable-telemetry"]),
@@ -294,6 +304,7 @@ test("resolveDefaultNodeExecutable rejects Electron binaries and finds node via 
   try {
     const fakeNodeWin = join(fakeDir, "node");
     await writeFile(fakeNodeWin, "stub-node", "utf8");
+    await chmod(fakeNodeWin, 0o755);
     const nodeAlias = posixAlias(fakeNodeWin);
     const found = await resolveDefaultNodeExecutable({
       platform: "linux",
@@ -307,6 +318,7 @@ test("resolveDefaultNodeExecutable rejects Electron binaries and finds node via 
       execPath: "/opt/Paseo/Paseo.bin",
       env: { PATH: "" },
       whichPaths: [],
+      systemNodePaths: [],
     });
     assert.equal(none, null);
   } finally {

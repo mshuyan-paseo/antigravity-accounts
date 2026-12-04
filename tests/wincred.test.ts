@@ -47,7 +47,7 @@ test("WinCredService caches readEmail, invalidates on write, and validates input
     await assert.rejects(() => svc.writeAccount("relative.json", "invalid-uuid"), WinCredError);
     await assert.rejects(() => svc.writeAccount("relative.json", "11111111-1111-1111-1111-111111111111"), WinCredError);
 
-    await svc.writeAccount("C:\\temp\\acct.json", "11111111-1111-1111-1111-111111111111");
+    await svc.writeAccount(join(dir, "acct.json"), "11111111-1111-1111-1111-111111111111");
     assert.equal(await svc.readEmail(), "second@example.test");
     assert.deepEqual(await svc.listAgyPids(), [101, 202]);
   } finally {
@@ -71,12 +71,12 @@ test("WinCredService maps credential write errors accurately", async () => {
     assert.equal(await svc.readEmail({ force: true }), null);
 
     await assert.rejects(
-      () => svc.writeAccount("C:\\temp\\a.json", "11111111-1111-1111-1111-111111111111"),
+      () => svc.writeAccount(join(dir, "a.json"), "11111111-1111-1111-1111-111111111111"),
       (err: WinCredError) => err.code === "UNKNOWN_RESULT",
     );
     status = "incompatible-account";
     await assert.rejects(
-      () => svc.writeAccount("C:\\temp\\a.json", "11111111-1111-1111-1111-111111111111"),
+      () => svc.writeAccount(join(dir, "a.json"), "11111111-1111-1111-1111-111111111111"),
       (err: WinCredError) => err.code === "CONFIGURATION",
     );
   } finally {

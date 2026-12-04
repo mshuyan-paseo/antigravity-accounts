@@ -211,6 +211,7 @@ export async function resolveDefaultNodeExecutable(options?: {
   platform?: NodeJS.Platform;
   execPath?: string;
   whichPaths?: readonly string[];
+  systemNodePaths?: readonly string[];
 }): Promise<string | null> {
   const env = options?.env ?? process.env;
   const platform = options?.platform ?? process.platform;
@@ -238,9 +239,9 @@ export async function resolveDefaultNodeExecutable(options?: {
     }
     for (const rawDir of (env.PATH ?? env.Path ?? "").split(";")) {
       const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
-      if (dir) candidates.push(win32.join(dir, "node.exe"));
+      if (dir) candidates.push(join(dir, "node.exe"));
     }
-    candidates.push(win32.join(env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe"));
+    candidates.push(join(env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe"));
 
     for (const cand of [...new Set(candidates)]) {
       if (!win32.isAbsolute(cand) || !/[\\/]node\.exe$/i.test(cand)) continue;
@@ -278,8 +279,7 @@ export async function resolveDefaultNodeExecutable(options?: {
       if (dir) candidates.push(posix.join(dir, "node"));
     }
   }
-  candidates.push("/usr/local/bin/node");
-  candidates.push("/usr/bin/node");
+  candidates.push(...(options?.systemNodePaths ?? ["/usr/local/bin/node", "/usr/bin/node"]));
 
   for (const cand of [...new Set(candidates)]) {
     if (!posix.isAbsolute(cand) || !/\/node$/.test(cand)) continue;
@@ -313,6 +313,7 @@ export class PaseoLocalClient {
   readonly #execPath: string;
   readonly #env: NodeJS.ProcessEnv;
   readonly #whichNodePaths?: readonly string[];
+  readonly #systemNodePaths?: readonly string[];
   #client: DaemonHostClient | null = null;
   #connecting: Promise<DaemonHostClient> | null = null;
   #preparingBridge: Promise<string> | null = null;
@@ -323,11 +324,13 @@ export class PaseoLocalClient {
     execPath?: string;
     env?: NodeJS.ProcessEnv;
     whichNodePaths?: readonly string[];
+    systemNodePaths?: readonly string[];
   } = {}) {
     this.#platform = options.platform ?? process.platform;
     this.#execPath = options.execPath ?? process.execPath;
     this.#env = options.env ?? process.env;
     this.#whichNodePaths = options.whichNodePaths;
+    this.#systemNodePaths = options.systemNodePaths;
   }
 
   async connect(): Promise<DaemonHostClient> {
@@ -492,6 +495,7 @@ export class PaseoLocalClient {
       platform,
       execPath: this.#execPath,
       whichPaths: this.#whichNodePaths,
+      systemNodePaths: this.#systemNodePaths,
     });
     if (!nodeExe) throw new Error("无法找到本机 node 可执行文件。");
     await Promise.all([access(nodeExe), access(resolvedExe)]);
