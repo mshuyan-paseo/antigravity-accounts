@@ -1,8 +1,9 @@
+import { makeUnavailable, type AccountUnavailability } from "../shared/account-health.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Account, QuotaMonitorView, QuotaRefreshView, RefreshReadingView } from "../shared/contracts.ts";
 import { awaitWithAbort } from "./await-with-abort.ts";
-import { BackendError, type BackendAccount, type BackendQuota } from "./managed-backend.ts";
+import { backendAccountUnavailability, BackendError, type BackendAccount, type BackendQuota } from "./managed-backend.ts";
 
 export type CanonicalGroupId = "gemini" | "claude-gpt" | string;
 
@@ -34,9 +35,12 @@ export interface StandbySample {
   email: string;
   source: "live" | "cache" | "skipped";
   skipReason?: string;
+  unavailability?: AccountUnavailability;
   quota?: NormalizedAccountQuota;
 }
 
+const PROBE_COOLDOWN_MS = 15 * 60_000;
+const PROBE_TIMEOUT_MS = 15_000;
 export const STANDBY_CACHE_MAX_AGE_MS = 15 * 60_000;
 export const ACTIVE_FRESH_MAX_AGE_MS = 3 * 60_000;
 const REFRESH_CONCURRENCY = 7;
@@ -110,6 +114,7 @@ export function normalizeQuota(quota: BackendQuota, observedAtFallback: number):
       if (bucket.disabled) continue;
       const win = bucket.window.trim().toLowerCase();
       const observedAt = bucket.observedAt ?? (quota.lastUpdated ? quota.lastUpdated * 1000 : observedAtFallback);
+      if ((win !== "5h" && win !== "weekly") || !Number.isFinite(bucket.remainingFraction)) continue;
       maxObserved = Math.max(maxObserved, observedAt);
       const reading: WindowReading = {
         remaining: Number.isFinite(bucket.remainingFraction) ? Math.min(1, Math.max(0, bucket.remainingFraction)) : null,
@@ -122,7 +127,7 @@ export function normalizeQuota(quota: BackendQuota, observedAtFallback: number):
     return { groupId, name: group.name, w5h, weekly };
   });
 
-  const fetchedAt = maxObserved > 0 ? maxObserved : (quota.lastUpdated ? quota.lastUpdated * 1000 : observedAtFallback);
+  const fetchedAt = maxObserved;
   return {
     fetchedAt,
     tier: quota.subscriptionTier,
@@ -138,7 +143,7 @@ export interface QuotaReadEvent {
   account: string;
   source: "manual" | "scheduled" | "election" | "direct";
   attempt: number;
-  pass?: "initial" | "recovery";
+  pass?: "initial" | "recovery" | "diagnostic";
   durationMs: number;
   result: "ok" | "empty" | "restricted" | "forbidden" | "failed" | "skipped";
   reason?: string;
@@ -153,6 +158,8 @@ function maskedAccount(email: string | undefined): string {
 export interface BackendLike {
   listAccounts(timeoutMs?: number, signal?: AbortSignal): Promise<BackendAccount[]>;
   fetchQuota(accountId: string, timeoutMs?: number, signal?: AbortSignal): Promise<BackendQuota>;
+  probeAccount?(accountId: string, timeoutMs?: number, signal?: AbortSignal): Promise<AccountUnavailability | undefined>;
+  clearAccountForbidden?(accountId: string, timeoutMs?: number, signal?: AbortSignal): Promise<void>;
 }
 
 /**
@@ -167,6 +174,8 @@ export class QuotaStore {
   readonly #refreshBudgetMs: number;
   #accounts: BackendAccount[] = [];
   #liveQuotas = new Map<string, NormalizedAccountQuota>();
+  #observedHealth = new Map<string, AccountUnavailability>();
+  #lastProbeAt = new Map<string, number>();
   #inFlight = new Map<string, Promise<NormalizedAccountQuota>>();
   #refreshView: QuotaRefreshView | undefined;
   #refreshPromise: Promise<void> | undefined;
@@ -229,13 +238,35 @@ export class QuotaStore {
     return stored ? normalizeQuota(stored, this.#now()) : undefined;
   }
 
-  invalidateAccount(accountId: string): void {
-    this.#liveQuotas.delete(accountId);
+  getUnavailability(accountId: string): AccountUnavailability | undefined {
+    const backend = backendAccountUnavailability(this.getAccount(accountId));
+    const observed = this.#observedHealth.get(accountId);
+    if (backend?.kind === observed?.kind && backend && observed) {
+      return { ...observed, ...backend };
+    }
+    return backend?.kind === "restricted" && observed && observed.kind !== "empty-quota"
+      ? observed : backend ?? observed;
   }
 
-  async syncAccounts(timeoutMs?: number): Promise<readonly BackendAccount[]> {
-    const controller = timeoutMs === undefined ? undefined : new AbortController();
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  #rememberHealth(accountId: string, next: AccountUnavailability): void {
+    const old = this.#observedHealth.get(accountId);
+    if (old && ["validation-required", "needs-auth", "banned"].includes(old.kind) &&
+        (next.kind === "empty-quota" || next.kind === "restricted")) return;
+    this.#observedHealth.set(accountId, old?.kind === next.kind ? { ...old, ...next } : next);
+  }
+
+  invalidateAccount(accountId: string): void {
+    this.#liveQuotas.delete(accountId);
+    this.#observedHealth.delete(accountId);
+    this.#lastProbeAt.delete(accountId);
+  }
+
+  async syncAccounts(timeoutMs?: number, outerSignal?: AbortSignal): Promise<readonly BackendAccount[]> {
+    const controller = timeoutMs !== undefined || outerSignal ? new AbortController() : undefined;
+    const abort = () => controller?.abort();
+    if (outerSignal?.aborted) abort();
+    else outerSignal?.addEventListener("abort", abort, { once: true });
+    const timer = timeoutMs === undefined ? undefined : setTimeout(abort, timeoutMs);
     try {
       const signal = controller?.signal;
       const list = await awaitWithAbort(this.#backend.listAccounts(timeoutMs, signal), signal,
@@ -243,28 +274,30 @@ export class QuotaStore {
       this.#accounts = list;
       this.#lastSyncError = "";
       const validIds = new Set(list.map((a) => a.id));
-      for (const id of this.#liveQuotas.keys()) {
-        if (!validIds.has(id)) this.#liveQuotas.delete(id);
+      for (const id of new Set([...this.#liveQuotas.keys(), ...this.#observedHealth.keys(), ...this.#lastProbeAt.keys()])) {
+        if (!validIds.has(id)) this.invalidateAccount(id);
       }
       for (const acct of list) {
-        if (acct.disabled) {
-          this.#liveQuotas.delete(acct.id);
-          continue;
-        }
-        if (acct.quota) {
-          const parsed = normalizeQuota(acct.quota, this.#now());
-          const prev = this.#liveQuotas.get(acct.id);
-          const wouldClobber = hasQuotaReadings(prev) && !hasQuotaReadings(parsed) && !parsed.forbidden && !parsed.restricted;
-          if (!wouldClobber && (!prev || parsed.fetchedAt > prev.fetchedAt)) {
-            this.#liveQuotas.set(acct.id, parsed);
-          }
+        if (!acct.quota || backendAccountUnavailability(acct)) continue;
+        const parsed = normalizeQuota(acct.quota, this.#now());
+        const prev = this.#liveQuotas.get(acct.id);
+        if (hasQuotaReadings(parsed) && (!prev || parsed.fetchedAt > prev.fetchedAt)) {
+          this.#liveQuotas.set(acct.id, parsed);
         }
       }
       return list;
     } catch (error) {
-      this.#lastSyncError = "本机账号管理服务暂不可用，当前显示上次读取状态。";
+      if (!outerSignal?.aborted) this.#lastSyncError = "本机账号管理服务暂不可用，当前显示上次读取状态。";
       throw error;
+    } finally {
+      outerSignal?.removeEventListener("abort", abort);
+      clearTimeout(timer);
     }
+  }
+
+  recheckAccount(accountId: string, startedAt = performance.now()): Promise<void> | undefined {
+    if (this.#refreshPromise || !this.getAccount(accountId)) return undefined;
+    return this.refreshAll("manual", accountId, undefined, startedAt, true);
   }
 
   async fetchAccountQuota(
@@ -276,6 +309,7 @@ export class QuotaStore {
       source?: QuotaReadEvent["source"];
       pass?: QuotaReadEvent["pass"];
       signal?: AbortSignal;
+      deferHealthConfirmation?: boolean;
     } = {},
   ): Promise<NormalizedAccountQuota> {
     const active = this.#inFlight.get(accountId);
@@ -285,7 +319,6 @@ export class QuotaStore {
 
     const maxRetries = options.retries ?? 2;
     const delays = options.retryDelaysMs ?? RETRY_BACKOFF_MS;
-    const prev = this.#liveQuotas.get(accountId);
     const task = (async () => {
       let attempt = 0;
       let normalized: NormalizedAccountQuota;
@@ -301,7 +334,7 @@ export class QuotaStore {
             pass: options.pass,
             durationMs: Math.round(performance.now() - started),
             result,
-            reason: result === "failed" ? backendError?.failureKind ?? backendError?.code ?? "UNEXPECTED" : undefined,
+            reason: result === "failed" ? backendError?.failureKind ?? backendError?.unavailability?.kind ?? backendError?.code ?? "UNEXPECTED" : undefined,
             httpStatus: backendError?.httpStatus,
             transportCode: backendError?.transportCode,
           });
@@ -310,9 +343,18 @@ export class QuotaStore {
           const raw = await awaitWithAbort(this.#backend.fetchQuota(accountId, timeoutMs, options.signal), options.signal, deadlineError);
           const now = this.#now();
           normalized = normalizeQuota(raw, now);
-          if (hasQuotaReadings(prev) && !hasQuotaReadings(normalized) && !normalized.forbidden && !normalized.restricted) {
-            throw new BackendError("INVALID_RESPONSE", { temporary: true, detail: "empty quota groups", failureKind: "EMPTY_QUOTA" });
+          if (normalized.forbidden || normalized.restricted) {
+            const health = raw.forbiddenReason === "VALIDATION_REQUIRED" ? makeUnavailable("validation-required") :
+              raw.forbiddenReason === "BANNED" ? makeUnavailable("banned") :
+                raw.forbiddenReason === "AUTHORIZATION_REQUIRED" ? makeUnavailable("needs-auth") : makeUnavailable("restricted");
+            throw new BackendError("INVALID_RESPONSE", { unavailability: health });
           }
+          if (!hasQuotaReadings(normalized)) {
+            throw new BackendError("INVALID_RESPONSE", { temporary: true, detail: "empty quota groups",
+              failureKind: "EMPTY_QUOTA", unavailability: makeUnavailable("empty-quota") });
+          }
+          const currentLock = backendAccountUnavailability(this.getAccount(accountId));
+          if (currentLock) throw new BackendError("INVALID_RESPONSE", { unavailability: currentLock });
           // Ensure live fetch timestamp reflects when the backend returned it if backend omitted per-bucket observedAt,
           // without masking windows that already crossed their reset boundary as fresh.
           if (normalized.fetchedAt < now - 5_000) {
@@ -333,7 +375,8 @@ export class QuotaStore {
           break;
         } catch (error) {
           emit("failed", error);
-          const retryable = error instanceof BackendError &&
+          if (error instanceof BackendError && error.unavailability) this.#rememberHealth(accountId, error.unavailability);
+          const retryable = error instanceof BackendError && !error.unavailability &&
             (error.code === "TIMEOUT" || error.code === "BUSY" || error.temporary);
           if (!retryable || attempt >= maxRetries) throw error;
           const delayMs = delays[Math.min(attempt, delays.length - 1)] ?? 1_500;
@@ -342,8 +385,11 @@ export class QuotaStore {
         }
       }
       this.#liveQuotas.set(accountId, normalized);
-      this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
-      this.#clearStaleRefreshFailure(accountId, normalized.fetchedAt);
+      if (!options.deferHealthConfirmation) {
+        this.#observedHealth.delete(accountId);
+        this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
+        this.#clearStaleRefreshFailure(accountId, normalized.fetchedAt);
+      }
       return normalized;
     })().finally(() => {
       if (this.#inFlight.get(accountId) === task) this.#inFlight.delete(accountId);
@@ -402,6 +448,7 @@ export class QuotaStore {
     onlyAccountId?: string | readonly string[],
     priorityAccountId?: string,
     startedAt = performance.now(),
+    recheck = false,
   ): Promise<void> | undefined {
     if (this.#refreshPromise) {
       if (origin === "scheduled") return undefined;
@@ -441,8 +488,9 @@ export class QuotaStore {
     };
 
     const mapFailureReason = (error: unknown): RefreshReadingView["reason"] => {
-      const code = error instanceof BackendError ? error.code : undefined;
-      return code === "TIMEOUT" ? "timeout" : code === "AUTHENTICATION" ? "needs-auth" : "read-failed";
+      const e = error instanceof BackendError ? error : undefined;
+      return e?.unavailability?.kind ?? (e?.httpStatus === 429 || e?.failureKind === "RATE_LIMITED" ? "rate-limited" : e?.code === "TIMEOUT" ? "timeout" :
+        e?.code === "AUTHENTICATION" && !e.httpStatus ? "needs-auth" : e?.temporary ? "temporary-network" : "read-failed");
     };
 
     const deadline = startedAt + this.#refreshBudgetMs;
@@ -463,45 +511,71 @@ export class QuotaStore {
 
       const retryQueue: { acct: BackendAccount; index: number }[] = [];
       const transientFailures = new Set<string>();
+      const diagnose = new Map<number, { id: string; reason: RefreshReadingView["reason"]; probe: boolean }>();
+      const remainingMs = () => Math.max(0, Math.floor(deadline - performance.now()));
       const tryAccount = async (acct: BackendAccount, index: number, pass: "initial" | "recovery") => {
-        const remaining = Math.floor(deadline - performance.now());
-        if (remaining <= 0 || signal.aborted) {
+        const remaining = remainingMs();
+        if (!remaining || signal.aborted) {
           updateRow(index, { status: "failed", reason: "timeout" });
           this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass, attempt: 0, durationMs: 0, result: "skipped", reason: "DEADLINE" });
           transientFailures.add(acct.id);
           return;
         }
+        const current = this.getAccount(acct.id) ?? acct;
+        let lock = backendAccountUnavailability(current);
+        if (pass === "initial" && recheck && !current.disabled && !current.banned &&
+            (current.validationBlocked || current.quota?.forbidden) && this.#backend.clearAccountForbidden) {
+          if (lock) this.#rememberHealth(acct.id, lock);
+          updateRow(index, { status: "checking" });
+          try {
+            await this.#backend.clearAccountForbidden(current.id, Math.min(remaining, PROBE_TIMEOUT_MS), signal);
+            await this.syncAccounts(Math.min(remainingMs(), REFRESH_ACCOUNT_SYNC_TIMEOUT_MS), signal);
+            lock = backendAccountUnavailability(this.getAccount(acct.id));
+          } catch {
+            // A failed or uncertain clear is not proof that the account recovered.
+            await this.syncAccounts(Math.min(remainingMs(), REFRESH_ACCOUNT_SYNC_TIMEOUT_MS), signal).catch(() => undefined);
+            lock = backendAccountUnavailability(this.getAccount(acct.id)) ?? lock;
+          }
+        }
+        if (lock) {
+          if ((lock.kind === "validation-required" && !lock.actionUrl) ||
+              (lock.kind === "restricted" && !current.proxyDisabled)) {
+            diagnose.set(index, { id: acct.id, reason: lock.kind, probe: true });
+          }
+          updateRow(index, { status: "failed", reason: lock.kind });
+          this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass, attempt: 0, durationMs: 0, result: "skipped", reason: lock.kind });
+          return;
+        }
         updateRow(index, { status: "checking" });
         try {
-          const quota = await this.fetchAccountQuota(acct.id, Math.min(REFRESH_FETCH_TIMEOUT_MS, remaining), {
-            retries: 0, source: origin, pass, signal,
+          const quota = await this.fetchAccountQuota(acct.id, Math.min(REFRESH_FETCH_TIMEOUT_MS, remainingMs()), {
+            retries: 0, source: origin, pass, signal, deferHealthConfirmation: recheck,
           });
+          if (recheck) {
+            await this.syncAccounts(Math.min(remainingMs(), REFRESH_ACCOUNT_SYNC_TIMEOUT_MS), signal);
+            const remainingLock = backendAccountUnavailability(this.getAccount(acct.id));
+            if (remainingLock) throw new BackendError("INVALID_RESPONSE", { unavailability: remainingLock });
+            this.#observedHealth.delete(acct.id);
+          }
           updateRow(index, { status: "updated", fetchedAt: new Date(quota.fetchedAt).toISOString() });
         } catch (error) {
           const reason = mapFailureReason(error);
-          const transient = error instanceof BackendError && (error.temporary || error.code === "BUSY");
-          // Empty quota did not recover across the Windows benchmark; stay eligible for later scheduled recovery.
-          // Also do not immediately amplify an explicit rate limit.
-          const defer = error instanceof BackendError && (error.failureKind === "EMPTY_QUOTA" || error.httpStatus === 429);
-          if (pass === "initial" && transient && !defer && !signal.aborted) {
+          const transient = error instanceof BackendError && !error.unavailability && (error.temporary || error.code === "BUSY");
+          if (pass === "initial" && transient && reason !== "rate-limited" && !signal.aborted) {
             retryQueue.push({ acct, index });
             updateRow(index, { status: "waiting" });
           } else {
             if (transient) transientFailures.add(acct.id);
+            const probe = error instanceof BackendError && Boolean(error.unavailability) &&
+              (reason === "empty-quota" || reason === "restricted" || reason === "needs-auth" ||
+                (reason === "validation-required" && !error.unavailability?.actionUrl));
+            diagnose.set(index, { id: acct.id, reason, probe });
             updateRow(index, { status: "failed", reason });
           }
         }
       };
 
-      await this.#runConcurrent(targets, REFRESH_CONCURRENCY, async (acct, index) => {
-        if (acct.disabled) {
-          this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass: "initial", attempt: 0, durationMs: 0, result: "skipped", reason: "needs-auth" });
-          updateRow(index, { status: "failed", reason: "needs-auth" });
-          return;
-        }
-        await tryAccount(acct, index, "initial");
-      }, REFRESH_STAGGER_MS, signal);
-
+      await this.#runConcurrent(targets, REFRESH_CONCURRENCY, (acct, index) => tryAccount(acct, index, "initial"), REFRESH_STAGGER_MS, signal);
       if (retryQueue.length > 0) {
         retryQueue.sort((a, b) => a.index - b.index);
         if (!signal.aborted) {
@@ -511,6 +585,58 @@ export class QuotaStore {
         }
         await this.#runConcurrent(retryQueue, REFRESH_CONCURRENCY,
           ({ acct, index }) => tryAccount(acct, index, "recovery"));
+      }
+
+      // A single account-list read per failed batch captures backend mutations without extra requests for healthy batches.
+      if (diagnose.size > 0 && !signal.aborted && remainingMs() > 0) {
+        const sync = () => this.syncAccounts(Math.min(REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, remainingMs()), signal).catch(() => undefined);
+        await sync();
+        let probed = false;
+        await this.#runConcurrent([...diagnose.values()], REFRESH_CONCURRENCY, async ({ id, probe }) => {
+          if (!probe || !this.#backend.probeAccount || signal.aborted || remainingMs() <= REFRESH_ACCOUNT_SYNC_TIMEOUT_MS) return;
+          const acct = this.getAccount(id);
+          const known = this.getUnavailability(id);
+          if (!acct || acct.banned || acct.disabled || (!recheck && known?.kind === "validation-required" && known.actionUrl)) return;
+          const now = this.#now();
+          if (!recheck && now - (this.#lastProbeAt.get(id) ?? -Infinity) < PROBE_COOLDOWN_MS) return;
+          this.#lastProbeAt.set(id, now);
+          probed = true;
+          const limit = Math.min(PROBE_TIMEOUT_MS, remainingMs() - REFRESH_ACCOUNT_SYNC_TIMEOUT_MS);
+          const began = performance.now();
+          let probeHealth: AccountUnavailability | undefined;
+          let probeFailed = false;
+          const controller = new AbortController();
+          const cancel = () => controller.abort();
+          signal.addEventListener("abort", cancel, { once: true });
+          const timer = setTimeout(cancel, limit);
+          try {
+            probeHealth = await awaitWithAbort(this.#backend.probeAccount(id, limit, controller.signal), controller.signal,
+              new BackendError("TIMEOUT", { temporary: true }));
+            if (probeHealth) this.#rememberHealth(id, probeHealth);
+          } catch (error) {
+            probeFailed = true;
+            if (error instanceof BackendError && error.unavailability) {
+              probeHealth = error.unavailability;
+              this.#rememberHealth(id, probeHealth);
+            }
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", cancel);
+            this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass: "diagnostic", attempt: 1,
+              durationMs: Math.round(performance.now() - began), result: probeHealth || probeFailed ? "failed" : "empty",
+              reason: probeHealth?.kind ?? (controller.signal.aborted ? "TIMEOUT" : probeFailed ? "PROBE_FAILED" : "PROBE_INCONCLUSIVE") });
+          }
+        });
+        if (probed && !signal.aborted && remainingMs() > 0) await sync();
+        for (const [index, item] of diagnose) {
+          const health = this.getUnavailability(item.id);
+          if (health) {
+            transientFailures.delete(item.id);
+            if (item.reason !== "rate-limited" && item.reason !== "timeout" && item.reason !== "temporary-network") {
+              updateRow(index, { status: "failed", reason: health.kind });
+            }
+          }
+        }
       }
 
       if (targetIds) {
@@ -527,12 +653,16 @@ export class QuotaStore {
       }
 
       if (!this.#refreshView) return;
-      const rows = this.#refreshView.accounts ?? [];
+      const rows = (this.#refreshView.accounts ?? []).map((row) => {
+        const unavailable = row.status === "updated" ? this.getUnavailability(row.accountId) : undefined;
+        return unavailable ? { accountId: row.accountId, status: "failed" as const, reason: unavailable.kind } : row;
+      });
       const updated = rows.filter((r) => r.status === "updated").length;
       const failed = rows.filter((r) => r.status === "failed").length;
       this.#lastRefreshAllAt = this.#now();
       this.#refreshView = {
         ...this.#refreshView,
+        accounts: rows,
         status: updated > 0 ? (failed > 0 ? "partial" : "complete") : "failed",
         finishedAt: this.#now(),
       };
@@ -563,20 +693,27 @@ export class QuotaStore {
         samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "excluded-target-failed" };
         return;
       }
-      if (acct.disabled) {
-        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "account-not-ready" };
+      const excluded = this.getUnavailability(acct.id);
+      if (excluded) {
+        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: excluded.kind, unavailability: excluded };
         return;
       }
       try {
         const quota = await this.fetchAccountQuota(acct.id, timeoutMs, { retries: 1, retryDelaysMs: [1_000], source: "election" });
-        if (quota.forbidden || quota.restricted) {
-          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "account-not-ready" };
+        const unavailable = this.getUnavailability(acct.id);
+        if (unavailable || quota.forbidden || quota.restricted) {
+          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: unavailable?.kind ?? "restricted", unavailability: unavailable };
           return;
         }
         samples[index] = { accountId: acct.id, email: acct.email, source: "live", quota };
       } catch (error) {
         const code = error instanceof BackendError ? error.code : undefined;
         const transient = error instanceof BackendError ? (code === "TIMEOUT" || error.temporary) : false;
+        const unavailable = this.getUnavailability(acct.id);
+        if (unavailable) {
+          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: unavailable.kind, unavailability: unavailable };
+          return;
+        }
         const cached = transient ? this.getQuota(acct.id) : undefined;
         if (cached && !cached.forbidden && !cached.restricted && now - cached.fetchedAt <= STANDBY_CACHE_MAX_AGE_MS) {
           samples[index] = { accountId: acct.id, email: acct.email, source: "cache", quota: cached };
@@ -591,13 +728,15 @@ export class QuotaStore {
   toUiAccounts(): Account[] {
     return this.#accounts.map((acct) => {
       const norm = this.getQuota(acct.id);
+      const unavailability = this.getUnavailability(acct.id);
       return {
         id: acct.id,
         email: acct.email,
         label: acct.name ?? undefined,
         subscriptionTier: norm?.tier ?? acct.quota?.subscriptionTier ?? undefined,
-        needsAuth: acct.disabled,
-        quota: norm
+        needsAuth: Boolean(unavailability && ["needs-auth", "validation-required", "banned"].includes(unavailability.kind)),
+        ...(unavailability ? { unavailability } : {}),
+        quota: norm && hasQuotaReadings(norm)
           ? {
               fetchedAt: new Date(norm.fetchedAt).toISOString(),
               windows: norm.groups.flatMap((g) => {
@@ -626,9 +765,11 @@ export class QuotaStore {
 
   buildActiveMonitorView(activeEmail: string | null): QuotaMonitorView {
     const active = this.findAccountByEmail(activeEmail);
-    if (!active || active.disabled) return { status: "idle", groups: [] };
+    if (!active) return { status: "idle", groups: [] };
+    const unavailability = this.getUnavailability(active.id);
+    if (unavailability) return { status: "unavailable", accountId: active.id, groups: [], reason: unavailability.kind };
     const norm = this.getQuota(active.id);
-    if (!norm) return { status: "unavailable", accountId: active.id, groups: [], reason: "no-quota" };
+    if (!norm || !hasQuotaReadings(norm)) return { status: "unavailable", accountId: active.id, groups: [], reason: "no-quota" };
     const now = this.#now();
     if (now - norm.fetchedAt > ACTIVE_FRESH_MAX_AGE_MS) {
       return {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, resolveDefaultAgyExecutable, resolveDefaultNodeExecutable, type HostApi } from "../server/paseo-client.ts";
+import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultAgyExecutable, resolveDefaultNodeExecutable, type HostApi } from "../server/paseo-client.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 import { AGY_BRIDGE } from "../server/runtime-assets.generated.ts";
 
@@ -431,4 +431,14 @@ test("managed session reload re-stages the bridge before the host starts it", as
     else process.env.PASEO_HOME = prevHome;
     await rm(fakeHome, { recursive: true, force: true });
   }
+});
+
+test("daemon.listen selects the first valid loopback and never a remote or invalid port", () => {
+  assert.equal(selectLoopbackDaemonAddress("127.0.0.1:6767"), "127.0.0.1:6767");
+  assert.equal(selectLoopbackDaemonAddress("127.0.0.1:6767, 127.0.0.1:6768"), "127.0.0.1:6767");
+  assert.equal(selectLoopbackDaemonAddress("0.0.0.0:6767, localhost:6768, [::1]:6769"), "localhost:6768");
+  assert.equal(selectLoopbackDaemonAddress(" [::1]:65535 , 127.0.0.1:6768 "), "[::1]:65535");
+  assert.equal(selectLoopbackDaemonAddress("127.0.0.1:0, 127.0.0.1:65536, 127.0.0.1:1"), "127.0.0.1:1");
+  assert.equal(selectLoopbackDaemonAddress("0.0.0.0:6767, 192.0.2.1:6768, localhost.invalid:6769"), undefined);
+  assert.equal(selectLoopbackDaemonAddress("https://127.0.0.1:6767, [::1]:0"), undefined);
 });

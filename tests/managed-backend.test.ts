@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { isLoopbackPortAvailable, pickLoopbackPort } from "../server/bootstrap-tools.ts";
-import { ManagedBackend, managedToolsPaths } from "../server/managed-backend.ts";
+import { BackendError, backendAccountUnavailability, ManagedBackend, managedToolsPaths } from "../server/managed-backend.ts";
 
 async function seedManagedDeployment(
   pluginDataDir: string,
@@ -404,5 +404,95 @@ test("ManagedBackend starts a Linux-named deployment via injected spawn and keep
     await backend.dispose();
     await fake.cleanup();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("5.0.4 probe, clear and health errors stay scoped and redact bodies", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "backend-health-contract-"));
+  const port = await pickLoopbackPort();
+  await seedManagedDeployment(dir, port);
+  const id = "11111111-1111-4111-8111-111111111111";
+  const url = "https://accounts.google.com/account-verification";
+  const raw = {
+    id, email: "owner@example.test", name: null, disabled: false, disabled_reason: null,
+    disabled_at: null, proxy_disabled: true, proxy_disabled_reason: "VALIDATION_REQUIRED",
+    validation_blocked: true, validation_blocked_reason: "VALIDATION_REQUIRED owner@example.test",
+    validation_blocked_until: 1_800_000_000, validation_url: url,
+    banned: false, ban_appeal_url: "https://support.google.com/accounts",
+    quota: { is_forbidden: true, forbidden_reason: "VALIDATION_REQUIRED owner@example.test", quota_groups: null, models: [] },
+  };
+  let mode = "account_401";
+  let clears = 0;
+  let probes = 0;
+  const backend = new ManagedBackend(dir, {
+    adoptExisting: true, autoProvision: false,
+    fetch: async (input, opts) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/accounts") return Response.json({ accounts: [raw] });
+      if (path === "/api/proxy/test-model") {
+        probes++;
+        assert.equal(opts?.method, "POST");
+        assert.deepEqual(JSON.parse(String(opts?.body)), { model: "gemini-3.8-flash-low", targetAccountId: id });
+        return Response.json({
+          success: false, account_id: mode === "wrong_account" ? "another" : id, status: 403,
+          error: JSON.stringify({ error: { details: [{ reason: "VALIDATION_REQUIRED", metadata: { validation_url: url } }] } }),
+        });
+      }
+      if (path === "/api/accounts/" + id + "/clear-forbidden") {
+        assert.equal(opts?.method, "POST");
+        assert.equal(opts?.body, undefined);
+        clears++;
+        return clears === 1 ? new Response(null,{status:200})
+          : Response.json({error:"Account has no active 403 or validation lock to clear"},{status:400});
+      }
+      assert.equal(path, "/api/accounts/" + id + "/quota");
+      if (mode === "host_401") return new Response(null,{status:401});
+      if (mode === "rate") return Response.json({ error: "VALIDATION_REQUIRED" },{status:429});
+      if (mode === "rate_403") return Response.json({error:"RESOURCE_EXHAUSTED"},{status:403});
+      if (mode === "oversize") return new Response("x".repeat(8192) + " VALIDATION_REQUIRED " + url,{status:403});
+      if (mode === "negative_ban") return Response.json({ error: "Forbidden", banned:false },{status:403});
+      return Response.json({ error: "invalid_grant owner@example.test opaque-example-value" }, {status:401});
+    },
+    spawnProcess() { throw new Error("test fixture must not spawn"); },
+  });
+  try {
+    const account = (await backend.listAccounts())[0]!;
+    assert.equal(account.disabled, false);
+    assert.equal(account.validationBlocked, true);
+    assert.equal(account.validationBlockedUntil, 1_800_000_000_000);
+    assert.equal(account.validationUrl, url);
+    assert.equal(account.proxyDisabled, true);
+    assert.equal(account.proxyDisabledReason, "VALIDATION_REQUIRED");
+    assert.equal(account.quota?.automationRestricted, true);
+    assert.equal(account.quota?.forbiddenReason, "VALIDATION_REQUIRED");
+    assert.equal(backendAccountUnavailability(account)?.kind, "validation-required");
+    const probe = await backend.probeAccount(id);
+    assert.equal(probe?.kind, "validation-required");
+    assert.equal(probe?.actionUrl, url);
+    assert.equal(probes,1);
+    await backend.clearAccountForbidden(id);
+    await backend.clearAccountForbidden(id);
+    assert.equal(clears,2);
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.unavailability?.kind === "needs-auth" && !/example\.test|opaque-example-value/.test(e.message));
+    mode = "host_401";
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.httpStatus === 401 && e.unavailability === undefined);
+    mode = "rate";
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.httpStatus === 429 && e.temporary && e.unavailability === undefined);
+    mode = "rate_403";
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.httpStatus === 403 && e.temporary && e.failureKind === "RATE_LIMITED" && e.unavailability === undefined);
+    mode = "oversize";
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.unavailability?.kind === "restricted" && e.unavailability.actionUrl === undefined);
+    mode = "negative_ban";
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) => e.unavailability?.kind === "restricted");
+    mode = "wrong_account";
+    await assert.rejects(backend.probeAccount(id), (e: BackendError) => e.code === "INVALID_RESPONSE");
+  } finally {
+    await backend.dispose();
+    await rm(dir,{recursive:true,force:true});
   }
 });

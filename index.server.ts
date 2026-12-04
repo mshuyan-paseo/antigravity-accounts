@@ -192,7 +192,8 @@ export default function contribute(server: PluginServerContext) {
     quotaStore.accounts()
       .filter((a) => a.id !== excludeAccountId)
       .map((a): StandbySample => {
-        if (a.disabled) return { accountId: a.id, email: a.email, source: "skipped", skipReason: "account-not-ready" };
+        const unavailability = quotaStore.getUnavailability(a.id);
+        if (unavailability) return { accountId: a.id, email: a.email, source: "skipped", skipReason: unavailability.kind, unavailability };
         const quota = quotaStore.getQuota(a.id);
         if (!quota) return { accountId: a.id, email: a.email, source: "skipped", skipReason: "no-quota" };
         if (quota.forbidden || quota.restricted) return { accountId: a.id, email: a.email, source: "skipped", skipReason: "account-not-ready" };
@@ -300,11 +301,12 @@ export default function contribute(server: PluginServerContext) {
     requiredGroups?: readonly string[],
     options?: { softSwitch?: boolean },
   ): Promise<boolean> {
+    if (quotaStore.getUnavailability(accountId)) return false;
     const cached = quotaStore.getQuota(accountId);
     const q = cached && Date.now() - cached.fetchedAt <= 60_000
       ? cached
       : await quotaStore.fetchAccountQuota(accountId, TARGET_FRESH_FETCH_TIMEOUT_MS, { retries: 1, retryDelaysMs: [1_000] }).catch(() => cached);
-    if (!q || q.forbidden || q.restricted) return false;
+    if (!q || q.forbidden || q.restricted || quotaStore.getUnavailability(accountId)) return false;
     const now = Date.now();
     const groupsToCheck = requiredGroups?.length ? requiredGroups : q.groups.map((g) => g.groupId);
     const min5h = options?.softSwitch ? IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H : 0;
@@ -340,7 +342,7 @@ export default function contribute(server: PluginServerContext) {
     sendResumeMessage: (agentId, messageId, text) => paseoClient.sendResumeMessage(agentId, messageId, text),
     getAccountByEmail: (email) => {
       const acct = quotaStore.findAccountByEmail(email);
-      return acct ? { id: acct.id, email: acct.email, needsAuth: acct.disabled } : undefined;
+      return acct ? { id: acct.id, email: acct.email, needsAuth: Boolean(quotaStore.getUnavailability(acct.id)) } : undefined;
     },
     fetchFreshQuota: (accountId) => quotaStore.fetchAccountQuota(accountId, 45_000),
     getCachedQuota: (accountId) => quotaStore.getQuota(accountId),
@@ -432,7 +434,7 @@ export default function contribute(server: PluginServerContext) {
       await recordElectionAudit(decision, excludeBaseId, priorAuditQuota, "target-fallback", excludedAccountIds);
       if (decision.action !== "switch" || !decision.targetAccountId) return null;
       const target = quotaStore.getAccount(decision.targetAccountId);
-      if (!target || target.disabled) return null;
+      if (!target || quotaStore.getUnavailability(target.id)) return null;
       return {
         accountId: target.id,
         email: target.email,
@@ -474,7 +476,7 @@ export default function contribute(server: PluginServerContext) {
         wakeTick();
       } else if (stateStore.current.autoSwitchEnabled && !exclusive && !authorization && !engine.inFlight) {
         const activeAcct = quotaStore.findAccountByEmail(activeEmail);
-        if (activeAcct && !activeAcct.disabled) {
+        if (activeAcct && !quotaStore.getUnavailability(activeAcct.id)) {
           const q = quotaStore.getQuota(activeAcct.id);
           const now = Date.now();
           const needsPostTurnCheck = !q ||
@@ -612,7 +614,7 @@ export default function contribute(server: PluginServerContext) {
         }
         const shouldMonitorActive = stateStore.current.autoSwitchEnabled || liveSessions.length > 0 || hasActiveResumes;
 
-        if (runtimeManaged && activeAccount && !activeAccount.disabled && (shouldMonitorActive || forceActivePoll)) {
+        if (runtimeManaged && activeAccount && !quotaStore.getUnavailability(activeAccount.id) && (shouldMonitorActive || forceActivePoll)) {
           const lowPressureRunning =
             lastDecision?.pressure === "low" &&
             lastDecisionAccountId === activeAccount.id &&
@@ -696,7 +698,7 @@ export default function contribute(server: PluginServerContext) {
               }
               if (decision?.action === "switch" && decision.targetAccountId) {
                 const target = quotaStore.getAccount(decision.targetAccountId);
-                if (target && !target.disabled) {
+                if (target && !quotaStore.getUnavailability(target.id)) {
                   const isSoftSwitch = decision.switchMode === "idle-soft";
                   let softAbortBeforeLock = false;
                   if (isSoftSwitch) {
@@ -735,7 +737,7 @@ export default function contribute(server: PluginServerContext) {
                       stateStore.current.autoSwitchEnabled &&
                       (!engine.transaction || ["ready", "canceled"].includes(engine.transaction.phase)) &&
                       latestActiveAccount?.id === activeAccount.id &&
-                      Boolean(latestTarget && !latestTarget.disabled);
+                      Boolean(latestTarget && !quotaStore.getUnavailability(latestTarget.id));
 
                     if (canCommitAutoSwitch) {
                       const priorActiveQuota = quotaStore.getQuota(activeAccount.id);
@@ -983,6 +985,8 @@ export default function contribute(server: PluginServerContext) {
     const liveModels = demandLiveSessions.filter((s) => s.modelId).map((s) => s.modelId!);
     const liveSessionsCount = activeLiveSessions.length;
     const hasPendingResumesForSnapshot = state.pendingResumes.some((r) => r.dispatchState !== "needs-user-check");
+    const eligibleId = (id?: string) =>
+      id && quotaStore.getAccount(id) && !quotaStore.getUnavailability(id) ? id : undefined;
     const decisionForActive =
       lastDecision && activeAccount && lastDecisionAccountId === activeAccount.id && (liveSessionsCount > 0 || hasPendingResumesForSnapshot)
         ? lastDecision
@@ -1000,15 +1004,13 @@ export default function contribute(server: PluginServerContext) {
       : decisionForActive?.action === "switch" ? "recommended"
       : "watching";
 
-    const previewStandby = activeAccount && !(tx?.auto && engine.inFlight) && !decisionForActive?.standbyAccountId
+    const previewStandby = activeAccount && !(tx?.auto && engine.inFlight) && !eligibleId(decisionForActive?.standbyAccountId)
       ? previewStandbyCandidate({
           now: Date.now(),
           currentAccountId: activeAccount.id,
           currentQuota: quotaStore.getQuota(activeAccount.id),
           requiredModelIds: liveModels,
-          candidates: quotaStore.accounts()
-            .filter((a) => a.id !== activeAccount.id && !a.disabled)
-            .map((a) => ({ accountId: a.id, email: a.email, source: "cache" as const, quota: quotaStore.getQuota(a.id) })),
+          candidates: cachedStandbySamples(activeAccount.id),
           cooldown: state.cooldown,
           lastUsedAt: state.lastUsedAt,
         })
@@ -1036,8 +1038,8 @@ export default function contribute(server: PluginServerContext) {
           : autoBackingOff
           ? (lastAutoSwitchError || "自动切换暂未完成，稍后将自动重试。")
           : decisionForActive?.reasonText,
-        recommendedAccountId: tx?.auto && engine.inFlight ? tx.accountId : decisionForActive?.targetAccountId,
-        standbyAccountId: decisionForActive?.standbyAccountId ?? previewStandby?.accountId,
+        recommendedAccountId: eligibleId(tx?.auto && engine.inFlight ? tx.accountId : decisionForActive?.targetAccountId),
+        standbyAccountId: eligibleId(decisionForActive?.standbyAccountId) ?? eligibleId(previewStandby?.accountId),
         checkedAt: activeMonitor.checkedAt,
         nextRecoveryAt: decisionForActive?.nextRecoveryAt
           ? new Date(decisionForActive.nextRecoveryAt).toISOString()
@@ -1165,7 +1167,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getSnapshot, async () => {
     await initialized;
     const acct = quotaStore.findAccountByEmail(activeEmail);
-    if (runtimeManaged && acct && !acct.disabled && !exclusive && !authorization && !engine.inFlight) {
+    if (runtimeManaged && acct && !quotaStore.getUnavailability(acct.id) && !exclusive && !authorization && !engine.inFlight) {
       const q = quotaStore.getQuota(acct.id);
       if (!q || Date.now() - q.fetchedAt > ACTIVE_FRESH_MAX_AGE_MS) {
         forceActivePoll = true;
@@ -1270,12 +1272,14 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(control, async (input, context) => {
     await initialized;
-    if (input.action === "refresh") {
+    if (input.action === "refresh" || input.action === "recheck") {
       if (exclusive || authorization || engine.inFlight) throw new Error("请在当前操作完成后刷新额度。");
       const startedAt = performance.now();
       await quotaStore.syncAccounts(REFRESH_ACCOUNT_SYNC_TIMEOUT_MS).catch(() => undefined);
       const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
-      const task = quotaStore.refreshAll("manual", input.accountId, priorityId, startedAt);
+      const task = input.action === "recheck"
+        ? input.accountId && quotaStore.recheckAccount(input.accountId, startedAt)
+        : quotaStore.refreshAll("manual", input.accountId, priorityId, startedAt);
       if (!task) throw new Error("已有刷新操作正在进行。");
       void task.then(notifySubscribers).catch(() => undefined);
       return { snapshot: await buildSnapshot(false) };
@@ -1332,7 +1336,8 @@ export default function contribute(server: PluginServerContext) {
         if (engine.inFlight) throw new Error("请先完成当前切换步骤。");
         await quotaStore.syncAccounts();
         const target = pickAccount();
-        if (target.disabled) throw new Error("请先重新授权该账号。");
+        const blocked = quotaStore.getUnavailability(target.id);
+        if (blocked) throw new Error(blocked.reason);
         clearDecision(true);
         resetAutoSwitchBackoff();
         resetSoftSwitchCooldown();

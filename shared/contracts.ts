@@ -1,3 +1,4 @@
+import { accountUnavailabilityKinds, safeGoogleAccountUrl } from "./account-health.ts";
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
@@ -36,10 +37,19 @@ const quotaAutomationSchema = z.object({
   lastElectionSummary: z.string().optional(),
 });
 
+const unavailabilitySchema = z.object({
+  kind: z.enum(accountUnavailabilityKinds),
+  reason: z.string().max(240),
+  guidance: z.string().max(240).optional(),
+  actionUrl: z.string().max(4096).refine((url) => safeGoogleAccountUrl(url) !== undefined).optional(),
+  blockedUntil: z.number().int().positive().optional(),
+  bannedCode: z.string().max(48).optional(),
+});
+
 const refreshReadingSchema = z.object({
   status: z.enum(["waiting", "checking", "updated", "failed", "skipped"]),
   fetchedAt: z.string().optional(),
-  reason: z.enum(["read-failed", "timeout", "needs-auth", "no-reading", "account-changed", "not-new"]).optional(),
+  reason: z.enum(["read-failed", "timeout", "rate-limited", "temporary-network", ...accountUnavailabilityKinds, "no-reading", "account-changed", "not-new"]).optional(),
 });
 
 const quotaRefreshSchema = z.object({
@@ -58,6 +68,7 @@ export const accountSchema = z.object({
   label: z.string().optional(),
   subscriptionTier: z.string().optional(),
   needsAuth: z.boolean().optional(),
+  unavailability: unavailabilitySchema.optional(),
   quota: quotaSchema.optional(),
 });
 
@@ -89,7 +100,7 @@ export const snapshotSchema = z.object({
 
 const operationSchema = z.object({
   action: z.enum([
-    "refresh", "switch", "cancel", "retry", "authorize",
+    "refresh", "recheck", "switch", "cancel", "retry", "authorize",
     "submit-authorization", "complete-authorization", "cancel-authorization",
     "remove", "activate", "deactivate", "set-auto-switch", "retry-resume",
   ]),

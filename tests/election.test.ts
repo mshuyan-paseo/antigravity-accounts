@@ -604,7 +604,9 @@ test("QuotaStore upgrades active scheduled refresh to manual and fires per-accou
         subscriptionTier: "PRO",
         forbidden: false,
         models: [],
-        groups: [],
+        groups: [{ name: "Gemini Models", buckets: [
+          { id: "gemini-5h", window: "5h", remainingFraction: 0.8, resetTime: new Date(NOW + HOUR).toISOString(), observedAt: NOW },
+        ] }],
       };
     },
   }, { now: () => NOW, onProgress: () => { progressCalls++; } });

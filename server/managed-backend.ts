@@ -1,3 +1,5 @@
+import { makeUnavailable, safeGoogleAccountUrl, type AccountUnavailability } from "../shared/account-health.ts";
+import { diagnoseBackendResponse, normalizedEpoch, safeBackendReason, safeBanCode } from "./account-health.ts";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -43,16 +45,18 @@ export class BackendError extends Error {
   readonly code: BackendErrorCode;
   readonly temporary: boolean;
   readonly httpStatus?: number;
-  readonly failureKind?: "EMPTY_QUOTA";
+  readonly failureKind?: "EMPTY_QUOTA" | "NO_LOCK" | "RATE_LIMITED";
+  readonly unavailability?: AccountUnavailability;
   readonly transportCode?: string;
 
-  constructor(code: BackendErrorCode, options?: { temporary?: boolean; detail?: string; httpStatus?: number; transportCode?: string; failureKind?: "EMPTY_QUOTA" }) {
+  constructor(code: BackendErrorCode, options?: { temporary?: boolean; detail?: string; httpStatus?: number; transportCode?: string; failureKind?: "EMPTY_QUOTA" | "NO_LOCK" | "RATE_LIMITED"; unavailability?: AccountUnavailability }) {
     super(options?.detail ? `Backend error (${code}): ${options.detail}` : `Backend error (${code})`);
     this.name = "BackendError";
     this.code = code;
     this.temporary = options?.temporary === true;
     this.httpStatus = options?.httpStatus;
     this.failureKind = options?.failureKind;
+    this.unavailability = options?.unavailability;
     this.transportCode = options?.transportCode;
   }
 }
@@ -75,6 +79,7 @@ export interface BackendQuota {
   lastUpdated: number | null;
   subscriptionTier: string | null;
   forbidden: boolean;
+  forbiddenReason?: string;
   automationRestricted?: boolean;
   groups: BackendQuotaGroup[];
   models: { name: string; percentage: number; resetTime: string }[];
@@ -85,6 +90,18 @@ export interface BackendAccount {
   email: string;
   name: string | null;
   disabled: boolean;
+  disabledReason?: string;
+  disabledAt?: number;
+  validationBlocked?: boolean;
+  validationBlockedReason?: string;
+  validationBlockedUntil?: number;
+  validationUrl?: string;
+  banned?: boolean;
+  bannedCode?: string;
+  bannedReason?: string;
+  banAppealUrl?: string;
+  proxyDisabled?: boolean;
+  proxyDisabledReason?: string;
   quota: BackendQuota | null;
 }
 
@@ -151,11 +168,13 @@ function parseQuota(value: unknown): BackendQuota {
   const d = asRecord(value);
   const rawGroups = Array.isArray(d.quota_groups) ? d.quota_groups : [];
   const rawModels = Array.isArray(d.models) ? d.models : [];
+  const forbiddenReason = safeBackendReason(d.forbidden_reason, "restricted");
   return {
     lastUpdated: typeof d.last_updated === "number" && Number.isSafeInteger(d.last_updated) ? d.last_updated : null,
     subscriptionTier: asOptStr(d.subscription_tier),
-    forbidden: d.is_forbidden === true,
-    ...(typeof d.forbidden_reason === "string" && d.forbidden_reason.trim() ? { automationRestricted: true } : {}),
+    forbidden: d.is_forbidden === true || d.forbidden === true,
+    ...(forbiddenReason ? { forbiddenReason } : {}),
+    ...(d.automation_restricted === true || d.automationRestricted === true || forbiddenReason ? { automationRestricted: true } : {}),
     groups: rawGroups.map((g) => {
       const grp = asRecord(g);
       const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
@@ -200,9 +219,71 @@ function parseAccount(value: unknown): BackendAccount {
     id,
     email,
     name: asOptStr(d.name),
-    disabled: d.disabled === true || d.banned === true || d.validation_blocked === true,
+    disabled: d.disabled === true,
+    disabledReason: safeBackendReason(d.disabled_reason, "needs-auth"),
+    disabledAt: normalizedEpoch(d.disabled_at),
+    validationBlocked: d.validation_blocked === true,
+    validationBlockedReason: safeBackendReason(d.validation_blocked_reason, "validation-required"),
+    validationBlockedUntil: normalizedEpoch(d.validation_blocked_until),
+    validationUrl: safeGoogleAccountUrl(d.validation_url) ?? diagnoseBackendResponse(typeof d.validation_blocked_reason === "string" ? d.validation_blocked_reason.slice(0, 8192) : "").health?.actionUrl,
+    banned: d.banned === true,
+    bannedCode: safeBanCode(d.banned_code),
+    bannedReason: safeBackendReason(d.banned_reason, "banned"),
+    banAppealUrl: safeGoogleAccountUrl(d.ban_appeal_url),
+    proxyDisabled: d.proxy_disabled === true,
+    proxyDisabledReason: safeBackendReason(d.proxy_disabled_reason, "restricted"),
     quota: d.quota == null ? null : parseQuota(d.quota),
   };
+}
+
+export function backendAccountUnavailability(account?: BackendAccount): AccountUnavailability | undefined {
+  if (!account) return;
+  if (account.banned) return makeUnavailable("banned", { actionUrl: account.banAppealUrl, bannedCode: account.bannedCode });
+  if (account.disabled || account.disabledReason === "AUTHORIZATION_REQUIRED") return makeUnavailable("needs-auth");
+  if (account.validationBlocked || account.validationBlockedReason === "VALIDATION_REQUIRED") {
+    return makeUnavailable("validation-required", { actionUrl: account.validationUrl, blockedUntil: account.validationBlockedUntil });
+  }
+  const reason = account.quota?.forbiddenReason;
+  if (reason === "BANNED") return makeUnavailable("banned", { actionUrl: account.banAppealUrl, bannedCode: account.bannedCode });
+  if (reason === "VALIDATION_REQUIRED") return makeUnavailable("validation-required", { actionUrl: account.validationUrl, blockedUntil: account.validationBlockedUntil });
+  if (reason === "AUTHORIZATION_REQUIRED") return makeUnavailable("needs-auth");
+  if (account.proxyDisabled || account.quota?.forbidden || account.quota?.automationRestricted) return makeUnavailable("restricted");
+}
+
+type BackendRequestOptions = {
+  method: "GET" | "POST" | "DELETE";
+  timeoutMs: number;
+  json?: boolean;
+  mutates?: boolean;
+  signal?: AbortSignal;
+  accountScoped?: boolean;
+  body?: Record<string, unknown>;
+};
+
+const MAX_DIAGNOSTIC_BYTES = 8 * 1024;
+async function readDiagnostic(response: Response, signal: AbortSignal): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let remaining = MAX_DIAGNOSTIC_BYTES;
+  let text = "";
+  const abort = () => { void reader.cancel().catch(() => undefined); };
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  try {
+    while (remaining > 0) {
+      const part = await reader.read();
+      if (part.done) break;
+      const bytes = part.value.subarray(0, remaining);
+      remaining -= bytes.length;
+      text += decoder.decode(bytes, { stream: true });
+    }
+    return text + decoder.decode();
+  } finally {
+    signal.removeEventListener("abort", abort);
+    abort();
+    reader.releaseLock();
+  }
 }
 
 function parseAuthorization(value: unknown): BackendAuthorization {
@@ -461,7 +542,39 @@ export class ManagedBackend {
 
   async fetchQuota(accountId: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<BackendQuota> {
     if (!isAccountId(accountId)) throw new BackendError("INVALID_INPUT");
-    return parseQuota(await this.#request(`/api/accounts/${accountId}/quota`, { method: "GET", timeoutMs, signal }));
+    return parseQuota(await this.#request(`/api/accounts/${accountId}/quota`, { method: "GET", timeoutMs, signal, accountScoped: true }));
+  }
+
+  /** 5.0.4 returns HTTP 200 even where the targeted upstream diagnostic was a 403. */
+  async probeAccount(accountId: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<AccountUnavailability | undefined> {
+    if (!isAccountId(accountId)) throw new BackendError("INVALID_INPUT");
+    const d = asRecord(await this.#request("/api/proxy/test-model", {
+      method: "POST", timeoutMs: Math.min(timeoutMs, 15_000), signal, accountScoped: true,
+      body: { model: "gemini-3.8-flash-low", targetAccountId: accountId },
+    }));
+    if (typeof d.success !== "boolean" || (d.account_id != null && d.account_id !== accountId)) {
+      throw new BackendError("INVALID_RESPONSE");
+    }
+    if (d.success) return;
+    const status = typeof d.status === "number" ? d.status : undefined;
+    const text = [d.error, d.message].filter((v): v is string => typeof v === "string").join("\n");
+    const diagnostic = diagnoseBackendResponse(text.slice(0, MAX_DIAGNOSTIC_BYTES), status);
+    if (diagnostic.health) return diagnostic.health;
+    if (diagnostic.rateLimited) throw new BackendError("UNAVAILABLE", { httpStatus: status, temporary: true, failureKind: "RATE_LIMITED" });
+    if (status === 429 || status === 408 || status === 504 || (status !== undefined && status >= 500)) {
+      throw new BackendError(status === 408 || status === 504 ? "TIMEOUT" : "UNAVAILABLE", { httpStatus: status, temporary: true });
+    }
+  }
+
+  async clearAccountForbidden(accountId: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<void> {
+    if (!isAccountId(accountId)) throw new BackendError("INVALID_INPUT");
+    try {
+      await this.#request("/api/accounts/" + accountId + "/clear-forbidden", {
+        method: "POST", json: false, mutates: true, timeoutMs: Math.min(timeoutMs, 15_000), signal, accountScoped: true,
+      });
+    } catch (error) {
+      if (!(error instanceof BackendError) || error.failureKind !== "NO_LOCK") throw error;
+    }
   }
 
   async beginAuthorization(): Promise<BackendAuthorization> {
@@ -661,7 +774,7 @@ export class ManagedBackend {
     }
   }
 
-  async #request(path: string, opts: { method: "GET" | "POST" | "DELETE"; timeoutMs: number; json?: boolean; mutates?: boolean; signal?: AbortSignal }): Promise<unknown> {
+  async #request(path: string, opts: BackendRequestOptions): Promise<unknown> {
     const deadlineError = new BackendError("TIMEOUT", { temporary: true });
     if (opts.signal?.aborted) throw deadlineError;
     const cfg = await awaitWithAbort(this.ensureReady(), opts.signal, deadlineError);
@@ -671,7 +784,7 @@ export class ManagedBackend {
 
   async #send(
     url: string,
-    opts: { method: "GET" | "POST" | "DELETE"; timeoutMs: number; json?: boolean; mutates?: boolean; signal?: AbortSignal },
+    opts: BackendRequestOptions,
     headers: Record<string, string>,
   ): Promise<unknown> {
     const controller = new AbortController();
@@ -685,7 +798,8 @@ export class ManagedBackend {
       try {
         response = await this.#fetch(url, {
           method: opts.method,
-          headers,
+          headers: opts.body ? { ...headers, "Content-Type": "application/json" } : headers,
+          body: opts.body ? JSON.stringify(opts.body) : undefined,
           redirect: "error",
           signal,
         });
@@ -699,16 +813,27 @@ export class ManagedBackend {
           transportCode,
         });
       }
-      if (!response.ok || opts.json === false) {
-        void response.body?.cancel().catch(() => undefined);
-        if (response.ok) return undefined;
+      if (!response.ok) {
         const httpStatus = response.status;
-        if (httpStatus === 401 || httpStatus === 403) throw new BackendError("AUTHENTICATION", { httpStatus });
+        const raw = await readDiagnostic(response, signal).catch(() => "");
+        if (signal.aborted) throw new BackendError(opts.mutates ? "UNKNOWN_RESULT" : "TIMEOUT", { temporary: !opts.mutates });
+        // The local strict-auth middleware itself returns an empty 401; it is not evidence about an account.
+        const diagnostic = diagnoseBackendResponse(raw, httpStatus,
+          opts.accountScoped === true && !(httpStatus === 401 && !raw.trim()));
+        const unavailability = opts.accountScoped ? diagnostic.health : undefined;
+        if (diagnostic.noLock) throw new BackendError("INVALID_RESPONSE", { httpStatus, failureKind: "NO_LOCK" });
+        if (httpStatus === 429 || diagnostic.rateLimited) throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates, failureKind: "RATE_LIMITED", detail: "rate-limited" });
+        if (unavailability || httpStatus === 401 || httpStatus === 403) {
+          throw new BackendError("AUTHENTICATION", { httpStatus, unavailability });
+        }
         if (httpStatus === 409) throw new BackendError("BUSY", { httpStatus });
-        if (httpStatus === 429) throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates, detail: "rate-limited" });
         if (opts.mutates && (httpStatus === 408 || httpStatus >= 500)) throw new BackendError("UNKNOWN_RESULT", { httpStatus });
         if (httpStatus === 408 || httpStatus === 504) throw new BackendError("TIMEOUT", { httpStatus, temporary: true });
         throw new BackendError("UNAVAILABLE", { httpStatus, temporary: httpStatus >= 500 });
+      }
+      if (opts.json === false) {
+        void response.body?.cancel().catch(() => undefined);
+        return undefined;
       }
       return await readJsonLimited(response, signal, !opts.mutates);
     } finally {

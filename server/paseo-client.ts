@@ -306,6 +306,17 @@ function sameCommand(a: readonly string[] | undefined, b: readonly string[] | un
 /**
  * Single persistent local daemon client replacing per-call PowerShell `paseo.cmd` spawns.
  */
+export function selectLoopbackDaemonAddress(listen: unknown): string | undefined {
+  if (typeof listen !== "string") return;
+  for (const entry of listen.split(",")) {
+    const value = entry.trim();
+    const match = /^(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/.exec(value);
+    if (!match) continue;
+    const port = Number(match[2]);
+    if (port >= 1 && port <= 65535) return value;
+  }
+}
+
 export class PaseoLocalClient {
   readonly home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   readonly dataDir = join(this.home, "plugin-data", "antigravity-accounts");
@@ -589,8 +600,8 @@ export class PaseoLocalClient {
       this.#client = null;
     }
     const cfg = await this.loadConfig();
-    const listen = cfg.daemon?.listen ?? "127.0.0.1:6767";
-    if (typeof listen !== "string" || !/^(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/.test(listen)) {
+    const listen = selectLoopbackDaemonAddress(cfg.daemon?.listen ?? "127.0.0.1:6767");
+    if (!listen) {
       throw new Error("仅允许连接本机 Paseo 守护进程。");
     }
     const client = createHostClient(listen, {

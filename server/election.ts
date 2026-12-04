@@ -338,7 +338,7 @@ export function electAccount(input: ElectionInput): ElectionDecision {
     };
   }
 
-  const preferProOnly = currentQuota.isPro || candidates.some((c) => c.quota?.isPro);
+  const preferProOnly = currentQuota.isPro || candidates.some((c) => c.source !== "skipped" && !c.unavailability && !c.quota?.forbidden && !c.quota?.restricted && c.quota?.isPro);
   const audits = candidates.map((cand) => {
     if (cand.accountId === currentAccountId) {
       return { accountId: cand.accountId, email: cand.email, source: cand.source, eligible: false, reason: "current-account" };
@@ -349,6 +349,7 @@ export function electAccount(input: ElectionInput): ElectionDecision {
     if (cooling && confirmedZero && cooldown.departedAccountIds.includes(cand.accountId)) {
       return { accountId: cand.accountId, email: cand.email, source: cand.source, eligible: false, reason: "departed-in-cooldown" };
     }
+    if (cand.unavailability) return { accountId: cand.accountId, email: cand.email, source: "skipped" as const, eligible: false, reason: cand.unavailability.kind };
     const maxAge = cand.source === "cache" ? STANDBY_CACHE_MAX_AGE_MS : ACTIVE_FRESH_MAX_AGE_MS;
     return summarizeAccount(cand.accountId, cand.email, cand.source, cand.skipReason, cand.quota, requiredGroups, now, maxAge, preferProOnly);
   });
@@ -453,7 +454,7 @@ export function canUseFastPathSwitch(
   }
   const candidate = candidates.find((c) => c.accountId === decision.targetAccountId);
   const quota = candidate?.quota;
-  if (!candidate || candidate.source === "skipped" || !quota || quota.forbidden || quota.restricted) {
+  if (!candidate || candidate.source === "skipped" || candidate.unavailability || !quota || quota.forbidden || quota.restricted) {
     return false;
   }
   if (quota.fetchedAt > now + 5_000 || now - quota.fetchedAt > maxAgeMs) {
@@ -499,13 +500,14 @@ export function previewStandbyCandidate(input: {
   const requiredGroups: CanonicalGroupId[] = groupSet.size ? [...groupSet] : ["gemini"];
 
   const cooling = now < cooldown.until;
-  const preferProOnly = Boolean(currentQuota?.isPro || candidates.some((c) => c.quota?.isPro));
+  const preferProOnly = Boolean(currentQuota?.isPro || candidates.some((c) => c.source !== "skipped" && !c.unavailability && !c.quota?.forbidden && !c.quota?.restricted && c.quota?.isPro));
   const audits = candidates
     .filter((c) => c.accountId !== currentAccountId)
     .map((cand) => {
       if (cooling && cooldown.departedAccountIds.includes(cand.accountId)) {
         return { accountId: cand.accountId, email: cand.email, source: cand.source, eligible: false, reason: "departed-in-cooldown" };
       }
+      if (cand.unavailability) return { accountId: cand.accountId, email: cand.email, source: "skipped" as const, eligible: false, reason: cand.unavailability.kind };
       const maxAge = cand.source === "cache" ? STANDBY_CACHE_MAX_AGE_MS : ACTIVE_FRESH_MAX_AGE_MS;
       return summarizeAccount(cand.accountId, cand.email, cand.source, cand.skipReason, cand.quota, requiredGroups, now, maxAge, preferProOnly);
     });

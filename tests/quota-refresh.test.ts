@@ -67,7 +67,9 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
   finishRecovery.resolve();
   await task;
   assert.equal(store.refreshView()?.status, "partial");
-  assert.deepEqual(store.lastTransientFailureIds(), ["empty", "limited"]);
+  assert.deepEqual(store.lastTransientFailureIds(), ["limited"]);
+  assert.equal(store.getUnavailability("empty")?.kind, "empty-quota");
+  assert.equal(store.getUnavailability("limited"), undefined);
   assert.equal(store.getQuota("empty")?.groups[0]?.w5h?.remaining, 0.65);
   assert.ok(progress.includes("checking") && progress.includes("waiting") && progress.includes("updated"));
   assert.equal(events.filter((e) => e.pass === "recovery" && e.result === "ok").length, 2);

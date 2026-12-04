@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  accountGridSlots, activePrimaryQuotaBadge, activeQuotaPresentation, authorizationCompletion,
+  accountGridSlots, accountHealthPresentation, activePrimaryQuotaBadge, activeQuotaPresentation, authorizationCompletion,
   extractSafeControlError, formatConsumed, formatRelativeReset, formatRemaining,
   groupAccountQuotaWindows, isGoogleAuthorizationUrl, quotaAutomationPresentation,
   quotaRefreshPresentation, remainingPercent, selectNewestSnapshot, sidebarQuotaBadges,
@@ -438,6 +438,7 @@ test('returns null when there are no accounts and empty groups when no valid wee
   assert.deepEqual(noWeekly, {
     totalAccounts: 1,
     excludedNeedsAuth: 0,
+    excludedUnavailable: 0,
     groups: [],
     disconnected: true,
   });
@@ -1077,4 +1078,50 @@ test('unwraps Paseo RPC Request failed prefixes and trailing transport metadata 
     assert.equal(extractSafeControlError(unsafe, false), defaultActionFallback);
     assert.equal(extractSafeControlError(unsafe, true), defaultAuthFallback);
   }
+});
+
+test('account health actions use a validated Google link, and temporary failures stay distinct', () => {
+  const validation = { id:'v', email:'v@example.test', unavailability:{ kind:'validation-required', reason:'verification required', actionUrl:'https://accounts.google.com/verify' } };
+  assert.equal(accountHealthPresentation(validation)?.openLabel,'打开验证页');
+  assert.equal(accountHealthPresentation(validation)?.copyLabel,'复制验证链接');
+  assert.equal(accountHealthPresentation(validation)?.recheckLabel,'验证后重新检测');
+  for (const url of ['http://accounts.google.com/verify','https://accounts.google.com.evil.test/verify',
+    'https://owner:password@accounts.google.com/verify','https://127.0.0.1/verify',
+    'https://accounts.google.com/verify?access_token=placeholder','https://accounts.google.com/a%0Ab',
+    'https://accounts.google.com/' + 'a'.repeat(4100)]) {
+    const result = accountHealthPresentation({...validation,unavailability:{...validation.unavailability,actionUrl:url}});
+    assert.equal(result?.openLabel,undefined);
+    assert.equal(result?.copyLabel,undefined);
+    assert.equal(result?.recheckLabel,'重新检测');
+  }
+  const healthy={id:'h',email:'h@example.test'};
+  const snapshot = {
+    activeEmail: null,
+    accounts:[validation,healthy],
+    quotaRefresh:{status:'partial',requestedAt:20,finishedAt:100,accounts:[
+      {accountId:'v',status:'failed',reason:'validation-required'},{accountId:'h',status:'failed',reason:'timeout'},
+    ]}
+  };
+  const feedback = quotaRefreshPresentation(snapshot.quotaRefresh,200,{accounts:snapshot.accounts});
+  assert.match(feedback?.feedback?.message,/1 个账号需人工验证（已移出候选）/);
+  assert.match(feedback?.feedback?.message,/1 个账号本次超时/);
+  assert.equal(accountHealthPresentation(healthy),undefined);
+});
+
+test('weekly quota and next candidate exclude every health classification, even with cached quota', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const group = (remaining) => ({fetchedAt:new Date(now-100).toISOString(), windows:[{label:'Gemini Models · weekly',remaining,resetAt:null}]});
+  const kinds=['validation-required','needs-auth','banned','restricted','empty-quota'];
+  const unavailable=kinds.map(kind=>({id:kind,email:kind+'@example.test',quota:group(100),unavailability:{kind,reason:'unavailable'}}));
+  const healthy={id:'healthy',email:'healthy@example.test',quota:group(60)};
+  const snapshot={activeEmail:null,phase:'ready',runtimeManaged:true,ready:true,accounts:[healthy,...unavailable],
+    quotaAutomation:{enabled:true,status:'recommended',recommendedAccountId:'validation-required',standbyAccountId:'banned'}};
+  const summary=weeklyQuotaSummaryPresentation(snapshot,now);
+  assert.equal(summary?.excludedUnavailable,5);
+  assert.equal(summary?.excludedNeedsAuth,1);
+  assert.equal(summary?.groups[0]?.remainingPercent,60);
+  assert.equal(summary?.groups[0]?.includedAccounts,1);
+  assert.equal(summary?.groups[0]?.excludedMissingOrStale,0);
+  assert.equal(quotaAutomationPresentation(snapshot)?.nextCandidateAccountId,undefined);
+  assert.equal(quotaAutomationPresentation(snapshot)?.recommendedLabel,undefined);
 });

@@ -1,3 +1,4 @@
+import { accountHealthLabels, accountUnavailabilityKinds, displayedUnavailability, safeGoogleAccountUrl } from "../shared/account-health.ts";
 import type { Snapshot } from "../shared/contracts";
 
 type Versioned = { epoch: string; revision: number };
@@ -57,10 +58,51 @@ const refreshMessages: Record<QuotaRefreshResult, string> = {
   failed: "额度刷新失败",
 };
 
+export function accountHealthPresentation(account?: Snapshot["accounts"][number]) {
+  const health = displayedUnavailability(account);
+  if (!health) return undefined;
+  const actionUrl = safeGoogleAccountUrl(health.actionUrl);
+  const validation = health.kind === "validation-required";
+  const banned = health.kind === "banned";
+  return {
+    ...health,
+    badge: accountHealthLabels[health.kind] + " · 已移出候选",
+    ...(actionUrl && (validation || banned) ? {
+      actionUrl,
+      openLabel: validation ? "打开验证页" : "打开申诉页",
+      copyLabel: validation ? "复制验证链接" : "复制链接",
+    } : { actionUrl: undefined, openLabel: undefined, copyLabel: undefined }),
+    recheckLabel: health.kind === "needs-auth" ? undefined : validation && actionUrl ? "验证后重新检测" : "重新检测",
+    authorizeLabel: health.kind === "needs-auth" ? "立即重新授权" :
+      health.kind === "empty-quota" || health.kind === "restricted" ? "重授权" : undefined,
+  };
+}
+
+function refreshAccountSummary(report: QuotaRefreshReport, accounts: readonly Snapshot["accounts"][number][]): string {
+  const byId = new Map(accounts.map(account => [account.id, account]));
+  const counts = new Map<string, number>();
+  const add = (reason: string) => counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  for (const row of report.accounts ?? []) {
+    if (row.status !== "failed") continue;
+    const health = displayedUnavailability(byId.get(row.accountId));
+    if (health) add(health.kind);
+    const reason = row.reason;
+    const temporary = reason === "timeout" || reason === "rate-limited" || reason === "temporary-network";
+    if (temporary || !health) add(reason ?? "read-failed");
+  }
+  if (accounts.length === 0) return "";
+  const text = accountUnavailabilityKinds.flatMap(kind => counts.has(kind)
+    ? [counts.get(kind) + " 个账号" + accountHealthLabels[kind] + "（已移出候选）"] : []);
+  for (const [reason, label] of [["timeout", "超时"], ["rate-limited", "限流"], ["temporary-network", "网络暂时不可用"], ["read-failed", "读取失败"]] as const) {
+    if (counts.has(reason)) text.push(counts.get(reason) + " 个账号本次" + label);
+  }
+  return text.join("，");
+}
+
 export function quotaRefreshPresentation(
   report: QuotaRefreshReport | undefined,
   now: number,
-  { disconnected, requesting }: { disconnected?: boolean; requesting?: boolean } = {},
+  { disconnected, requesting, accounts = [] }: { disconnected?: boolean; requesting?: boolean; accounts?: readonly Snapshot["accounts"][number][] } = {},
 ): QuotaRefreshPresentation {
   if (disconnected) return { refreshing: false };
   if (requesting || (report?.status === "running" && report.origin !== "scheduled")) {
@@ -84,13 +126,19 @@ export function quotaRefreshPresentation(
 
   return {
     refreshing: false,
-    feedback: { status: report.status, message: report.message?.trim() || refreshMessages[report.status], expiresAt },
+    feedback: { status: report.status, message: refreshAccountSummary(report, accounts) || report.message?.trim() || refreshMessages[report.status], expiresAt },
   };
 }
 
 const refreshFailureCopy: Record<string, string> = {
   "read-failed": "读取失败，请检查账号服务后重试",
   timeout: "读取超时，可稍后刷新",
+  "rate-limited": "本次请求被限流，可稍后重试",
+  "temporary-network": "网络暂时不可用，可稍后重试",
+  "validation-required": "Google 要求人工验证",
+  banned: "账号已封禁",
+  restricted: "账号或额度读取受限",
+  "empty-quota": "Google 未返回有效额度组",
   "needs-auth": "当前额度不可访问，请检查授权",
   "no-reading": "未取得新的可核验额度",
   "account-changed": "账号已变化，旧读数未采用",
@@ -110,7 +158,7 @@ export function accountQuotaRefreshPresentation(
   const quota = account.quota;
   const time = Date.parse(quota?.fetchedAt ?? "");
   const hasPreviousQuota = Boolean(quota?.windows.some(row => remainingPercent(row.remaining) !== null));
-  const previousAt = reading.reason !== "account-changed" && !account.needsAuth &&
+  const previousAt = reading.reason !== "account-changed" && displayedUnavailability(account)?.kind !== "needs-auth" &&
     hasPreviousQuota && Number.isFinite(time) ? quota!.fetchedAt : undefined;
   return { status: "failed", message: refreshFailureCopy[reading.reason ?? "read-failed"] ?? refreshFailureCopy["read-failed"]!,
     ...(previousAt ? { previousAt } : {}) };
@@ -205,10 +253,10 @@ export function quotaAutomationPresentation(
   const hasRecommended = status === "recommended" || status === "switching";
   const hasStandby = !staleCandidate && (status === "switching" || (settled && (status === "watching" || status === "recommended")));
   const recommendedAccount = hasRecommended && automation.recommendedAccountId
-    ? snapshot.accounts.find((row) => row.id === automation.recommendedAccountId)
+    ? snapshot.accounts.find((row) => row.id === automation.recommendedAccountId && !displayedUnavailability(row))
     : undefined;
   const standbyAccount = hasStandby && automation.standbyAccountId
-    ? snapshot.accounts.find((row) => row.id === automation.standbyAccountId)
+    ? snapshot.accounts.find((row) => row.id === automation.standbyAccountId && !displayedUnavailability(row))
     : undefined;
   const nextCandidateAccountId = recommendedAccount?.id ?? standbyAccount?.id;
   return {
@@ -218,8 +266,8 @@ export function quotaAutomationPresentation(
       : status === "off"
         ? disabledOffReason
         : automation.reason,
-    recommendedLabel: hasRecommended ? knownAccountLabel(snapshot.accounts, automation.recommendedAccountId) : undefined,
-    standbyLabel: hasStandby ? knownAccountLabel(snapshot.accounts, automation.standbyAccountId) : undefined,
+    recommendedLabel: recommendedAccount ? knownAccountLabel(snapshot.accounts, recommendedAccount.id) : undefined,
+    standbyLabel: standbyAccount ? knownAccountLabel(snapshot.accounts, standbyAccount.id) : undefined,
     ...(nextCandidateAccountId ? { nextCandidateAccountId } : {}),
     checkedAt: status === "off" ? undefined : automation.checkedAt,
     nextRecoveryAt: !staleCandidate && (status === "blocked" || status === "cooldown") ? automation.nextRecoveryAt : undefined,
@@ -258,6 +306,7 @@ export type WeeklyQuotaGroupSummary = {
 export type WeeklyQuotaSummary = {
   totalAccounts: number;
   excludedNeedsAuth: number;
+  excludedUnavailable: number;
   groups: WeeklyQuotaGroupSummary[];
   disconnected: boolean;
 };
@@ -317,7 +366,8 @@ export function weeklyQuotaSummaryPresentation(
 ): WeeklyQuotaSummary | null {
   if (snapshot.accounts.length === 0) return null;
   const totalAccounts = snapshot.accounts.length;
-  const excludedNeedsAuth = snapshot.accounts.filter(account => account.needsAuth).length;
+  const excludedNeedsAuth = snapshot.accounts.filter(account => displayedUnavailability(account)?.kind === "needs-auth").length;
+  const excludedUnavailable = snapshot.accounts.filter(account => displayedUnavailability(account)).length;
   const monitor = activeQuotaPresentation(snapshot, options);
   const liveMonitor = monitor?.state === "ready" ? monitor : null;
 
@@ -333,7 +383,7 @@ export function weeklyQuotaSummaryPresentation(
   };
 
   for (const account of snapshot.accounts) {
-    if (account.needsAuth) continue;
+    if (displayedUnavailability(account)) continue;
     const tier = normalizeTierLabel(account.subscriptionTier);
     if (liveMonitor && liveMonitor.accountId === account.id) {
       for (const group of liveMonitor.report.groups) {
@@ -411,7 +461,7 @@ export function weeklyQuotaSummaryPresentation(
         consumedPercent: consumedVal,
         remainingPercent: remainingVal,
         includedAccounts: count,
-        excludedMissingOrStale: Math.max(0, totalAccounts - excludedNeedsAuth - count),
+        excludedMissingOrStale: Math.max(0, totalAccounts - excludedUnavailable - count),
         tiers,
         hasMixedTiers: tiers.length > 1,
         usesLiveActive: group.samples.some(sample => sample.live),
@@ -422,6 +472,7 @@ export function weeklyQuotaSummaryPresentation(
   return {
     totalAccounts,
     excludedNeedsAuth,
+    excludedUnavailable,
     groups,
     disconnected: Boolean(options.disconnected),
   };
@@ -495,7 +546,7 @@ export function groupAccountQuotaWindows(
 }
 
 function bottleneckRemainingOf(account: Snapshot["accounts"][number], now: number): number {
-  if (account.needsAuth || !account.quota?.windows.length) return -1;
+  if (displayedUnavailability(account) || !account.quota?.windows.length) return -1;
   let minVal = Infinity;
   let saw = false;
   for (const w of account.quota.windows) {
@@ -511,7 +562,7 @@ function bottleneckRemainingOf(account: Snapshot["accounts"][number], now: numbe
 }
 
 function earliestShortResetOf(account: Snapshot["accounts"][number], now: number): number {
-  if (account.needsAuth || !account.quota?.windows.length) return Infinity;
+  if (displayedUnavailability(account) || !account.quota?.windows.length) return Infinity;
   let earliest = Infinity;
   for (const w of account.quota.windows) {
     if (!/(?:^|·\s*)5h$/i.test(w.label.trim())) continue;
@@ -536,7 +587,9 @@ export function sortAccountsForDisplay<T extends Snapshot["accounts"][number]>(
     const aAct = isActive(a) ? 0 : 1;
     const bAct = isActive(b) ? 0 : 1;
     if (aAct !== bAct) return aAct - bAct;
-    if (a.needsAuth !== b.needsAuth) return a.needsAuth ? 1 : -1;
+    const aUnavailable = Number(Boolean(displayedUnavailability(a)));
+    const bUnavailable = Number(Boolean(displayedUnavailability(b)));
+    if (aUnavailable !== bUnavailable) return aUnavailable - bUnavailable;
     if (mode === "remaining") {
       const diff = bottleneckRemainingOf(b, now) - bottleneckRemainingOf(a, now);
       if (diff !== 0) return diff;
@@ -702,7 +755,7 @@ function deriveActiveQuotaBadge<T extends object>(
   const activeAccount = snapshot.activeEmail
     ? snapshot.accounts.find((a) => a.email.toLowerCase() === snapshot.activeEmail!.toLowerCase())
     : undefined;
-  if (activeAccount?.needsAuth) return null;
+  if (displayedUnavailability(activeAccount)) return null;
 
   if (live?.state === "unavailable" && live.previous?.groups.length) {
     const monitorMatches = !snapshot.quotaMonitor?.accountId ||

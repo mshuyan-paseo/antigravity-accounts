@@ -1,3 +1,4 @@
+import { displayedUnavailability, safeGoogleAccountUrl } from "../shared/account-health";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { openExternalUrl, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
@@ -5,7 +6,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { ActivityIndicator, AppState, Pressable, StyleSheet, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { control, getSnapshot, statusUpdates, type Account, type OperationInput, type Snapshot } from "../shared/contracts";
 import {
-  accountGridSlots, accountQuotaRefreshPresentation, activeQuotaPresentation, authorizationCompletion,
+  accountGridSlots, accountHealthPresentation, accountQuotaRefreshPresentation, activeQuotaPresentation, authorizationCompletion,
   extractSafeControlError, formatConsumed, formatRelativeReset, formatRemaining,
   groupAccountQuotaWindows, isGoogleAuthorizationUrl, officialQuotaRefreshFailure,
   quotaAutomationPresentation, quotaRefreshPresentation, remainingPercent, selectNewestSnapshot,
@@ -254,7 +255,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
   const operationBusy = snapshot !== null && ["waiting", "draining", "switching", "reloading", "resuming", "restoring", "activating", "authorizing", "timed-out"].includes(snapshot.phase);
 
   const quotaRefresh = quotaRefreshPresentation(snapshot?.quotaRefresh, now, {
-    disconnected: connectionError, requesting: pendingAction === "refresh",
+    disconnected: connectionError, requesting: pendingAction === "refresh" || pendingAction === "recheck", accounts: snapshot?.accounts,
   });
   const quotaFeedbackExpiresAt = quotaRefresh.feedback?.expiresAt;
   useEffect(() => {
@@ -318,7 +319,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     ? canManage && !snapshot?.runtimeManaged
     : confirmation?.action === "deactivate" ? canManage && Boolean(snapshot?.runtimeManaged)
     : Boolean(selectedAccount && (confirmation?.action === "switch"
-      ? canSwitch && !selectedAccount.needsAuth && (!selectedAccountActive || hasVerifiedDrift)
+      ? canSwitch && !displayedUnavailability(selectedAccount) && (!selectedAccountActive || hasVerifiedDrift)
       : canManage && !selectedAccountActive));
 
   function confirm() {
@@ -580,6 +581,8 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
                       else setConfirmation({ action: "enable-auto-switch" });
                     }}
                     onAuthorize={() => { if (activeAccount) void run({ action: "authorize", accountId: activeAccount.id }); }}
+                    onRecheck={() => { if (activeAccount && !quotaRefresh.refreshing) void run({ action: "recheck", accountId: activeAccount.id }); }}
+                    recheckDisabled={quotaRefresh.refreshing}
                     onSwitch={() => { if (activeAccount) setConfirmation({ action: "switch", account: activeAccount }); }}
                   />
                   {weeklySummary && (
@@ -647,6 +650,8 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
                         onSwitch={() => setConfirmation({ action: "switch", account })}
                         onRemove={() => setConfirmation({ action: "remove", account })}
                         onAuthorize={() => void run({ action: "authorize", accountId: account.id })}
+                        onRecheck={() => { if (!quotaRefresh.refreshing) void run({ action: "recheck", accountId: account.id }); }}
+                        recheckDisabled={quotaRefresh.refreshing}
                       />
                     ))}
                   </View>
@@ -761,9 +766,47 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
   );
 }
 
+function AccountHealthNotice({
+  styles, theme, now, health, canManage, recheckDisabled, onRecheck, onAuthorize,
+}: {
+  styles: Styles; theme: Theme; now: number; health: NonNullable<ReturnType<typeof accountHealthPresentation>>;
+  canManage: boolean; recheckDisabled: boolean; onRecheck(): void; onAuthorize(): void;
+}) {
+  const toast = useToast();
+  const actionUrl = safeGoogleAccountUrl(health.actionUrl);
+  const withLink = (copy: boolean) => {
+    if (!actionUrl) return;
+    const action = copy ? copyText(actionUrl) : openExternalUrl(actionUrl);
+    void action.then(() => {
+      if (copy) toast.show("已复制链接", { variant: "success", durationMs: 2200 });
+    }, () => toast.error(copy ? "复制链接失败" : "无法打开 Google 页面"));
+  };
+  return (
+    <View style={styles.monitorFallback}>
+      <View style={styles.pillRow}>
+        <View style={[styles.badgePill, styles.badgePillDanger]}>
+          <Text style={styles.badgePillDangerText}>{health.badge}</Text>
+        </View>
+      </View>
+      <Text style={styles.error}>{health.reason}{health.bannedCode ? " · " + health.bannedCode : ""}</Text>
+      {health.guidance && <Text style={styles.muted}>{health.guidance}</Text>}
+      {health.blockedUntil && health.blockedUntil > now ? (
+        <Text style={styles.muted}>后台限制到期 · {formatRelativeReset(new Date(health.blockedUntil).toISOString(), now)}</Text>
+      ) : null}
+      <View style={styles.actions}>
+        {actionUrl && health.openLabel && <Action styles={styles} theme={theme} icon="ExternalLink" label={health.openLabel} primary onPress={() => withLink(false)} />}
+        {actionUrl && health.copyLabel && <Action styles={styles} theme={theme} icon="Copy" label={health.copyLabel} onPress={() => withLink(true)} />}
+        {health.recheckLabel && <Action styles={styles} theme={theme} icon="RefreshCw" label={health.recheckLabel} disabled={!canManage || recheckDisabled} onPress={onRecheck} />}
+        {health.authorizeLabel && <Action styles={styles} theme={theme} icon="KeyRound" label={health.authorizeLabel}
+          primary={health.kind === "needs-auth"} disabled={!canManage} onPress={onAuthorize} />}
+      </View>
+    </View>
+  );
+}
+
 function ActiveHeroCard({
   styles, theme, now, activeEmail, activeAccount, monitor, automation, activeRefresh, refreshFailure,
-  canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onToggleAuto, onAuthorize, onSwitch,
+  canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onToggleAuto, onAuthorize, onRecheck, recheckDisabled, onSwitch,
 }: {
   styles: Styles;
   theme: Theme;
@@ -780,8 +823,11 @@ function ActiveHeroCard({
   onCopyEmail(email: string): void;
   onToggleAuto(): void;
   onAuthorize(): void;
+  onRecheck(): void;
+  recheckDisabled: boolean;
   onSwitch(): void;
 }) {
+  const health = accountHealthPresentation(activeAccount);
   const liveReport = monitor?.state === "ready" && monitor.report.groups.length > 0 ? monitor.report : null;
   const prevReport = !liveReport && monitor?.state === "unavailable" && monitor.previous?.groups.length ? monitor.previous : null;
   const cachedQuota = !liveReport && !prevReport && activeAccount?.quota?.windows.length ? activeAccount.quota : null;
@@ -845,13 +891,12 @@ function ActiveHeroCard({
             </View>
             <Icon name="Copy" size={13} color={theme.colors.foregroundMuted} />
           </Pressable>
-          {activeAccount && (
+          {activeAccount && !health && (
             <Action
               styles={styles}
               theme={theme}
-              icon={activeAccount.needsAuth ? "ShieldAlert" : "KeyRound"}
-              label={activeAccount.needsAuth ? "重授权" : "授权"}
-              primary={Boolean(activeAccount.needsAuth)}
+              icon="KeyRound"
+              label="授权"
               disabled={!canManage}
               onPress={onAuthorize}
             />
@@ -861,15 +906,16 @@ function ActiveHeroCard({
         <Text style={styles.muted}>尚未检测到生效中的本机登录账号</Text>
       )}
 
-      {activeAccount?.needsAuth && <Text style={styles.error}>当前账号授权已失效，请重新授权</Text>}
+      {health && <AccountHealthNotice styles={styles} theme={theme} now={now} health={health} canManage={canManage}
+        recheckDisabled={recheckDisabled} onRecheck={onRecheck} onAuthorize={onAuthorize} />}
       {refreshText && (
         <Text style={[styles.muted, activeRefreshFailed ? styles.lowQuota : null]}>
           {refreshText}{activeRefreshFailed && showingAnyQuota ? " · 保留上次额度" : ""}
         </Text>
       )}
-      {activeAccount && !activeAccount.needsAuth && hasVerifiedDrift && (
+      {activeAccount && hasVerifiedDrift && (
         <View style={styles.actions}>
-          <Action styles={styles} theme={theme} icon="ArrowRightLeft" label="同步会话到此账号" primary disabled={!canSwitch} onPress={onSwitch} />
+          <Action styles={styles} theme={theme} icon="ArrowRightLeft" label="同步会话到此账号" primary disabled={!canSwitch || Boolean(health)} onPress={onSwitch} />
         </View>
       )}
 
@@ -1004,6 +1050,9 @@ function WeeklySummaryHeroCard({
         </View>
       </View>
 
+      {summary.excludedUnavailable > 0 && (
+        <Text style={styles.muted}>已排除 {summary.excludedUnavailable} 个不可用账号</Text>
+      )}
       {summary.groups.length === 0 ? (
         <View style={styles.monitorFallback}>
           <Text style={styles.muted}>暂无可汇总的有效周额度，可点击右上角「刷新额度」。</Text>
@@ -1064,7 +1113,7 @@ function WeeklySummaryHeroCard({
 
 function CompactAccountCard({
   styles, theme, now, account, active, isNextCandidate, liveGroups, refresh,
-  canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onSwitch, onRemove, onAuthorize,
+  canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onSwitch, onRemove, onAuthorize, onRecheck, recheckDisabled,
 }: {
   styles: Styles;
   theme: Theme;
@@ -1081,9 +1130,12 @@ function CompactAccountCard({
   onSwitch(): void;
   onRemove(): void;
   onAuthorize(): void;
+  onRecheck(): void;
+  recheckDisabled: boolean;
 }) {
+  const health = accountHealthPresentation(account);
   const cachedFailed = refresh?.status === "failed";
-  const quota = !cachedFailed || refresh?.previousAt ? account.quota : undefined;
+  const quota = health || !cachedFailed || refresh?.previousAt ? account.quota : undefined;
 
   const grouped = useMemo(() => {
     if (liveGroups?.length) {
@@ -1122,7 +1174,7 @@ function CompactAccountCard({
               <Text style={styles.badgePillAccentText}>当前</Text>
             </View>
           )}
-          {!active && isNextCandidate && !account.needsAuth && (
+          {!active && isNextCandidate && !health && (
             <View style={[styles.badgePill, styles.badgePillSuccess]}>
               <Text style={styles.badgePillSuccessText}>下一候选</Text>
             </View>
@@ -1130,7 +1182,9 @@ function CompactAccountCard({
         </View>
       </View>
 
-      {account.needsAuth && <Text style={styles.error}>授权已失效，请重新授权</Text>}
+      {health && <AccountHealthNotice styles={styles} theme={theme} now={now} health={health} canManage={canManage}
+        recheckDisabled={recheckDisabled} onRecheck={onRecheck} onAuthorize={onAuthorize} />}
+      {health && quota?.fetchedAt && <Text style={styles.muted}>上次有效读数 · {timeLabel(quota.fetchedAt)}</Text>}
       {refresh && (
         <Text style={cachedFailed ? [styles.muted, styles.lowQuota] : styles.muted}>
           {refresh.message}
@@ -1162,17 +1216,14 @@ function CompactAccountCard({
       {/* Card Footer Actions */}
       <View style={styles.accountFooter}>
         <View style={styles.accountPrimaryAction}>
-          {!account.needsAuth && (!active || hasVerifiedDrift) && (
+          {(!active || hasVerifiedDrift) && (
             <Action styles={styles} theme={theme} icon="ArrowRightLeft"
-              label={active ? "同步到此账号" : "切换账号"} primary stretch disabled={!canSwitch} onPress={onSwitch} />
+              label={active ? "同步到此账号" : "切换账号"} primary stretch disabled={!canSwitch || Boolean(health)} onPress={onSwitch} />
           )}
-          {account.needsAuth && (
-            <Action styles={styles} theme={theme} icon="ShieldAlert" label="立即重新授权" primary stretch
-              disabled={!canManage} onPress={onAuthorize} />
-          )}
+
         </View>
         <View style={styles.accountSecondaryActions}>
-          {!account.needsAuth && (
+          {!health && (
             <Action styles={styles} theme={theme} icon="KeyRound" label="重授权" disabled={!canManage} onPress={onAuthorize} />
           )}
           <Action styles={styles} theme={theme} icon="Trash2" label="移除" disabled={!canManage || active} onPress={onRemove} />
