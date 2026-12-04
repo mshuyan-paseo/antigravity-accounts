@@ -1100,7 +1100,7 @@ export default function contribute(server: PluginServerContext) {
     let failedCount = 0;
     if (sessionIds.length > 0) {
       const settled = await Promise.allSettled(
-        sessionIds.map((id) => paseoClient.reloadAgent(id, api)),
+        sessionIds.map((id) => paseoClient.reloadAgent(id, api, mode === "activate")),
       );
       for (let i = 0; i < settled.length; i++) {
         const outcome = settled[i]!;

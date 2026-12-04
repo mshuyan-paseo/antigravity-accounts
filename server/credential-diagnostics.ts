@@ -22,11 +22,11 @@ export function subprocessFailure(error: unknown, stage: string, timeoutMs: numb
   else if (typeof failure?.code === "string" && /^(?:E[A-Z0-9_]{1,30}|UNKNOWN)$/.test(failure.code)) {
     fields.push("code=" + failure.code);
   }
-  if (failure?.signal) fields.push("signal=" + failure.signal);
+  if (failure?.signal && /^SIG[A-Z0-9]+$/.test(failure.signal)) fields.push("signal=" + failure.signal);
   // execFile only calls kill here on timeout or maxBuffer overflow; the latter has its own code.
   if (failure?.killed && failure.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") fields.push("timeout=" + timeoutMs + "ms");
   const stderr = safeStderrTail([includeCompilerStdout ? failure?.stdout : "", failure?.stderr].filter(Boolean).join("\n"));
-  if (stderr) fields.push("stderr=" + stderr);
+  if (stderr) fields.push("diagnostic=" + stderr);
   if (fields.length === 1) fields.push("unexpected subprocess failure");
   return fields.join(" ");
 }

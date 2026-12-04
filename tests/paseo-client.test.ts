@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import test from "node:test";
@@ -386,5 +386,37 @@ test("resolveDefaultNodeExecutable on win32 resolves nvm-windows via whichPaths 
     assert.equal(rejectedOnly, null);
   } finally {
     await rm(fakeDir, { recursive: true, force: true });
+  }
+});
+
+test("managed session reload re-stages the bridge before the host starts it", async () => {
+  const prevHome = process.env.PASEO_HOME;
+  const fakeHome = await mkdtemp(join(tmpdir(), "paseo-reload-bridge-"));
+  process.env.PASEO_HOME = fakeHome;
+  try {
+    const client = new PaseoLocalClient();
+    const bridge = await ensureStableBridgeFile(client.dataDir);
+    await writeFile(bridge, "obsolete");
+    let reloads = 0;
+    const api = {
+      agents: { ref: () => ({
+        async reload() {
+          reloads++;
+          if (reloads <= 2) assert.ok(await readFile(bridge, "utf8") === AGY_BRIDGE, "bridge must be repaired before reload");
+          else await assert.rejects(access(bridge), { code: "ENOENT" });
+          return true;
+        },
+      }) },
+    } as unknown as HostApi;
+    await client.reloadAgent("managed-stale", api);
+    await rm(bridge);
+    await client.reloadAgent("managed-missing", api);
+    await rm(bridge);
+    await client.reloadAgent("management-removed", api, false);
+    assert.equal(reloads, 3);
+  } finally {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    await rm(fakeHome, { recursive: true, force: true });
   }
 });

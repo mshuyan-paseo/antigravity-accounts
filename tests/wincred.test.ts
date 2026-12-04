@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import { safeStderrTail, subprocessFailure } from "../server/credential-diagnostics.ts";
@@ -186,4 +187,92 @@ test("credential process diagnostics preserve only safe stderr and real failure 
   assert.match(subprocessFailure({ code: 23, stderr }, "read helper", 10_000), /exit=23/);
   assert.match(subprocessFailure({ signal: "SIGTERM", killed: true }, "read helper", 10_000), /signal=SIGTERM timeout=10000ms/);
   assert.match(subprocessFailure({ signal: "SIGKILL" }, "read helper", 10_000), /signal=SIGKILL$/);
+});
+
+test("Windows helper replaces an unverified EXE and repairs one confirmed start failure", async () => {
+  if (process.platform !== "win32") return;
+  const dir = await mkdtemp(join(tmpdir(), "wincred-repair-"));
+  try {
+    const svc = new WinCredService({ dataDir: dir });
+    const exe = await svc.ensureCompiled();
+    // Leave the original receipt in place and replace on disk with another valid executable.
+    await copyFile(process.execPath, exe);
+    assert.equal(await svc.ensureCompiled(), exe);
+    const native = await readFile(exe);
+    assert.notEqual(createHash("sha256").update(native).digest("hex"), createHash("sha256").update(await readFile(process.execPath)).digest("hex"));
+    assert.ok(Array.isArray(await svc.listAgyPids()));
+
+    // Simulate a file which passes the receipt check but Windows cannot spawn.
+    const invalid = Buffer.from("not a Windows executable");
+    await writeFile(exe, invalid);
+    await writeFile(exe + ".sha256", createHash("sha256").update(invalid).digest("hex"));
+    assert.ok(Array.isArray(await svc.listAgyPids()), "read-only start failure must regenerate and retry");
+    assert.ok((await readFile(exe)).length > invalid.length);
+
+    // A write is never replayed, including a confirmed pre-spawn error.
+    await writeFile(exe, invalid);
+    await writeFile(exe + ".sha256", createHash("sha256").update(invalid).digest("hex"));
+    await assert.rejects(
+      () => svc.writeAccount(join(dir, "nonexistent.json"), "11111111-1111-1111-1111-111111111111"),
+      /stage=start action=write/,
+    );
+    assert.deepEqual(await readFile(exe), invalid);
+    assert.ok(Array.isArray(await svc.listAgyPids()), "a later independent operation must repair the suspect helper");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Windows helper does not replay a write after a child exits with unknown outcome", async () => {
+  if (process.platform !== "win32") return;
+  const dir = await mkdtemp(join(tmpdir(), "wincred-unknown-write-"));
+  try {
+    const svc = new WinCredService({ dataDir: dir });
+    const exe = await svc.ensureCompiled();
+    const fakeSource = join(dir, "write-exit.cs");
+    const fakeExe = join(dir, "write-exit.exe");
+    await writeFile(fakeSource, [
+      "using System;", "using System.IO;", "class Program { static int Main(string[] args) {",
+      'File.AppendAllText("attempts.txt", args[0] + "\\n");',
+      'Console.Error.WriteLine("credential-helper win32 Win32Exception win32=5");',
+      'Console.Error.WriteLine("Bearer synthetic-token sensitive@example.test"); return 17; } }',
+    ].join("\n"));
+    const csc = win32.join(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+    await execFileAsync(csc, ["/nologo", "/out:" + fakeExe, fakeSource], { cwd: dir, windowsHide: true });
+    const fakeContent = await readFile(fakeExe);
+    await writeFile(exe, fakeContent);
+    await writeFile(exe + ".sha256", createHash("sha256").update(fakeContent).digest("hex"));
+    const accountPath = join(dir, "private-argument-never-print.json");
+    await assert.rejects(
+      () => svc.writeAccount(accountPath, "11111111-1111-1111-1111-111111111111"),
+      (err: WinCredError) => {
+        assert.equal(err.code, "UNKNOWN_RESULT");
+        assert.match(err.message, /stage=exit.*exit=17.*win32=5/);
+        assert.doesNotMatch(err.message, /synthetic-token|sensitive@example.test|private-argument|11111111/i);
+        return true;
+      },
+    );
+    assert.equal(await readFile(join(dirname(exe), "attempts.txt"), "utf8"), "write\n");
+    assert.deepEqual(await readFile(exe), fakeContent);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Windows helper distinguishes unavailable compiler from a compiled process exiting", async () => {
+  if (process.platform !== "win32") return;
+  const dir = await mkdtemp(join(tmpdir(), "wincred-compiler-stage-"));
+  try {
+    const unavailable = new WinCredService({ dataDir: dir, compilerPath: join(dir, "missing.exe") });
+    await assert.rejects(unavailable.ensureCompiled(), /stage=prepare action=compiler code=ENOENT/);
+    const badCompiler = new WinCredService({ dataDir: dir, compilerPath: process.execPath });
+    await assert.rejects(badCompiler.ensureCompiled(), (err: WinCredError) => {
+      assert.equal(err.code, "CONFIGURATION");
+      assert.match(err.message, /stage=compile processStage=exit exit=1/);
+      assert.doesNotMatch(err.message, /nologo|CSHelper|WinCredHelper[.-]|tmp\.exe/);
+      return true;
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

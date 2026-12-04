@@ -1,6 +1,7 @@
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, rename, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { access, readFile, rename, unlink } from "node:fs/promises";
 import { join, posix, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { safeStderrTail, subprocessFailure } from "./credential-diagnostics.ts";
@@ -11,6 +12,48 @@ const execFileAsync = promisify(execFile);
 const winCredHash = createHash("sha256").update(WIN_CRED_HELPER).digest("hex").slice(0, 12);
 const helperTimeoutMs = 10_000;
 const compilerTimeoutMs = 25_000;
+
+type Operation = "read" | "write" | "agy-pids";
+
+class CredentialProcessError extends Error {
+  readonly stage: "start" | "timeout" | "exit";
+  readonly missing: boolean;
+
+  constructor(error: unknown, started: boolean, action: string, timeoutMs: number) {
+    const failure = error as { killed?: boolean; code?: unknown } | null;
+    const stage = !started ? "start"
+      : failure?.killed && failure.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "timeout" : "exit";
+    const location = action === "compile" ? "stage=compile processStage=" + stage : "stage=" + stage + " action=" + action;
+    super(subprocessFailure(error, location, timeoutMs, action === "compile"));
+    this.stage = stage;
+    this.missing = isMissingPath(error);
+  }
+}
+
+async function runCredentialProcess(
+  action: Operation | "compile",
+  executable: string,
+  args: string[],
+  options: { cwd: string; windowsHide?: boolean; timeout: number; maxBuffer: number },
+): Promise<{ stdout: string; stderr: string }> {
+  let child: ChildProcess | undefined;
+  try {
+    const execution = execFileAsync(executable, args, { ...options, encoding: "utf8" });
+    child = execution.child;
+    return await execution;
+  } catch (error) {
+    // Node assigns pid only after spawning. Do not infer this from an error
+    // string, because post-start failures must never trigger a write replay.
+    throw new CredentialProcessError(error, child?.pid !== undefined, action, options.timeout);
+  }
+}
+
+async function sha256File(file: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
 
 export type WinCredFailureCode =
   | "CONFIGURATION"
@@ -30,7 +73,7 @@ export class WinCredError extends Error {
 }
 
 export interface WinCredRunner {
-  run(args: readonly string[], operation: "read" | "write" | "agy-pids"): Promise<string>;
+  run(args: readonly string[], operation: Operation): Promise<string>;
 }
 
 const emailCacheTtlMs = 15_000;
@@ -58,6 +101,7 @@ export class WinCredService {
   readonly #injectedRunner?: WinCredRunner;
   readonly #now: () => number;
   #compiling: Promise<string> | null = null;
+  #repairRequired = false;
   #emailCache: { email: string | null; at: number } | null = null;
 
   constructor(options: {
@@ -83,7 +127,7 @@ export class WinCredService {
   async ensureCompiled(): Promise<string> {
     if (this.#platform !== "win32") throw new WinCredError("CONFIGURATION", "Windows compiler only");
     if (this.#compiling) return this.#compiling;
-    this.#compiling = this.#compileOnce().finally(() => {
+    this.#compiling = this.#prepareWindowsHelper().finally(() => {
       this.#compiling = null;
     });
     return this.#compiling;
@@ -101,7 +145,7 @@ export class WinCredService {
     } else if (result.status === "ok" && isValidEmail(result.email)) {
       email = result.email.toLowerCase();
     } else {
-      throw new WinCredError("INVALID_RESPONSE", result.status === "unknown-format" ? "unknown-format" : "invalid read result");
+      throw new WinCredError("INVALID_RESPONSE", result.status === "unknown-format" ? "stage=parse action=read exit=0 status=unknown-format" : "stage=parse action=read exit=0 invalid read result");
     }
     this.#emailCache = { email, at: this.#now() };
     return email;
@@ -126,86 +170,92 @@ export class WinCredService {
       throw new WinCredError("INVALID_RESPONSE", String(result.status));
     }
     if (result.status === "invalid-input") throw new WinCredError("INVALID_INPUT");
-    throw new WinCredError("UNKNOWN_RESULT", "invalid write result");
+    throw new WinCredError("UNKNOWN_RESULT", "stage=parse action=write exit=0 invalid write result");
   }
 
   async listAgyPids(): Promise<number[]> {
     const result = await this.#invoke(["agy-pids"], "agy-pids");
     if (result.status !== "ok" || !Array.isArray(result.pids)) {
-      throw new WinCredError("INVALID_RESPONSE", "agy-pids");
+      throw new WinCredError("INVALID_RESPONSE", "stage=parse action=agy-pids exit=0 invalid response");
     }
     const pids = result.pids.filter((pid): pid is number => typeof pid === "number" && Number.isInteger(pid) && pid > 0);
-    if (pids.length !== result.pids.length) throw new WinCredError("INVALID_RESPONSE", "invalid pid");
+    if (pids.length !== result.pids.length) throw new WinCredError("INVALID_RESPONSE", "stage=parse action=agy-pids exit=0 invalid pid");
     return pids;
   }
 
-  async #compileOnce(): Promise<string> {
+  async #prepareWindowsHelper(): Promise<string> {
     const exeName = "wincred-helper-" + winCredHash + ".exe";
     const targetExe = join(this.#binDir, exeName);
+    const receipt = targetExe + ".sha256";
+    let tempExe: string | undefined;
     try {
-      await access(targetExe);
-      return targetExe;
-    } catch (error) {
-      if (!isMissingPath(error)) {
-        throw new WinCredError("CONFIGURATION", subprocessFailure(error, "access WinCred helper", 0));
-      }
-    }
-    await access(this.#compilerPath).catch((error) => {
-      throw new WinCredError("CONFIGURATION", subprocessFailure(error, "access csc.exe", 0));
-    });
-    const tempExe = join(this.#binDir, exeName + "." + randomUUID() + ".tmp.exe");
-    try {
+      if (!this.#repairRequired && await this.#matchesReceipt(targetExe, receipt)) return targetExe;
+      await access(this.#compilerPath).catch((error) => {
+        throw new WinCredError("CONFIGURATION", subprocessFailure(error, "stage=prepare action=compiler", 0));
+      });
+      tempExe = join(this.#binDir, exeName + "." + randomUUID() + ".tmp.exe");
       const sourcePath = await stageRuntimeFile(join(this.#binDir, "WinCredHelper-" + winCredHash + ".cs"), WIN_CRED_HELPER);
-      await execFileAsync(
+      await runCredentialProcess("compile",
         this.#compilerPath,
         ["/nologo", "/optimize+", "/target:exe", "/r:System.Web.Extensions.dll", "/r:System.Management.dll", "/out:" + tempExe, sourcePath],
         { cwd: this.#binDir, windowsHide: true, timeout: compilerTimeoutMs, maxBuffer: 1024 * 1024 },
       );
-      try {
-        await rename(tempExe, targetExe);
-      } catch (error) {
-        // Another compiler may have published (and opened) the same hash first on Windows.
-        if ((error as NodeJS.ErrnoException).code !== "EPERM" && (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        await access(targetExe);
-      }
+      const hash = await sha256File(tempExe);
+      await rename(tempExe, targetExe);
+      // Each file is published atomically. If interrupted between the EXE and
+      // receipt, a missing/mismatched checksum fails closed on the next use.
+      await stageRuntimeFile(receipt, hash);
+      this.#repairRequired = false;
       return targetExe;
+    } catch (error) {
+      if (error instanceof WinCredError) throw error;
+      const detail = error instanceof CredentialProcessError
+        ? error.message
+        : subprocessFailure(error, "stage=prepare action=wincred-asset", 0);
+      throw new WinCredError("CONFIGURATION", detail);
     } finally {
-      await unlink(tempExe).catch(() => undefined);
+      if (tempExe) await unlink(tempExe).catch(() => undefined);
     }
   }
 
-  async #runWindows(args: readonly string[]): Promise<{ stdout: string; stderr: string }> {
+  async #matchesReceipt(exe: string, receipt: string): Promise<boolean> {
+    try {
+      const expected = (await readFile(receipt, "utf8")).trim();
+      return /^[0-9a-f]{64}$/.test(expected) && await sha256File(exe) === expected;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (isMissingPath(error) || code === "EACCES" || code === "EPERM") return false;
+      throw error;
+    }
+  }
+
+  async #runWindows(args: readonly string[], operation: Operation): Promise<{ stdout: string; stderr: string }> {
     for (let attempt = 0; ; attempt++) {
-      let helper: string;
+      const helper = await this.ensureCompiled();
       try {
-        helper = await this.ensureCompiled();
-      } catch (error) {
-        if (attempt === 0 && isMissingPath(error)) continue;
-        if (error instanceof WinCredError) throw error;
-        throw new WinCredError("CONFIGURATION", subprocessFailure(error, "compile WinCred helper", compilerTimeoutMs, true));
-      }
-      try {
-        return await execFileAsync(helper, [...args], {
+        return await runCredentialProcess(operation, helper, [...args], {
           cwd: this.#binDir, windowsHide: true, timeout: helperTimeoutMs, maxBuffer: 64 * 1024,
         });
       } catch (error) {
-        // ENOENT/ENOTDIR are pre-spawn errors: even a write has not touched credentials yet.
-        if (attempt !== 0 || !isMissingPath(error)) throw error;
+        if (!(error instanceof CredentialProcessError) || error.stage !== "start") throw error;
+        this.#repairRequired = true;
+        if (attempt !== 0 || operation === "write") throw error;
+        console.warn("[antigravity-accounts] WinCred helper will be rebuilt after start failure: " + error.message);
       }
     }
   }
 
-  async #invoke(args: readonly string[], operation: "read" | "write" | "agy-pids"): Promise<Record<string, unknown>> {
+  async #invoke(args: readonly string[], operation: Operation): Promise<Record<string, unknown>> {
     let raw: string;
     let stderr = "";
     try {
       if (this.#injectedRunner) {
         raw = await this.#injectedRunner.run(args, operation);
       } else if (this.#platform === "win32") {
-        ({ stdout: raw, stderr } = await this.#runWindows(args));
+        ({ stdout: raw, stderr } = await this.#runWindows(args, operation));
       } else if (this.#platform === "linux") {
         // -c takes a small, fixed source argument, keeps stdin free, and needs no staged .py or checkout cwd.
-        ({ stdout: raw, stderr } = await execFileAsync(this.#pythonPath, ["-c", LINUX_CRED_HELPER, ...args], {
+        ({ stdout: raw, stderr } = await runCredentialProcess(operation, this.#pythonPath, ["-c", LINUX_CRED_HELPER, ...args], {
           cwd: posix.sep, timeout: helperTimeoutMs, maxBuffer: 64 * 1024,
         }));
       } else {
@@ -213,24 +263,26 @@ export class WinCredService {
       }
     } catch (error) {
       if (error instanceof WinCredError) throw error;
-      const code = isMissingPath(error) && this.#platform === "linux"
+      const processError = error instanceof CredentialProcessError ? error : null;
+      const code = processError?.missing && this.#platform === "linux"
         ? "CONFIGURATION"
         : operation === "write" ? "UNKNOWN_RESULT" : "UNAVAILABLE";
-      throw new WinCredError(code, subprocessFailure(error, operation + " helper", helperTimeoutMs));
+      throw new WinCredError(code, processError?.message ?? "stage=start action=" + operation + " helper invocation failed");
     }
     const safeStderr = safeStderrTail(stderr);
-    const detail = (text: string) => operation + " helper " + text + (safeStderr ? " stderr=" + safeStderr : "");
+    const detail = (stage: "parse" | "exit", text: string) => "stage=" + stage + " action=" + operation +
+      " exit=0 " + text + (safeStderr ? " diagnostic=" + safeStderr : "");
     let result: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(raw.trim());
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid JSON object");
       result = parsed as Record<string, unknown>;
     } catch {
-      throw new WinCredError(operation === "write" ? "UNKNOWN_RESULT" : "INVALID_RESPONSE", detail("exit=0 invalid JSON"));
+      throw new WinCredError(operation === "write" ? "UNKNOWN_RESULT" : "INVALID_RESPONSE", detail("parse", "invalid JSON"));
     }
-    if (result.status === "unavailable") throw new WinCredError("UNAVAILABLE", detail("exit=0 status=unavailable"));
+    if (result.status === "unavailable") throw new WinCredError("UNAVAILABLE", detail("exit", "status=unavailable"));
     if (result.status === "unknown-result" && operation === "write") {
-      throw new WinCredError("UNKNOWN_RESULT", detail("exit=0 status=unknown-result"));
+      throw new WinCredError("UNKNOWN_RESULT", detail("exit", "status=unknown-result"));
     }
     return result;
   }

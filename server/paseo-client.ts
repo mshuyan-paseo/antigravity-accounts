@@ -315,6 +315,7 @@ export class PaseoLocalClient {
   readonly #whichNodePaths?: readonly string[];
   #client: DaemonHostClient | null = null;
   #connecting: Promise<DaemonHostClient> | null = null;
+  #preparingBridge: Promise<string> | null = null;
   #disposed = false;
 
   constructor(options: {
@@ -431,7 +432,17 @@ export class PaseoLocalClient {
     await client.cancelAgent(agentId);
   }
 
-  async reloadAgent(agentId: string, api?: HostApi): Promise<void> {
+  #prepareBridge(): Promise<string> {
+    if (!this.#preparingBridge) {
+      this.#preparingBridge = ensureStableBridgeFile(this.dataDir).finally(() => {
+        this.#preparingBridge = null;
+      });
+    }
+    return this.#preparingBridge;
+  }
+
+  async reloadAgent(agentId: string, api?: HostApi, managedLaunch = true): Promise<void> {
+    if (managedLaunch) await this.#prepareBridge();
     if (api) {
       const res = await api.agents.ref(agentId).reload();
       if (!res) throw new Error("Paseo 未确认会话重载。");
@@ -484,7 +495,7 @@ export class PaseoLocalClient {
     });
     if (!nodeExe) throw new Error("无法找到本机 node 可执行文件。");
     await Promise.all([access(nodeExe), access(resolvedExe)]);
-    const bridgePath = await ensureStableBridgeFile(this.dataDir);
+    const bridgePath = await this.#prepareBridge();
     return [nodeExe, bridgePath, this.dataDir, resolvedExe, ...original.slice(1)];
   }
 
@@ -530,7 +541,7 @@ export class PaseoLocalClient {
     const currentCmd = asCommandArray(cfg.agents?.providers?.antigravity?.command);
     if (!currentCmd || !this.isManagedCommand(currentCmd)) return false;
 
-    const stableBridge = await ensureStableBridgeFile(this.dataDir);
+    const stableBridge = await this.#prepareBridge();
     const desiredCmd = [currentCmd[0]!, stableBridge, this.dataDir, ...currentCmd.slice(3)];
 
     const norm = (p: string) => (this.#platform === "win32" ? resolve(p).toLowerCase() : resolve(p));

@@ -37,7 +37,9 @@
 
 ## 运行时资产和 Debian 复验
 
-维护源码在 runtime/。修改后运行 npm run generate:runtime，将生成模块一起提交。发布安装构建也执行生成，测试校验三份内嵌内容与源码一致。运行时不读取这些文件的 checkout 路径。Linux 用 python3 -c 执行固定短源码，子进程从 / 启动，不需要脚本落地或继承 checkout 工作目录。Windows 把 C# 写入 plugin-data/bin，保留按内容哈希命名的 EXE，缺失时重建。桥脚本原子写到 plugin-data/runtime 的固定路径，哈希相同不重写，丢失由已有准备或巡检路径恢复。仍有用于读取主机连接和 provider 配置的 Paseo config.json 访问，不再读取插件安装路径。
+维护源码在 runtime/。修改后运行 npm run generate:runtime，将生成模块一起提交。发布安装构建也执行生成，测试校验三份内嵌内容与源码一致。运行时不读取这些文件的 checkout 路径。Linux 用 python3 -c 执行固定短源码，子进程从 / 启动，不需要脚本落地或继承 checkout 工作目录。Windows 把 C# 写入 plugin-data/bin，EXE 按内嵌源文件的哈希命名、从临时文件原子发布。每次调用原生助手前对照编译记录的 SHA-256 校验 EXE，文件缺失或内容不符就重建。校验通过但无法启动时，只读请求重编译并补试一次。写请求不补发，已启动但没有可确认结果的写请求维持 UNKNOWN_RESULT。日志区分资源准备、编译、启动、超时、退出和解析，只记录脱敏诊断，不输出命令参数或原始 stderr。
+
+同组织 dsh-orchestrator 的 dsh-launcher.ts 与 managed-provider.ts 在每次插件接管的连接前复核内嵌 launcher。本插件也在管理命令准备、插件主动重载和巡检时按内容哈希复核桥脚本，保持 plugin-data/runtime 的固定路径并原子替换。Paseo 直接运行已配置的命令时不经过插件重载入口，仍由当前巡检恢复稳定副本。未改宿主、钩子或使用私有 pluginDirectory。仍有用于读取主机连接和 provider 配置的 Paseo config.json 访问，不再读取插件安装路径。
 
 在 Debian 13 临时克隆候选提交，使用 Node.js 24、python3 和 python3-dbus。在仓库根目录运行：
 
