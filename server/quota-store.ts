@@ -151,6 +151,17 @@ export interface QuotaReadEvent {
   transportCode?: string;
 }
 
+/**
+ * Quota reads run for every account on every check cycle. Successful reads and
+ * skips caused by an account's known lock state repeat each cycle and are
+ * already visible in the UI, so only anomalies deserve a daemon log line.
+ */
+export function shouldLogQuotaRead(event: QuotaReadEvent): boolean {
+  if (event.result === "ok") return false;
+  if (event.result === "skipped") return event.reason === "DEADLINE";
+  return true;
+}
+
 function maskedAccount(email: string | undefined): string {
   return email ? "email#" + createHash("sha256").update(email.toLowerCase()).digest("hex").slice(0, 10) : "unknown";
 }

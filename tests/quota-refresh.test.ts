@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BackendError, type BackendAccount, type BackendQuota } from "../server/managed-backend.ts";
-import { QuotaStore, type QuotaReadEvent } from "../server/quota-store.ts";
+import { QuotaStore, shouldLogQuotaRead, type QuotaReadEvent } from "../server/quota-store.ts";
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -138,4 +138,15 @@ test("election retains two workers and the existing per-attempt timeout", async 
   releasePair.resolve();
   assert.deepEqual((await sampling).map((s) => s.source), ["live", "live", "live"]);
   assert.equal(maxInFlight, 2);
+});
+
+test("quota reads log only anomalies, not routine successes or known account locks", () => {
+  const base = { account: "email#0123456789", source: "scheduled", attempt: 1, durationMs: 5 } as const;
+  assert.equal(shouldLogQuotaRead({ ...base, result: "ok" }), false);
+  assert.equal(shouldLogQuotaRead({ ...base, result: "skipped", reason: "restricted" }), false);
+  assert.equal(shouldLogQuotaRead({ ...base, result: "skipped", reason: "validation-required" }), false);
+  assert.equal(shouldLogQuotaRead({ ...base, result: "skipped", reason: "DEADLINE" }), true);
+  for (const result of ["failed", "empty", "restricted", "forbidden"] as const) {
+    assert.equal(shouldLogQuotaRead({ ...base, result }), true, result);
+  }
 });

@@ -8,7 +8,7 @@ import {
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { inspectManagementChangeGuard, type ManagementChangeMode } from "./server/management-guard.ts";
 import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
-import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "./server/quota-store.ts";
+import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type NormalizedAccountQuota, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
@@ -124,9 +124,7 @@ export default function contribute(server: PluginServerContext) {
   const quotaStore = new QuotaStore(backend, {
     onProgress: notifySubscribers,
     onRead: (event) => {
-      const message = "[antigravity-accounts] quota " + JSON.stringify(event);
-      if (event.result === "failed") console.warn(message);
-      else console.info(message);
+      if (shouldLogQuotaRead(event)) console.warn("[antigravity-accounts] quota " + JSON.stringify(event));
     },
   });
   const stateStore = new StateStore(dataDir);

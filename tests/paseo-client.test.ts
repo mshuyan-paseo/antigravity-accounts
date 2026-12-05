@@ -16,6 +16,22 @@ function posixAlias(winPath: string): string {
   return winPath.replace(/^[A-Za-z]:/, "").split(sep).join("/");
 }
 
+const initialCwd = process.cwd();
+
+// Linux code paths receive POSIX-style aliases of real files. On Windows a
+// drive-less path resolves against the current drive, so keep the temp
+// directory's drive current while the test uses it.
+async function posixTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  if (process.platform === "win32") process.chdir(dir);
+  return dir;
+}
+
+async function removePosixTempDir(dir: string): Promise<void> {
+  if (process.platform === "win32") process.chdir(initialCwd);
+  await rm(dir, { recursive: true, force: true });
+}
+
 test("recognizes both antigravity and antigravity-forms providers and lists their sessions", async () => {
   assert.equal(isAntigravityProvider("antigravity"), true);
   assert.equal(isAntigravityProvider("antigravity/gemini-2.5-pro"), true);
@@ -202,7 +218,7 @@ test("isAgyExecutablePath matches agy.exe on Windows and agy on Linux", () => {
 });
 
 test("resolveDefaultAgyExecutable finds Linux agy under ~/.local/bin via HOME", async () => {
-  const fakeHome = await mkdtemp(join(repoRoot, ".tmp-linux-home-"));
+  const fakeHome = await posixTempDir("ag-linux-home-");
   try {
     const binDir = join(fakeHome, ".local", "bin");
     await mkdir(binDir, { recursive: true });
@@ -217,13 +233,13 @@ test("resolveDefaultAgyExecutable finds Linux agy under ~/.local/bin via HOME", 
     });
     assert.equal(found, `${aliasHome}/.local/bin/agy`);
   } finally {
-    await rm(fakeHome, { recursive: true, force: true });
+    await removePosixTempDir(fakeHome);
   }
 });
 
 test("prepareManagedCommand on Linux ignores Electron Paseo.bin and wraps a real node", async () => {
   const prevHome = process.env.PASEO_HOME;
-  const fakeHome = await mkdtemp(join(repoRoot, ".tmp-linux-cmd-"));
+  const fakeHome = await posixTempDir("ag-linux-cmd-");
   process.env.PASEO_HOME = fakeHome;
   try {
     const agyDir = join(fakeHome, "bin");
@@ -260,13 +276,13 @@ test("prepareManagedCommand on Linux ignores Electron Paseo.bin and wraps a real
   } finally {
     if (prevHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = prevHome;
-    await rm(fakeHome, { recursive: true, force: true });
+    await removePosixTempDir(fakeHome);
   }
 });
 
 test("prepareManagedCommand on Linux refuses when no genuine node exists (no Paseo.bin or bare node fallback)", async () => {
   const prevHome = process.env.PASEO_HOME;
-  const fakeHome = await mkdtemp(join(repoRoot, ".tmp-linux-nonode-"));
+  const fakeHome = await posixTempDir("ag-linux-nonode-");
   process.env.PASEO_HOME = fakeHome;
   try {
     const agyDir = join(fakeHome, "bin");
@@ -295,12 +311,12 @@ test("prepareManagedCommand on Linux refuses when no genuine node exists (no Pas
   } finally {
     if (prevHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = prevHome;
-    await rm(fakeHome, { recursive: true, force: true });
+    await removePosixTempDir(fakeHome);
   }
 });
 
 test("resolveDefaultNodeExecutable rejects Electron binaries and finds node via injected paths on Linux", async () => {
-  const fakeDir = await mkdtemp(join(repoRoot, ".tmp-node-"));
+  const fakeDir = await posixTempDir("ag-linux-node-");
   try {
     const fakeNodeWin = join(fakeDir, "node");
     await writeFile(fakeNodeWin, "stub-node", "utf8");
@@ -322,12 +338,12 @@ test("resolveDefaultNodeExecutable rejects Electron binaries and finds node via 
     });
     assert.equal(none, null);
   } finally {
-    await rm(fakeDir, { recursive: true, force: true });
+    await removePosixTempDir(fakeDir);
   }
 });
 
 test("resolveDefaultNodeExecutable on win32 prefers a node.exe execPath and fails closed otherwise", async () => {
-  const fakeDir = await mkdtemp(join(repoRoot, ".tmp-node-win-"));
+  const fakeDir = await mkdtemp(join(tmpdir(), "ag-node-win-"));
   try {
     const fakeNodeExe = join(fakeDir, "node.exe");
     await writeFile(fakeNodeExe, "stub-node", "utf8");
@@ -351,7 +367,7 @@ test("resolveDefaultNodeExecutable on win32 prefers a node.exe execPath and fail
 });
 
 test("resolveDefaultNodeExecutable on win32 resolves nvm-windows via whichPaths or PATH and skips non-node.exe", async () => {
-  const fakeDir = await mkdtemp(join(repoRoot, ".tmp-node-win-nvm-"));
+  const fakeDir = await mkdtemp(join(tmpdir(), "ag-node-win-nvm-"));
   try {
     const nvmDir = join(fakeDir, "nvm4w", "nodejs");
     await mkdir(nvmDir, { recursive: true });
