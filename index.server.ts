@@ -148,6 +148,7 @@ export default function contribute(server: PluginServerContext) {
   let scheduledRecoveryAttemptedForRefreshAt = 0;
   let forceActivePoll = false;
   let activePollRequiredAfter = 0;
+  let pokedDemand: { model?: string; expiresAt: number } | null = null;
   let softSwitchCooldownUntil = 0;
   let softSwitchAbortStreak = 0;
   let standbyPrefetchPromise: Promise<void> | null = null;
@@ -202,6 +203,14 @@ export default function contribute(server: PluginServerContext) {
 
   const broker = new RuntimeBroker(dataDir, {
     onChanged: notifySubscribers,
+    onPokeQuotaCheck: (event) => {
+      if (disposed || !runtimeManaged) return;
+      const now = Date.now();
+      pokedDemand = event.model ? { model: event.model, expiresAt: now + 2 * 60_000 } : null;
+      forceActivePoll = true;
+      activePollRequiredAfter = Math.max(activePollRequiredAfter, now);
+      wakeTick();
+    },
     onQuotaStop: (event) => {
       void (async () => {
         if (disposed || !runtimeManaged) return;
@@ -605,7 +614,7 @@ export default function contribute(server: PluginServerContext) {
         const activeAccount = quotaStore.findAccountByEmail(activeEmail);
         if (lastDecisionAccountId !== null && activeAccount?.id !== lastDecisionAccountId) {
           clearDecision(true);
-        } else if (liveSessions.length === 0 && !hasActiveResumes) {
+        } else if (!stateStore.current.autoSwitchEnabled && liveSessions.length === 0 && !hasActiveResumes) {
           clearDecision();
         }
         if (autoSwitchBackoffAccountId !== null && activeAccount?.id !== autoSwitchBackoffAccountId) {
@@ -685,7 +694,7 @@ export default function contribute(server: PluginServerContext) {
             nextDelay = Math.min(nextDelay, UNCONFIRMED_NOTICE_POLL_MS);
           }
 
-          if (stateStore.current.autoSwitchEnabled && !engine.inFlight && (liveSessions.length > 0 || hasActiveResumes) &&
+          if (stateStore.current.autoSwitchEnabled && !engine.inFlight &&
               (!engine.transaction || ["ready", "canceled"].includes(engine.transaction.phase))) {
             if (Date.now() < autoSwitchBackoffUntil) {
               nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
@@ -821,11 +830,15 @@ export default function contribute(server: PluginServerContext) {
     const demandSessions = activeRunningSessions.length > 0 || confirmedQuotaStops.length > 0
       ? activeRunningSessions
       : liveSessions;
-    const modelIds = [
-      ...demandSessions.flatMap((s) => (s.modelId ? [s.modelId] : [])),
-      ...confirmedQuotaStops.flatMap((r) => (r.modelId ? [r.modelId] : [])),
-    ];
-    if (!modelIds.length) return null;
+    const activePoked = pokedDemand && pokedDemand.expiresAt > now ? pokedDemand : null;
+    if (pokedDemand && pokedDemand.expiresAt <= now) pokedDemand = null;
+    const modelIds = liveSessions.length > 0 || confirmedQuotaStops.length > 0
+      ? [
+          ...demandSessions.flatMap((s) => (s.modelId ? [s.modelId] : [])),
+          ...confirmedQuotaStops.flatMap((r) => (r.modelId ? [r.modelId] : [])),
+        ]
+      : activePoked?.model ? [activePoked.model] : [];
+    if ((liveSessions.length > 0 || confirmedQuotaStops.length > 0) && !modelIds.length) return null;
 
     const triggerSource: ElectionAuditEntry["triggerSource"] =
       confirmedQuotaStops.some((r) => r.origin === "quota-error") ? "quota-error"
@@ -833,7 +846,6 @@ export default function contribute(server: PluginServerContext) {
       : "quota-zero";
 
     const idleSoftSwitchEligible =
-      liveSessions.length > 0 &&
       activeRunningSessions.length === 0 &&
       !broker.snapshot().some((b) => b.busy) &&
       !state.pendingResumes.some((r) => r.dispatchState !== "needs-user-check") &&
@@ -988,7 +1000,7 @@ export default function contribute(server: PluginServerContext) {
     const eligibleId = (id?: string) =>
       id && quotaStore.getAccount(id) && !quotaStore.getUnavailability(id) ? id : undefined;
     const decisionForActive =
-      lastDecision && activeAccount && lastDecisionAccountId === activeAccount.id && (liveSessionsCount > 0 || hasPendingResumesForSnapshot)
+      lastDecision && activeAccount && lastDecisionAccountId === activeAccount.id && (autoEnabled || liveSessionsCount > 0 || hasPendingResumesForSnapshot)
         ? lastDecision
         : null;
     const autoBackingOff = autoEnabled && !engine.inFlight && Date.now() < autoSwitchBackoffUntil;

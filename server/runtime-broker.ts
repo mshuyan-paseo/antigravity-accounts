@@ -23,6 +23,11 @@ export interface BridgeQuotaStop {
   at: number;
 }
 
+export interface PokeQuotaCheckEvent {
+  model?: string;
+  at: number;
+}
+
 interface ConnectionState extends BridgeSnapshot {
   socket: Socket;
   authenticated: boolean;
@@ -69,17 +74,23 @@ export class RuntimeBroker {
   readonly #sockets = new Set<Socket>();
   readonly #onChanged?: () => void;
   readonly #onQuotaStop?: (event: BridgeQuotaStop) => void;
+  readonly #onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
   #server: Server | null = null;
   #blocked = false;
   #disposed = false;
 
   constructor(
     dataDir: string,
-    options: { onChanged?: () => void; onQuotaStop?: (event: BridgeQuotaStop) => void } = {},
+    options: {
+      onChanged?: () => void;
+      onQuotaStop?: (event: BridgeQuotaStop) => void;
+      onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
+    } = {},
   ) {
     this.dataDir = dataDir;
     this.#onChanged = options.onChanged;
     this.#onQuotaStop = options.onQuotaStop;
+    this.#onPokeQuotaCheck = options.onPokeQuotaCheck;
     const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
     this.address = process.platform === "win32"
       ? `\\\\.\\pipe\\paseo-agy-${suffix}`
@@ -282,13 +293,25 @@ export class RuntimeBroker {
   #receive(socket: Socket, msg: Record<string, unknown>): void {
     const existing = this.#connections.get(socket);
     if (!existing) {
-      if (msg.type !== "hello" || typeof msg.token !== "string" || msg.token.length !== this.token.length) {
+      if (typeof msg.token !== "string" || msg.token.length !== this.token.length) {
         socket.destroy();
         return;
       }
       const supplied = Buffer.from(msg.token, "utf8");
       const expected = Buffer.from(this.token, "utf8");
       if (!timingSafeEqual(supplied, expected)) {
+        socket.destroy();
+        return;
+      }
+      if (msg.type === "poke-quota-check") {
+        const rawModel = typeof msg.model === "string" ? msg.model.trim() : "";
+        const model = rawModel.length > 0 && rawModel.length <= 128 ? rawModel : undefined;
+        this.#onPokeQuotaCheck?.({ ...(model ? { model } : {}), at: Date.now() });
+        writeJson(socket, { type: "poke-ack", ok: true });
+        socket.end();
+        return;
+      }
+      if (msg.type !== "hello") {
         socket.destroy();
         return;
       }
