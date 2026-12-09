@@ -77,6 +77,7 @@ export class RuntimeBroker {
   readonly #onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
   #server: Server | null = null;
   #blocked = false;
+  readonly #allowedAgentIds = new Set<string>();
   #disposed = false;
 
   constructor(
@@ -162,17 +163,29 @@ export class RuntimeBroker {
     }
   }
 
-  setGate(blocked: boolean): void {
+  #isConnectionBlocked(entry: { agentId: string | null }): boolean {
+    return this.#blocked && !(entry.agentId !== null && this.#allowedAgentIds.has(entry.agentId));
+  }
+
+  setGate(blocked: boolean, options?: { allowAgentIds?: readonly string[] }): void {
     this.#blocked = blocked;
+    this.#allowedAgentIds.clear();
+    if (blocked && options?.allowAgentIds?.length) {
+      for (const id of options.allowAgentIds) this.#allowedAgentIds.add(id);
+    }
     for (const entry of this.#connections.values()) {
       if (entry.authenticated && !entry.exited) {
-        writeJson(entry.socket, { type: "gate", blocked });
+        writeJson(entry.socket, { type: "gate", blocked: this.#isConnectionBlocked(entry) });
       }
     }
   }
 
   isBlocked(): boolean {
     return this.#blocked;
+  }
+
+  isAgentBlocked(agentId: string): boolean {
+    return this.#blocked && !this.#allowedAgentIds.has(agentId);
   }
 
   snapshot(): BridgeSnapshot[] {
@@ -188,9 +201,10 @@ export class RuntimeBroker {
     return [...this.#connections.values()].every((entry) => !entry.authenticated || entry.exited || !entry.busy);
   }
 
-  async closeAll(timeoutMs = 8_000): Promise<void> {
+  async closeAll(timeoutMs = 8_000): Promise<string[]> {
     const active = [...this.#connections.values()].filter((entry) => entry.authenticated && !entry.exited);
-    if (!active.length) return;
+    const closedAgentIds = [...new Set(active.map((e) => e.agentId).filter((id): id is string => Boolean(id)))];
+    if (!active.length) return [];
     const expiresAt = Date.now() + timeoutMs;
     const closeId = randomBytes(8).toString("hex");
     for (const entry of active) {
@@ -198,7 +212,7 @@ export class RuntimeBroker {
     }
     while (Date.now() < expiresAt) {
       const remaining = [...this.#connections.values()].some((entry) => entry.authenticated && !entry.exited);
-      if (!remaining) return;
+      if (!remaining) return closedAgentIds;
       await sleep(30);
     }
     throw new Error("仍有旧 AGY 进程尚未在时限内退出。");
@@ -333,13 +347,14 @@ export class RuntimeBroker {
           : [],
       };
       this.#connections.set(socket, state);
-      writeJson(socket, { type: "gate", blocked: this.#blocked });
+      writeJson(socket, { type: "gate", blocked: this.#isConnectionBlocked(state) });
       this.#onChanged?.();
       return;
     }
 
     switch (msg.type) {
       case "state": {
+        const prevAgentId = existing.agentId;
         existing.agentId = typeof msg.agentId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(msg.agentId) ? msg.agentId : existing.agentId;
         existing.childPid = pidOf(msg.childPid) ?? existing.childPid;
         existing.email = emailOf(msg.email);
@@ -349,6 +364,9 @@ export class RuntimeBroker {
         existing.sessionIds = Array.isArray(msg.sessionIds)
           ? msg.sessionIds.filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 128).slice(0, 128)
           : [];
+        if (existing.agentId !== prevAgentId && this.#blocked) {
+          writeJson(existing.socket, { type: "gate", blocked: this.#isConnectionBlocked(existing) });
+        }
         this.#onChanged?.();
         return;
       }

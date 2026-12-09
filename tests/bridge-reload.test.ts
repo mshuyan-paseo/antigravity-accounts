@@ -165,6 +165,89 @@ test("agy-bridge survives RuntimeBroker restart (plugin reload), gates prompts, 
   }
 });
 
+test("RuntimeBroker per-agent gate allows whitelisted sessions, blocks others, and closeAll returns closed agentIds", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-per-agent-gate-"));
+  const broker = new RuntimeBroker(dir);
+  await broker.start();
+  const bridgeScript = await ensureStableBridgeFile(dir);
+
+  const spawnBridge = (agentId: string, email: string) => {
+    const child = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
+      env: { ...process.env, AGY_ACCOUNT_MANAGER_AGENT_ID: agentId, TEST_RUNTIME_EMAIL: email },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const frames: Array<Record<string, unknown>> = [];
+    const rl = createInterface({ input: child.stdout! });
+    rl.on("line", (line) => { frames.push(JSON.parse(line)); });
+    const send = (msg: Record<string, unknown>) => child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+    const waitFrame = async (id: string | number) => {
+      await waitFor(() => frames.some((f) => f.id === id));
+      return frames.find((f) => f.id === id)!;
+    };
+    return { child, frames, rl, send, waitFrame };
+  };
+
+  const b1 = spawnBridge("agent-1", "gate-one@example.test");
+  const b2 = spawnBridge("agent-2", "gate-two@example.test");
+  try {
+    for (const [b, nativeId] of [[b1, "native-g1"], [b2, "native-g2"]] as const) {
+      b.send({ id: 1, method: "initialize" });
+      await b.waitFrame(1);
+      b.send({ id: 2, method: "session/load", params: { sessionId: nativeId } });
+      await b.waitFrame(2);
+    }
+    await waitFor(() => broker.snapshot().some((b) => b.agentId === "agent-1" && b.ready));
+    await waitFor(() => broker.snapshot().some((b) => b.agentId === "agent-2" && b.ready));
+
+    // Per-agent whitelist: agent-1 passes, agent-2 stays blocked while the global gate is on.
+    broker.setGate(true, { allowAgentIds: ["agent-1"] });
+    assert.equal(broker.isBlocked(), true);
+    assert.equal(broker.isAgentBlocked("agent-1"), false);
+    assert.equal(broker.isAgentBlocked("agent-2"), true);
+    await sleep(80);
+
+    b1.send({ id: 10, method: "session/prompt", params: { sessionId: "native-g1", testFrames: [{ id: 10, result: { stopReason: "end_turn" } }] } });
+    const allowedRes = await b1.waitFrame(10);
+    assert.ok(allowedRes.result, "whitelisted agent-1 prompt must reach the child");
+    assert.equal(allowedRes.error, undefined);
+
+    b2.send({ id: 20, method: "session/prompt", params: { sessionId: "native-g2", testFrames: [{ id: 20, result: { stopReason: "end_turn" } }] } });
+    const blockedRes = await b2.waitFrame(20);
+    assert.equal((blockedRes.error as { code?: number })?.code, -32000);
+
+    // Plain setGate(true) keeps the strict machine-wide block (no whitelist).
+    broker.setGate(true);
+    assert.equal(broker.isAgentBlocked("agent-1"), true);
+    await sleep(80);
+    b1.send({ id: 11, method: "session/prompt", params: { sessionId: "native-g1", testFrames: [{ id: 11, result: { stopReason: "end_turn" } }] } });
+    assert.equal(((await b1.waitFrame(11)).error as { code?: number })?.code, -32000);
+
+    // Full unlock lets agent-2 send again.
+    broker.setGate(false);
+    assert.equal(broker.isAgentBlocked("agent-2"), false);
+    await sleep(80);
+    b2.send({ id: 21, method: "session/prompt", params: { sessionId: "native-g2", testFrames: [{ id: 21, result: { stopReason: "end_turn" } }] } });
+    const unblockedRes = await b2.waitFrame(21);
+    assert.ok(unblockedRes.result);
+    assert.equal(unblockedRes.error, undefined);
+
+    // closeAll reports every closed agentId; a follow-up call with no active bridges returns [].
+    const closedIds = await broker.closeAll(5_000);
+    assert.deepEqual([...closedIds].sort(), ["agent-1", "agent-2"]);
+    assert.deepEqual(await broker.closeAll(1_000), []);
+  } finally {
+    for (const b of [b1, b2]) {
+      b.rl.close();
+      if (b.child.exitCode === null) {
+        b.child.stdin!.end();
+        await waitFor(() => b.child.exitCode !== null).catch(() => b.child.kill());
+      }
+    }
+    await broker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("agy-bridge detects nested structured quota errors in error.data and error.data.error without false positives", async () => {
   const dir = await mkdtemp(join(tmpdir(), "bridge-nested-quota-"));
   const quotaStops: BridgeQuotaStop[] = [];

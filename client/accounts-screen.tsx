@@ -189,6 +189,8 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
         toast.show("已移除该账号授权", { variant: "success" });
       } else if (input.action === "skip-recovery") {
         toast.show("已跳过异常会话并解除发送锁定", { variant: "success" });
+      } else if (input.action === "reload-session") {
+        toast.show("已重新加载该会话", { variant: "success" });
       }
       if (input.action === "authorize" && reply.snapshot.operationId &&
           latest.current?.epoch === reply.snapshot.epoch &&
@@ -702,6 +704,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
                 hostId={host.id}
                 navigation={navigation}
                 onRetryResume={(agentId) => void run({ action: "retry-resume", agentId })}
+                onReloadSession={(agentId) => void run({ action: "reload-session", agentId })}
               />
             )}
           </>
@@ -1305,7 +1308,7 @@ function QuotaMiniPanel({
 }
 
 function SessionsPanel({
-  styles, theme, sessions, pending, connectionError, hostId, navigation, onRetryResume,
+  styles, theme, sessions, pending, connectionError, hostId, navigation, onRetryResume, onReloadSession,
 }: {
   styles: Styles;
   theme: Theme;
@@ -1315,6 +1318,7 @@ function SessionsPanel({
   hostId: string;
   navigation?: Navigation;
   onRetryResume(agentId: string): void;
+  onReloadSession(agentId: string): void;
 }) {
   if (sessions.length === 0) {
     return (
@@ -1348,7 +1352,7 @@ function SessionsPanel({
             </View>
             <Text selectable style={styles.muted}>{session.accountEmail ?? "实际登录尚未核验"}</Text>
             {session.detail && <Text style={styles.body}>{session.detail}</Text>}
-            {(session.needsUserCheck || navigation?.openAgent) && (
+            {(session.needsUserCheck || session.canReload || navigation?.openAgent) && (
               <View style={styles.actions}>
                 {navigation?.openAgent && (
                   <Action
@@ -1368,6 +1372,16 @@ function SessionsPanel({
                     primary
                     disabled={pending || connectionError}
                     onPress={() => onRetryResume(session.id)}
+                  />
+                )}
+                {session.canReload && (
+                  <Action
+                    styles={styles}
+                    theme={theme}
+                    icon="RotateCw"
+                    label="重新加载"
+                    disabled={pending || connectionError}
+                    onPress={() => onReloadSession(session.id)}
                   />
                 )}
               </View>

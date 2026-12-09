@@ -15,6 +15,7 @@ const DISPATCH_CHECK_TIMEOUT_MS = 60_000;
 const MAX_NON_TARGET_RETRIES = 3;
 const MAX_TARGET_FALLBACKS = 12;
 const MAX_POST_WRITE_RELOAD_ROUNDS = 2;
+const MAX_PARTIAL_RECOVERY_ROUNDS = 2;
 const PID_EXIT_POLL_ATTEMPTS = 25;
 const PID_EXIT_POLL_INTERVAL_MS = 150;
 
@@ -79,8 +80,8 @@ export interface TransactionDeps {
   listAgyPids: () => Promise<number[]>;
   isManagedLaunch: () => Promise<boolean>;
   bridges: () => BridgeSnapshot[];
-  setGate: (blocked: boolean) => void;
-  closeBridges: (timeoutMs?: number) => Promise<void>;
+  setGate: (blocked: boolean, options?: { allowAgentIds?: readonly string[] }) => void;
+  closeBridges: (timeoutMs?: number) => Promise<string[] | void>;
   listSessions: (api?: HostApi) => Promise<ManagedSessionSummary[]>;
   fetchAgent: (agentId: string) => Promise<AgentDetail | null>;
   fetchTailTimeline: (agentId: string) => Promise<TimelineTail>;
@@ -169,9 +170,28 @@ export class SwitchEngine {
       this.#deps.setGate(true);
       await this.#reconcileInterruptedOnStartup(tx);
     } else if (tx.phase === "recovery") {
-      this.#deps.setGate(true);
+      const current = await this.#deps.readCurrentEmail(true).catch(() => null);
+      if (sameEmail(current, tx.targetEmail) && !tx.excludedAccountIds?.includes(tx.accountId)) {
+        this.#syncRecoveryGate(tx, tx.outcomes);
+      } else {
+        this.#deps.setGate(true);
+      }
     } else {
       this.#deps.setGate(false);
+    }
+  }
+
+  /**
+   * Keeps the global gate closed while letting every already-verified healthy session send
+   * messages immediately. Only call AFTER the target credential is committed (recovery/reload
+   * phases); draining/switching before the write must keep using the plain setGate(true).
+   */
+  #syncRecoveryGate(tx: SwitchTransaction, outcomes: SwitchTransaction["outcomes"]): void {
+    const verifiedIds = tx.ids.filter((id) => outcomes[id]?.verified);
+    if (verifiedIds.length > 0) {
+      this.#deps.setGate(true, { allowAgentIds: verifiedIds });
+    } else {
+      this.#deps.setGate(true);
     }
   }
 
@@ -203,6 +223,7 @@ export class SwitchEngine {
       excludedAccountIds: [],
       attemptCount: 1,
       reloadFailureRounds: 0,
+      partialRecoveryRounds: 0,
       auto: req.auto,
       allowInterrupt: req.softSwitch ? false : req.allowInterrupt !== false,
       ...(req.softSwitch ? { softSwitch: true } : {}),
@@ -293,6 +314,7 @@ export class SwitchEngine {
         ...(next.requiredGroups?.length ? { requiredGroups: [...next.requiredGroups] } : {}),
         outcomes: {},
         reloadFailureRounds: 0,
+        partialRecoveryRounds: 0,
         phase: "draining",
         attemptCount: (tx.attemptCount ?? 1) + 1,
         detail: `${failedDetail} 已排除 ${tx.targetEmail}，改为切换到 ${next.email}。`,
@@ -334,6 +356,7 @@ export class SwitchEngine {
         return "stop";
       },
       (next) => this.#saveTx(next),
+      true,
     );
   }
 
@@ -341,11 +364,17 @@ export class SwitchEngine {
    * Single escalation decision for incomplete post-write reloads, shared by #runSwitch and
    * #recoverPostWriteReload. Only a fully unverified, non-native-mismatch, non-workspace-missing
    * remainder advances reloadFailureRounds and may exclude the target account.
+   *
+   * When at least one session is verified (target account proven healthy), individual wedged
+   * sessions get a bounded number of recovery retries (MAX_PARTIAL_RECOVERY_ROUNDS) and are then
+   * auto-isolated as skipped so they can never lock the whole machine. `isRecoveryRetry` marks
+   * post-write recovery rounds (#recoverPostWriteReload); the initial switch pass passes false.
    */
   async #handleIncompleteReload(
-    verifyRes: { outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction },
+    verifyRes: { outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[] },
     escalate: (input: { reasonCode: string; detail: string; nextRounds: number }) => Promise<"retry" | "stop">,
     saveRecovery: (next: SwitchTransaction) => Promise<void>,
+    isRecoveryRetry: boolean,
   ): Promise<"retry" | "stop"> {
     const verifyTx = verifyRes.tx;
     const outcomes = verifyRes.outcomes;
@@ -370,19 +399,69 @@ export class SwitchEngine {
         phase: "recovery",
         outcomes,
         reloadFailureRounds: nextRounds,
+        partialRecoveryRounds: 0,
         detail: "新账号会话尚未就绪，将自动重试一次，若仍失败将排除该账号并改切备用账号。",
       });
       return "stop";
     }
 
-    if (verifiedCount > 0 && (verifyTx.reloadFailureRounds ?? 0) > 0) {
+    if (verifiedCount > 0 && unsettled.length > 0) {
+      this.#syncRecoveryGate(verifyTx, outcomes);
+      const nextPartialRounds = isRecoveryRetry ? (verifyTx.partialRecoveryRounds ?? 0) + 1 : 0;
+      if (nextPartialRounds < MAX_PARTIAL_RECOVERY_ROUNDS) {
+        await saveRecovery({
+          ...verifyTx,
+          phase: "recovery",
+          outcomes,
+          reloadFailureRounds: 0,
+          partialRecoveryRounds: nextPartialRounds,
+          detail: `已核对 ${verifiedCount} 个健康会话并恢复其消息发送；其余 ${unsettled.length} 个异常会话将自动重试恢复。`,
+        });
+        return "stop";
+      }
+
+      // Bounded retries exhausted: auto-isolate every wedged session that is NOT still running
+      // inside a live old-account bridge. Sessions whose deletion could not be confirmed because
+      // of a transient list/fetch failure stay unsettled so the prune path can remove them on a
+      // clean read (transient failures must never prune or wedge recovery).
+      const uncertain = new Set(verifyRes.uncertainIds);
+      for (const id of unsettled) {
+        if (uncertain.has(id)) continue;
+        const b = this.#deps.bridges().find((bridge) => bridge.agentId === id);
+        if (!(b && b.ready && b.email && !sameEmail(b.email, verifyTx.targetEmail))) {
+          outcomes[id] = { email: outcomes[id]?.email ?? null, verified: false, skipped: true, reason: outcomes[id]?.reason ?? "reload-failed" };
+        }
+      }
+      if (verifyTx.ids.every((id) => outcomes[id]?.verified || outcomes[id]?.skipped)) {
+        const skippedCount = verifyTx.ids.filter((id) => outcomes[id]?.skipped).length;
+        this.#deps.setGate(false);
+        await saveRecovery({
+          ...verifyTx,
+          phase: "ready",
+          outcomes,
+          reloadFailureRounds: 0,
+          partialRecoveryRounds: 0,
+          completedAt: this.#now(),
+          detail: `已切换账号并核对 ${verifiedCount} 个有效会话；${skippedCount} 个异常会话已自动隔离，不影响其他会话使用。`,
+        });
+        this.#triggerResumes("all");
+        return "stop";
+      }
+      const hasOldAccountBridge = unsettled.some((id) => {
+        const b = this.#deps.bridges().find((bridge) => bridge.agentId === id);
+        return Boolean(b && b.ready && b.email && !sameEmail(b.email, verifyTx.targetEmail));
+      });
       await saveRecovery({
         ...verifyTx,
         phase: "recovery",
         outcomes,
         reloadFailureRounds: 0,
-        detail: "部分会话尚未完成新账号核验，将自动重试恢复。",
+        partialRecoveryRounds: nextPartialRounds,
+        detail: hasOldAccountBridge
+          ? "部分会话仍运行在旧账号进程中，请关闭或手动重启这些会话；其余已核对会话可正常使用。"
+          : "部分会话尚未完成新账号核验，将自动重试恢复。",
       });
+      return "stop";
     }
     return "stop";
   }
@@ -488,10 +567,35 @@ export class SwitchEngine {
       phase: "ready",
       outcomes,
       reloadFailureRounds: 0,
+      partialRecoveryRounds: 0,
       completedAt: this.#now(),
       detail: "已跳过异常会话并恢复本机消息发送。",
     });
     this.#triggerResumes("all");
+  }
+
+  /**
+   * One-key manual reload confirmation: after the user reloads a skipped/isolated session via
+   * the session panel and its bridge reports the target account, flip its outcome to verified
+   * so the red badge and skip notice clear immediately. Never touches verified outcomes and
+   * only runs while the transaction is ready and the machine is genuinely on the target account.
+   */
+  async markSessionReloaded(agentId: string, email: string): Promise<void> {
+    if (this.#disposed || this.#job) return;
+    const tx = this.transaction;
+    if (!tx || tx.phase !== "ready") return;
+    const outcome = tx.outcomes[agentId];
+    if (!outcome || outcome.verified) return;
+    if (!sameEmail(email, tx.targetEmail)) return;
+    const current = await this.#deps.readCurrentEmail(false).catch(() => null);
+    if (!sameEmail(current, tx.targetEmail)) return;
+    await this.#deps.state.update((draft) => {
+      const t = draft.transaction;
+      if (t && t.id === tx.id && t.phase === "ready" && t.outcomes[agentId] && !t.outcomes[agentId].verified) {
+        t.outcomes[agentId] = { email, verified: true };
+      }
+    });
+    this.#deps.onChanged?.();
   }
 
   async maybeAutoRecover(): Promise<void> {
@@ -878,6 +982,7 @@ export class SwitchEngine {
             ...(next.requiredGroups?.length ? { requiredGroups: [...next.requiredGroups] } : {}),
             outcomes: {},
             reloadFailureRounds: 0,
+            partialRecoveryRounds: 0,
             phase: "draining",
             attemptCount: (currentTx.attemptCount ?? 1) + 1,
             detail: `${detail} 已排除 ${failedEmail}，改为切换到 ${next.email}。`,
@@ -898,6 +1003,11 @@ export class SwitchEngine {
       await this.#saveTx(currentTx);
       return "stop";
     };
+
+    // Single authority for "which sessions will lose their bridge child to closeAll()":
+    // every bridge ever seen connected during draining, plus the freshest session listing.
+    const seenBridgedIds = new Set<string>();
+    let latestSessions: ManagedSessionSummary[] = [];
 
     while (!this.#disposed) {
       let externalBlocked = false;
@@ -958,6 +1068,14 @@ export class SwitchEngine {
           }
           drainOutcome = await handleNonTargetFailure("无法读取 Paseo 会话列表。");
           break;
+        }
+
+        latestSessions = sessions;
+        // Any connected bridge will be killed by closeAll() regardless of ready state, so its
+        // session must enter the reload set even if the live filter dropped it (e.g. gate
+        // rejection turned it into `error` mid-drain).
+        for (const b of bridges) {
+          if (b.agentId) seenBridgedIds.add(b.agentId);
         }
 
         const pendingQuotaIds = new Set(
@@ -1065,8 +1183,9 @@ export class SwitchEngine {
       // Final instantaneous idle check right before shutting down bridges on a soft switch.
       if (isPreCommitSoftSwitch()) {
         const bridgesBusy = this.#deps.bridges().some((b) => b.busy);
-        const latestSessions = bridgesBusy ? null : await this.#deps.listSessions(api).catch(() => null);
-        const sessionsBusy = !latestSessions || latestSessions.some(
+        const idleCheckSessions = bridgesBusy ? null : await this.#deps.listSessions(api).catch(() => null);
+        if (idleCheckSessions) latestSessions = idleCheckSessions;
+        const sessionsBusy = !idleCheckSessions || idleCheckSessions.some(
           (s) => !s.archived && (s.status === "running" || s.status === "waiting_permission"),
         );
         if (bridgesBusy || sessionsBusy || this.#deps.bridges().some((b) => b.busy)) {
@@ -1075,14 +1194,27 @@ export class SwitchEngine {
         }
       }
 
-      // Never glue archived/deleted/closed dead IDs back into the new transaction: keep only
-      // inherited IDs that are still live in the freshly listed sessions (verifiedSessions).
-      const liveIds = new Set(verifiedSessions.map((s) => s.id));
-      const inheritedIds = currentTx.ids.filter((id) => liveIds.has(id));
+      // Never glue archived/deleted dead IDs back into the new transaction. The reload set is
+      // the union of verified live sessions, every session whose bridge was seen connected
+      // (closeAll will kill its child even if the live filter dropped it, e.g. a gate rejection
+      // turned it into `error` mid-drain), and inherited IDs still covered by either source.
+      const nonArchivedById = new Map(latestSessions.filter((s) => !s.archived).map((s) => [s.id, s]));
+      const verifiedIdSet = new Set(verifiedSessions.map((s) => s.id));
+      // Manual switches also restart every non-archived error session so none is left orphaned.
+      const manualErrorIds = currentTx.auto
+        ? []
+        : latestSessions.filter((s) => !s.archived && s.status === "error").map((s) => s.id);
+      const candidateIds = new Set<string>([
+        ...verifiedIdSet,
+        ...seenBridgedIds,
+        ...manualErrorIds,
+        ...currentTx.ids.filter((id) => verifiedIdSet.has(id) || seenBridgedIds.has(id)),
+      ]);
+      const allIds = [...candidateIds].filter((id) => nonArchivedById.has(id));
+      const allIdSet = new Set(allIds);
       for (const id of currentTx.ids) {
-        if (!liveIds.has(id)) delete verifiedNativeIds[id];
+        if (!allIdSet.has(id)) delete verifiedNativeIds[id];
       }
-      const allIds = [...new Set([...inheritedIds, ...verifiedSessions.map((s) => s.id)])];
       currentTx = {
         ...currentTx,
         phase: "switching",
@@ -1094,7 +1226,18 @@ export class SwitchEngine {
 
       let bridgeClosedOk = false;
       try {
-        await this.#deps.closeBridges(8_000);
+        const closedRes = await this.#deps.closeBridges(8_000);
+        // closeAll() is the single authority for what actually died: merge every closed
+        // non-archived session into tx.ids BEFORE writing credentials so nothing it killed
+        // can escape reload verification (no orphans), even if it connected after the last
+        // drain listing.
+        if (Array.isArray(closedRes)) {
+          const extraIds = closedRes.filter((id) => nonArchivedById.has(id) && !currentTx.ids.includes(id));
+          if (extraIds.length) {
+            currentTx = { ...currentTx, ids: [...currentTx.ids, ...extraIds] };
+            await this.#saveTx(currentTx);
+          }
+        }
         // Brief grace wait for OS process handle cleanup.
         for (let i = 0; i < PID_EXIT_POLL_ATTEMPTS; i++) {
           const pids = await this.#deps.listAgyPids();
@@ -1221,6 +1364,7 @@ export class SwitchEngine {
         verifyRes,
         ({ reasonCode, detail }) => handleTargetFailure(currentTx.accountId, currentTx.targetEmail, reasonCode, detail),
         async (next) => { await this.#saveTx({ ...next, excludedAccountIds: [...excluded] }); },
+        false,
       );
       if (incomplete === "retry") continue;
       return;
@@ -1321,14 +1465,17 @@ export class SwitchEngine {
    * Drops archived/deleted/closed session IDs from a transaction before reloading, so dead
    * sessions cannot wedge recovery. A transient list/fetch failure never prunes anything.
    * Mutates `outcomes` in place and returns the (possibly rebuilt) transaction.
+   * `uncertainIds` lists IDs kept only because a transient fetch failure left their deletion
+   * unconfirmed; bounded auto-isolation must defer them to a later clean prune read.
    */
   async #pruneInactiveTxIds(
     tx: SwitchTransaction,
     outcomes: SwitchTransaction["outcomes"],
     api?: HostApi,
-  ): Promise<{ tx: SwitchTransaction; pruned: boolean }> {
+  ): Promise<{ tx: SwitchTransaction; pruned: boolean; uncertainIds: string[] }> {
     const sessions = await this.#deps.listSessions(api).catch(() => null);
-    if (sessions === null) return { tx, pruned: false };
+    if (sessions === null) return { tx, pruned: false, uncertainIds: [] };
+    const uncertainIds: string[] = [];
     const sessionById = new Map(sessions.map((s) => [s.id, s]));
     const pendingQuotaIds = new Set(
       this.#deps.state.current.pendingResumes.filter((r) => r.confirmed && r.origin !== "switch").map((r) => r.agentId),
@@ -1346,13 +1493,14 @@ export class SwitchEngine {
         agent = await this.#deps.fetchAgent(id);
       } catch {
         // Transient fetch failure: keep the ID instead of wrongly dropping a live session.
+        uncertainIds.push(id);
         continue;
       }
       if (agent === null || Boolean(agent.archivedAt) || (agent.status === "closed" && !pendingQuotaIds.has(id))) {
         toPrune.push(id);
       }
     }
-    if (!toPrune.length) return { tx, pruned: false };
+    if (!toPrune.length) return { tx, pruned: false, uncertainIds };
     const pruneSet = new Set(toPrune);
     for (const id of toPrune) delete outcomes[id];
     return {
@@ -1362,22 +1510,24 @@ export class SwitchEngine {
         originalNativeIds: Object.fromEntries(Object.entries(tx.originalNativeIds).filter(([id]) => !pruneSet.has(id))),
       },
       pruned: true,
+      uncertainIds,
     };
   }
 
   async #reloadAndVerify(
     tx: SwitchTransaction,
     api?: HostApi,
-  ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction }> {
+  ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[] }> {
     const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
     const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
     let currentTx = pruneRes.tx;
+    const uncertainIds = new Set(pruneRes.uncertainIds);
     const pendingQuotaIds = new Set(
       this.#deps.state.current.pendingResumes.filter((r) => r.confirmed && r.origin !== "switch").map((r) => r.agentId),
     );
     const isSettled = (id: string) => Boolean(outcomes[id]?.verified || outcomes[id]?.skipped);
 
-    const settleSuccess = async (): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction }> => {
+    const settleSuccess = async (): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[] }> => {
       const verifiedCount = currentTx.ids.filter((id) => outcomes[id]?.verified).length;
       const skippedCount = currentTx.ids.filter((id) => outcomes[id]?.skipped).length;
       this.#deps.setGate(false);
@@ -1391,12 +1541,13 @@ export class SwitchEngine {
         phase: "ready",
         outcomes,
         reloadFailureRounds: 0,
+        partialRecoveryRounds: 0,
         completedAt: this.#now(),
         detail,
       };
       await this.#saveTx(savedTx);
       this.#triggerResumes("all");
-      return { allVerified: true, outcomes, tx: savedTx };
+      return { allVerified: true, outcomes, tx: savedTx, uncertainIds: [...uncertainIds] };
     };
 
     // Nothing left to reload after pruning (or everything already settled): release directly.
@@ -1441,6 +1592,7 @@ export class SwitchEngine {
                 };
               } else {
                 outcomes[id] = { email: null, verified: false, reason: "reload-failed" };
+                if (fetchFailed) uncertainIds.add(id);
               }
             } else if (kind === "workspace-missing") {
               const bridge = this.#deps.bridges().find((b) => b.agentId === id);
@@ -1457,6 +1609,11 @@ export class SwitchEngine {
             }
           }
         }));
+        // Unlock every newly verified healthy session immediately, without waiting for the
+        // whole pass (or the wedged sessions) to finish. Credentials are already committed here.
+        if (!this.#disposed && batch.some((id) => outcomes[id]?.verified)) {
+          this.#syncRecoveryGate(currentTx, outcomes);
+        }
       }
     };
 
@@ -1480,6 +1637,7 @@ export class SwitchEngine {
       "session-missing": "会话已归档或不存在",
     };
     const reasons = [...new Set(unsettled.map((id) => reasonLabels[outcomes[id]?.reason ?? ""] ?? "恢复待核验"))];
+    this.#syncRecoveryGate(currentTx, outcomes);
     const savedTx: SwitchTransaction = {
       ...currentTx,
       phase: "recovery",
@@ -1487,7 +1645,7 @@ export class SwitchEngine {
       detail: `${unsettled.length} 个会话尚未完成新账号核验（${reasons.join("、")}），将自动重试恢复；若该会话已失效可点击跳过异常并解锁。`,
     };
     await this.#saveTx(savedTx);
-    return { allVerified: false, outcomes, tx: savedTx };
+    return { allVerified: false, outcomes, tx: savedTx, uncertainIds: [...uncertainIds] };
   }
 
   async #waitForBridge(

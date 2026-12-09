@@ -44,6 +44,10 @@ function makeHarness(dir: string) {
   let targetFresh: boolean | "by-group" = true;
   let fallbackMode: "default" | "none" = "default";
   let sendBehavior: "deliver" | "zod-error" | "network-timeout" = "deliver";
+  let listSessionsHook: ((callIndex: number) => void) | null = null;
+  let listSessionsCallCount = 0;
+  let closeBridgesResultIds: string[] | null = null;
+  const gateCalls: Array<{ blocked: boolean; allowAgentIds?: string[] }> = [];
   const writeCalls: string[] = [];
   const reloadCalls: string[] = [];
   const cancelCalls: string[] = [];
@@ -146,7 +150,10 @@ function makeHarness(dir: string) {
       listAgyPids: async () => [...[...bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null), ...externalAgyPids],
       isManagedLaunch: async () => true,
       bridges: () => [...bridges.values()],
-      setGate: (blocked) => { gateBlocked = blocked; },
+      setGate: (blocked, options) => {
+        gateBlocked = blocked;
+        gateCalls.push({ blocked, ...(options?.allowAgentIds ? { allowAgentIds: [...options.allowAgentIds] } : {}) });
+      },
       closeBridges: async () => {
         if (closeFailRemaining > 0) {
           closeFailRemaining--;
@@ -156,8 +163,11 @@ function makeHarness(dir: string) {
         const survivors = [...bridges.entries()].filter(([id]) => survivingBridgeIds.has(id));
         bridges.clear();
         for (const [id, b] of survivors) bridges.set(id, b);
+        if (closeBridgesResultIds) return [...closeBridgesResultIds];
       },
       listSessions: async () => {
+        listSessionsCallCount++;
+        listSessionsHook?.(listSessionsCallCount);
         if (listSessionsFailRemaining > 0) {
           listSessionsFailRemaining--;
           throw new Error("daemon list timeout");
@@ -316,6 +326,9 @@ function makeHarness(dir: string) {
     set targetFresh(v: boolean | "by-group") { targetFresh = v; },
     set fallbackMode(v: "default" | "none") { fallbackMode = v; },
     set sendBehavior(v: "deliver" | "zod-error" | "network-timeout") { sendBehavior = v; },
+    set listSessionsHook(v: ((callIndex: number) => void) | null) { listSessionsHook = v; },
+    set closeBridgesResultIds(v: string[] | null) { closeBridgesResultIds = v; },
+    gateCalls,
     writeCalls, reloadCalls, cancelCalls, freshCheckArgs, fallbackCalls, sentMessages,
     agents, bridges, state, setQuota, addAgent, createEngine,
   };
@@ -1990,6 +2003,227 @@ test("processResumes surfaces workspace-missing as needs-user-check with a Chine
     h.reloadCalls.length = 0;
     await engine.processResumes();
     assert.deepEqual(h.reloadCalls, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("gate-rejected error session during draining is still reloaded via seenBridgedIds (orphan regression)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-drain-error-orphan-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "turn-1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    // Simulate the 18:15 incident: a healthy idle session receives a gate rejection mid-drain
+    // and Paseo flips it to `error` while its bridge is still connected to the broker.
+    h.listSessionsHook = (callIndex) => {
+      if (callIndex >= 2) h.agents.get("s2")!.status = "error";
+    };
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    // The live filter dropped s2 (error, not inherited), but closeAll() still killed its child:
+    // it MUST enter tx.ids and come back verified instead of staying an error orphan.
+    assert.ok(tx?.ids.includes("s2"));
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+    assert.equal(tx?.outcomes["s2"]?.verified, true);
+    assert.ok(h.reloadCalls.includes("s2"));
+    assert.equal(h.gateBlocked, false);
+    assert.equal(h.currentEmail, "acct-b@example.test");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("closeBridges returned IDs are merged into tx.ids and reload-verified even when drain listing missed them", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-closed-ids-merge-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    h.addAgent("s3", "error", "native-s3", "gemini-4-neon");
+    // s3 has no bridge during draining (live filter drops the error session), then its bridge
+    // connects right before closeAll() kills it: only the returned closed IDs can catch it.
+    h.bridges.delete("s3");
+    h.closeBridgesResultIds = ["s1", "s2", "s3"];
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.deepEqual([...tx!.ids].sort(), ["s1", "s2", "s3"]);
+    assert.equal(tx?.outcomes["s3"]?.verified, true);
+    assert.ok(h.reloadCalls.includes("s3"));
+    assert.equal(h.gateBlocked, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("verified sessions are allowed per-agent while recovery stays gated, and initialize restores the whitelist", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-per-agent-gate-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "recovery");
+    assert.equal(h.gateBlocked, true);
+    const allowCalls = h.gateCalls.filter((c) => c.blocked && c.allowAgentIds);
+    assert.ok(allowCalls.length > 0);
+    assert.deepEqual(allowCalls.at(-1)?.allowAgentIds, ["s1"]);
+
+    // Plugin restart: initialize() must restore the same per-agent whitelist from the ledger.
+    const engine2 = h.createEngine();
+    await engine2.initialize();
+    assert.equal(engine2.transaction?.phase, "recovery");
+    assert.equal(h.gateBlocked, true);
+    assert.deepEqual(h.gateCalls.at(-1), { blocked: true, allowAgentIds: ["s1"] });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bounded partial recovery auto-isolates the wedged session after 2 rounds and never locks the machine", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-bounded-isolation-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "turn-1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const initial = await engine.waitSettled();
+    assert.equal(initial?.phase, "recovery");
+    assert.equal(initial?.partialRecoveryRounds, 0);
+    assert.equal(initial?.outcomes["s1"]?.verified, true);
+    assert.equal(h.gateBlocked, true);
+    assert.deepEqual(h.gateCalls.at(-1)?.allowAgentIds, ["s1"]);
+
+    // Round 1 still gives the wedged session a self-heal chance; s1 stays allowed.
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const round1 = await engine.waitSettled();
+    assert.equal(round1?.phase, "recovery");
+    assert.equal(round1?.partialRecoveryRounds, 1);
+    assert.equal(round1?.outcomes["s2"]?.skipped, undefined);
+    assert.deepEqual(h.gateCalls.at(-1)?.allowAgentIds, ["s1"]);
+
+    // Round 2 exhausts the bound: s2 is auto-isolated, the global gate opens, tx becomes ready.
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.equal(settled?.partialRecoveryRounds, 0);
+    assert.equal(settled?.outcomes["s2"]?.skipped, true);
+    assert.equal(settled?.outcomes["s2"]?.verified, false);
+    assert.equal(settled?.outcomes["s2"]?.reason, "reload-failed");
+    assert.equal(settled?.outcomes["s1"]?.verified, true);
+    assert.equal(h.gateBlocked, false);
+    assert.ok(settled?.completedAt);
+    assert.equal(settled?.detail, "已切换账号并核对 1 个有效会话；1 个异常会话已自动隔离，不影响其他会话使用。");
+    assert.deepEqual(settled?.excludedAccountIds, []);
+    assert.equal(h.fallbackCalls.length, 0);
+
+    // The healthy interrupted session auto-resumes once isolation unlocks the machine.
+    for (let i = 0; i < 40 && h.sentMessages.length < 1; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.agentId, "s1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bounded isolation keeps protection while a wedged session still runs in an old-account bridge", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-isolation-old-bridge-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    h.reloadFailIds = new Set(["s2"]);
+    h.survivingBridgeIds = new Set(["s2"]);
+    h.bridges.get("s2")!.childPid = null; // bridge process alive on the OLD account, agy child exited
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const initial = await engine.waitSettled();
+    assert.equal(initial?.phase, "recovery");
+    assert.equal(initial?.partialRecoveryRounds, 0);
+
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const round1 = await engine.waitSettled();
+    assert.equal(round1?.phase, "recovery");
+    assert.equal(round1?.partialRecoveryRounds, 1);
+
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const settled = await engine.waitSettled();
+    // Even at the bound, a live old-account bridge must NOT be auto-isolated or unlock globally.
+    assert.equal(settled?.phase, "recovery");
+    assert.equal(settled?.partialRecoveryRounds, 2);
+    assert.equal(settled?.outcomes["s2"]?.skipped, undefined);
+    assert.equal(settled?.outcomes["s1"]?.verified, true);
+    assert.equal(h.gateBlocked, true);
+    assert.deepEqual(h.gateCalls.at(-1)?.allowAgentIds, ["s1"]);
+    assert.equal(settled?.detail, "部分会话仍运行在旧账号进程中，请关闭或手动重启这些会话；其余已核对会话可正常使用。");
+    assert.deepEqual(settled?.excludedAccountIds ?? [], []);
+    assert.equal(h.fallbackCalls.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("markSessionReloaded flips an isolated session to verified only on matching target login", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-mark-reloaded-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    assert.equal((await engine.waitSettled())?.phase, "recovery");
+    await engine.skipUnverifiedRecovery();
+    assert.equal(engine.transaction?.outcomes["s2"]?.skipped, true);
+
+    // Wrong email or a machine login that is not the target must not flip the outcome.
+    await engine.markSessionReloaded("s2", "wrong@example.test");
+    assert.equal(engine.transaction?.outcomes["s2"]?.verified, false);
+    h.currentEmail = "acct-c@example.test";
+    await engine.markSessionReloaded("s2", "acct-b@example.test");
+    assert.equal(engine.transaction?.outcomes["s2"]?.verified, false);
+    h.currentEmail = "acct-b@example.test";
+
+    await engine.markSessionReloaded("s2", "acct-b@example.test");
+    const outcome = engine.transaction?.outcomes["s2"];
+    assert.equal(outcome?.verified, true);
+    assert.equal(outcome?.email, "acct-b@example.test");
+    assert.equal(outcome?.skipped, undefined);
+    assert.equal(outcome?.reason, undefined);
+
+    // Already verified -> idempotent no-op; unknown sessions are ignored.
+    await engine.markSessionReloaded("s2", "acct-b@example.test");
+    assert.equal(engine.transaction?.outcomes["s2"]?.verified, true);
+    await engine.markSessionReloaded("s-unknown", "acct-b@example.test");
+    assert.equal(engine.transaction?.outcomes["s-unknown"], undefined);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

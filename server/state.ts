@@ -39,6 +39,7 @@ export const transactionSchema = z.object({
   excludedAccountIds: z.array(z.string()).optional(),
   attemptCount: z.number().int().nonnegative().optional(),
   reloadFailureRounds: z.number().int().nonnegative().optional(),
+  partialRecoveryRounds: z.number().int().min(0).optional(),
   auto: z.boolean(),
   allowInterrupt: z.boolean(),
   softSwitch: z.boolean().optional(),

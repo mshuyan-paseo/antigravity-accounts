@@ -106,6 +106,10 @@ function formatElectionSummary(audit: ElectionAuditEntry | undefined, accounts: 
 }
 
 function recoveryOutcomeDetail(outcome: { reason?: string; skipped?: boolean }): string {
+  if (outcome.skipped &&
+      outcome.reason !== "workspace-missing" && outcome.reason !== "session-missing" && outcome.reason !== "skipped-by-user") {
+    return "会话重载连续失败，切号时已自动隔离（不影响其他会话）；可点击「重新加载」单独恢复。";
+  }
   switch (outcome.reason) {
     case "workspace-missing":
       return outcome.skipped
@@ -362,7 +366,7 @@ export default function contribute(server: PluginServerContext) {
     listAgyPids: () => wincred.listAgyPids(),
     isManagedLaunch: async () => paseoClient.isManagedCommand(await paseoClient.getProviderCommand()),
     bridges: () => broker.snapshot(),
-    setGate: (blocked) => broker.setGate(blocked),
+    setGate: (blocked, options) => broker.setGate(blocked, options),
     closeBridges: (timeoutMs) => broker.closeAll(timeoutMs),
     listSessions: (api) => paseoClient.listAntigravitySessions(api),
     fetchAgent: (id) => paseoClient.fetchAgent(id),
@@ -1087,6 +1091,8 @@ export default function contribute(server: PluginServerContext) {
         const b = bridgeByAgent.get(s.id);
         const resume = state.pendingResumes.find((r) => r.agentId === s.id);
         const outcome = tx?.outcomes[s.id];
+        const canReload = Boolean(runtimeManaged && !hostProblem && !authorization && !engine.inFlight &&
+          (s.status === "error" || outcome?.skipped || !b?.ready || (b?.email && activeEmail && !sameEmail(b.email, activeEmail))));
         const detailParts: string[] = [];
         if (tx?.ids.includes(s.id)) {
           if (b?.ready && sameEmail(b.email, activeEmail) && outcome?.verified) {
@@ -1108,7 +1114,8 @@ export default function contribute(server: PluginServerContext) {
           accountEmail: b?.email ?? null,
           ...(detailParts.length ? { detail: detailParts.join(" ") } : {}),
           ...(resume?.dispatchState === "needs-user-check" ? { needsUserCheck: true } : {}),
-          ...(outcome?.skipped || (tx?.phase === "recovery" && outcome && !outcome.verified) ? { attention: true } : {}),
+          ...(s.status === "error" || outcome?.skipped || (tx?.phase === "recovery" && outcome && !outcome.verified) ? { attention: true } : {}),
+          ...(canReload ? { canReload: true } : {}),
         };
       }),
     };
@@ -1394,6 +1401,25 @@ export default function contribute(server: PluginServerContext) {
         resetAutoSwitchBackoff();
         resetSoftSwitchCooldown();
         await engine.skipUnverifiedRecovery(input.operationId, context.paseo);
+      } else if (input.action === "reload-session") {
+        if (!input.agentId) throw new Error("缺少需要重新加载的会话编号。");
+        const agentId = input.agentId;
+        if (hostProblem) throw new Error(hostProblem);
+        if (!runtimeManaged) throw new Error("请先完成本机接入，再重新加载会话。");
+        if (authorization || engine.inFlight) throw new Error("请先完成当前操作。");
+        await paseoClient.reloadAgent(agentId, context.paseo);
+        // Briefly wait (<= 3s) for the fresh bridge to report ready + email, then clear the
+        // skipped/isolated outcome so the red badge disappears immediately.
+        const deadline = Date.now() + 3_000;
+        let reloadedBridge = broker.snapshot().find((b) => b.agentId === agentId);
+        while (!(reloadedBridge?.ready && reloadedBridge.email) && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 150));
+          reloadedBridge = broker.snapshot().find((b) => b.agentId === agentId);
+        }
+        if (reloadedBridge?.ready && reloadedBridge.email && sameEmail(reloadedBridge.email, activeEmail)) {
+          await engine.markSessionReloaded(agentId, reloadedBridge.email).catch(() => undefined);
+        }
+        sessionsCache = await paseoClient.listAntigravitySessions(context.paseo).catch(() => sessionsCache);
       } else if (input.action === "remove") {
         if (busy) throw new Error("请先完成当前操作。");
         const target = pickAccount();
