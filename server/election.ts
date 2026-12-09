@@ -137,6 +137,12 @@ export interface ElectionInput {
   currentAccountId: string;
   currentQuota: NormalizedAccountQuota | undefined;
   requiredModelIds: readonly string[];
+  /**
+   * Canonical quota groups required directly, bypassing model-id resolution. Callers that already
+   * know the groups (e.g. a switch transaction carrying requiredGroups) pass them here instead of
+   * fabricating representative model ids from a hardcoded catalog.
+   */
+  requiredGroupIds?: readonly CanonicalGroupId[];
   candidates: readonly StandbySample[];
   cooldown: { until: number; departedAccountIds: readonly string[] };
   lastUsedAt: Readonly<Record<string, number>>;
@@ -267,13 +273,17 @@ export function electAccount(input: ElectionInput): ElectionDecision {
   }
 
   const groupSet = new Set<CanonicalGroupId>();
-  for (const modelId of requiredModelIds) {
-    const resolved = resolveGroupForModel(modelId, currentQuota.groups);
-    if (resolved) groupSet.add(resolved);
-  }
-  if (!groupSet.size && currentQuota.groups.length) {
-    // Fallback to monitoring all active groups if model name is unknown.
-    for (const g of currentQuota.groups) groupSet.add(g.groupId);
+  if (input.requiredGroupIds?.length) {
+    for (const groupId of input.requiredGroupIds) groupSet.add(groupId);
+  } else {
+    for (const modelId of requiredModelIds) {
+      const resolved = resolveGroupForModel(modelId, currentQuota.groups);
+      if (resolved) groupSet.add(resolved);
+    }
+    if (!groupSet.size && currentQuota.groups.length) {
+      // Fallback to monitoring all active groups if model name is unknown.
+      for (const g of currentQuota.groups) groupSet.add(g.groupId);
+    }
   }
   const requiredGroups = [...groupSet];
   if (!requiredGroups.length) {

@@ -55,6 +55,27 @@ const RETRY_BACKOFF_MS = [1_500, 3_500, 5_000] as const;
 const SECOND_PASS_DELAY_MS = 1_500;
 const LOW_THRESHOLD = 0.10;
 const EXHAUSTED_THRESHOLD = 0;
+const SCHEDULED_BACKOFF_BASE_MS = 60_000;
+const SCHEDULED_BACKOFF_CAP_MS = 60 * 60_000;
+
+/**
+ * Failures that make a scheduled (background) re-read pointless for a while: upstream 5xx /
+ * transport UNAVAILABLE, empty quota groups, rate limits and timeouts. Account health locks
+ * (needs-auth / banned / validation / restricted) are NOT backoff — they are handled by the
+ * unavailability state and must stay visible to manual recheck immediately.
+ */
+export function isScheduledBackoffFailure(error: unknown): boolean {
+  if (!(error instanceof BackendError)) return false;
+  if (error.unavailability) return false;
+  if (error.failureKind === "EMPTY_QUOTA" || error.failureKind === "RATE_LIMITED") return true;
+  if (error.httpStatus === 429) return true;
+  if (error.code === "UNAVAILABLE") return error.httpStatus === undefined || error.httpStatus >= 500;
+  return error.code === "TIMEOUT";
+}
+
+export function scheduledBackoffDelayMs(streak: number): number {
+  return Math.min(SCHEDULED_BACKOFF_CAP_MS, SCHEDULED_BACKOFF_BASE_MS * (2 ** Math.max(0, streak - 1)));
+}
 
 function hasQuotaReadings(quota: NormalizedAccountQuota | undefined): boolean {
   return Boolean(quota?.groups.some((g) => g.w5h !== null || g.weekly !== null));
@@ -187,6 +208,7 @@ export class QuotaStore {
   #liveQuotas = new Map<string, NormalizedAccountQuota>();
   #observedHealth = new Map<string, AccountUnavailability>();
   #lastProbeAt = new Map<string, number>();
+  #scheduledBackoff = new Map<string, { streak: number; nextAllowedAt: number }>();
   #inFlight = new Map<string, Promise<NormalizedAccountQuota>>();
   #refreshView: QuotaRefreshView | undefined;
   #refreshPromise: Promise<void> | undefined;
@@ -270,6 +292,20 @@ export class QuotaStore {
     this.#liveQuotas.delete(accountId);
     this.#observedHealth.delete(accountId);
     this.#lastProbeAt.delete(accountId);
+    this.#scheduledBackoff.delete(accountId);
+  }
+
+  /** Unix ms until which scheduled (background) reads of this account are backed off; 0 = none. */
+  scheduledBackoffUntil(accountId: string): number {
+    return this.#scheduledBackoff.get(accountId)?.nextAllowedAt ?? 0;
+  }
+
+  #bumpScheduledBackoff(accountId: string): void {
+    const streak = (this.#scheduledBackoff.get(accountId)?.streak ?? 0) + 1;
+    this.#scheduledBackoff.set(accountId, {
+      streak,
+      nextAllowedAt: this.#now() + scheduledBackoffDelayMs(streak),
+    });
   }
 
   async syncAccounts(timeoutMs?: number, outerSignal?: AbortSignal): Promise<readonly BackendAccount[]> {
@@ -532,6 +568,14 @@ export class QuotaStore {
           transientFailures.add(acct.id);
           return;
         }
+        // Per-account exponential backoff gates background rounds only (manual/election/direct
+        // reads bypass it) and covers both the initial and the in-round recovery pass.
+        if (origin === "scheduled" && this.#now() < this.scheduledBackoffUntil(acct.id)) {
+          updateRow(index, { status: "skipped", reason: "temporary-network" });
+          this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass, attempt: 0, durationMs: 0, result: "skipped", reason: "BACKOFF" });
+          transientFailures.add(acct.id);
+          return;
+        }
         const current = this.getAccount(acct.id) ?? acct;
         let lock = backendAccountUnavailability(current);
         if (pass === "initial" && recheck && !current.disabled && !current.banned &&
@@ -568,8 +612,10 @@ export class QuotaStore {
             if (remainingLock) throw new BackendError("INVALID_RESPONSE", { unavailability: remainingLock });
             this.#observedHealth.delete(acct.id);
           }
+          if (origin === "scheduled") this.#scheduledBackoff.delete(acct.id);
           updateRow(index, { status: "updated", fetchedAt: new Date(quota.fetchedAt).toISOString() });
         } catch (error) {
+          if (origin === "scheduled" && isScheduledBackoffFailure(error)) this.#bumpScheduledBackoff(acct.id);
           const reason = mapFailureReason(error);
           const transient = error instanceof BackendError && !error.unavailability && (error.temporary || error.code === "BUSY");
           if (pass === "initial" && transient && reason !== "rate-limited" && !signal.aborted) {
