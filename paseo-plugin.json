@@ -1,7 +1,7 @@
 {
   "id": "antigravity-accounts",
   "name": "Antigravity 账号中心",
-  "description": "v0.1.6 · 在 Paseo 管理 Antigravity 账号、额度和授权，一次切换并恢复相关会话。",
+  "description": "v0.1.7 · 在 Paseo 管理 Antigravity 账号、额度和授权，一次切换并恢复相关会话。",
   "requirements": {
     "paseo": ">=0.17.3"
   },
