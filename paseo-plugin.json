@@ -1,9 +1,9 @@
 {
   "id": "antigravity-accounts",
   "name": "Antigravity 账号中心",
-  "description": "v0.1.8 · 在 Paseo 管理 Antigravity 账号、额度和授权，一次切换并恢复相关会话。",
+  "description": "v0.1.8 · 基于内置 antigravity 执行器管理多账号、额度与授权，自动切号并续接相关会话。",
   "requirements": {
-    "paseo": ">=0.17.3"
+    "paseo": ">=0.20.3"
   },
   "build": [
     [
