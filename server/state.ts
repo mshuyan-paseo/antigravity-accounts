@@ -51,6 +51,7 @@ export const transactionSchema = z.object({
   outcomes: z.record(z.string(), z.object({
     email: z.string().nullable(),
     verified: z.boolean(),
+    skipped: z.boolean().optional(),
     reason: z.string().optional(),
   })),
   retryable: z.boolean().optional(),

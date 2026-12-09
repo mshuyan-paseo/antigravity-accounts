@@ -449,6 +449,46 @@ test("managed session reload re-stages the bridge before the host starts it", as
   }
 });
 
+test("reloadAgent passes daemon RPC errors through untouched and rejects unconfirmed reloads", async () => {
+  const prevHome = process.env.PASEO_HOME;
+  const fakeHome = await mkdtemp(join(tmpdir(), "paseo-reload-errors-"));
+  process.env.PASEO_HOME = fakeHome;
+  try {
+    const client = new PaseoLocalClient();
+    // DaemonRpcError is not exported by @getpaseo/client; reproduce its observable shape.
+    const rpcError = Object.assign(new Error("Request failed requestType=agent.reload"), {
+      name: "DaemonRpcError",
+      userMessage: "Working directory does not exist",
+      code: "reload_failed",
+    });
+    const plainError = new Error("socket hang up");
+    let behavior: "rpc" | "plain" | "null" | "false" = "rpc";
+    const api = {
+      agents: { ref: () => ({
+        async reload() {
+          if (behavior === "rpc") throw rpcError;
+          if (behavior === "plain") throw plainError;
+          if (behavior === "null") return null;
+          return false;
+        },
+      }) },
+    } as unknown as HostApi;
+
+    // The exact same error instance must surface to callers (no wrapping/swallowing).
+    await assert.rejects(() => client.reloadAgent("s1", api), (err) => err === rpcError);
+    behavior = "plain";
+    await assert.rejects(() => client.reloadAgent("s1", api), (err) => err === plainError);
+    behavior = "null";
+    await assert.rejects(() => client.reloadAgent("s1", api), /Paseo 未确认会话重载。/);
+    behavior = "false";
+    await assert.rejects(() => client.reloadAgent("s1", api), /Paseo 未确认会话重载。/);
+  } finally {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
 test("daemon.listen selects the first valid loopback and never a remote or invalid port", () => {
   assert.equal(selectLoopbackDaemonAddress("127.0.0.1:6767"), "127.0.0.1:6767");
   assert.equal(selectLoopbackDaemonAddress("127.0.0.1:6767, 127.0.0.1:6768"), "127.0.0.1:6767");

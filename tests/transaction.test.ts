@@ -7,7 +7,7 @@ import type { AgentDetail, ManagedSessionSummary, TimelineEntry } from "../serve
 import type { NormalizedAccountQuota } from "../server/quota-store.ts";
 import type { BridgeSnapshot } from "../server/runtime-broker.ts";
 import { deterministicResumeMessageId, StateStore } from "../server/state.ts";
-import { SwitchEngine } from "../server/transaction.ts";
+import { classifyReloadError, SwitchEngine } from "../server/transaction.ts";
 import { WinCredError } from "../server/wincred.ts";
 
 interface SimAgent extends AgentDetail {
@@ -28,6 +28,12 @@ function makeHarness(dir: string) {
   let writeFailIds = new Set<string>();
   let writeClearToNullIds = new Set<string>();
   let reloadFailIds = new Set<string>();
+  let reloadWorkspaceMissingIds = new Set<string>();
+  let reloadSessionMissingIds = new Set<string>();
+  let survivingBridgeIds = new Set<string>();
+  let listSessionsFailRemaining = 0;
+  let fetchAgentFailRemaining = 0;
+  let fetchAgentNullIds = new Set<string>();
   let reloadEmailOverrides: Record<string, string | null> = {};
   let reloadUnreadyEmails = new Set<string>();
   let reloadNativeIdOverrides: Record<string, string[]> = {};
@@ -147,13 +153,27 @@ function makeHarness(dir: string) {
           throw new Error("close failed transiently");
         }
         if (closeBehavior === "fail") throw new Error("close failed");
+        const survivors = [...bridges.entries()].filter(([id]) => survivingBridgeIds.has(id));
         bridges.clear();
+        for (const [id, b] of survivors) bridges.set(id, b);
       },
-      listSessions: async () =>
-        [...agents.values()].map((a): ManagedSessionSummary => ({
+      listSessions: async () => {
+        if (listSessionsFailRemaining > 0) {
+          listSessionsFailRemaining--;
+          throw new Error("daemon list timeout");
+        }
+        return [...agents.values()].map((a): ManagedSessionSummary => ({
           id: a.id, title: a.title, status: a.status, archived: Boolean(a.archivedAt), modelId: a.model ?? undefined,
-        })),
-      fetchAgent: async (id) => agents.get(id) ?? null,
+        }));
+      },
+      fetchAgent: async (id) => {
+        if (fetchAgentFailRemaining > 0) {
+          fetchAgentFailRemaining--;
+          throw new Error("daemon fetch timeout");
+        }
+        if (fetchAgentNullIds.has(id)) return null;
+        return agents.get(id) ?? null;
+      },
       fetchTailTimeline: async (id) => {
         if (tailErrorIds.has(id)) throw new Error("daemon timeout");
         const a = agents.get(id);
@@ -178,6 +198,8 @@ function makeHarness(dir: string) {
       reloadAgent: async (id) => {
         reloadCalls.push(id);
         if (reloadFailIds.has(id)) throw new Error("reload failed");
+        if (reloadWorkspaceMissingIds.has(id)) throw new Error("Working directory does not exist (ENOENT)");
+        if (reloadSessionMissingIds.has(id)) throw new Error("Agent not found: " + id);
         const a = agents.get(id)!;
         a.status = "idle";
         const bridgeEmail = currentEmail && Object.hasOwn(reloadEmailOverrides, currentEmail)
@@ -277,6 +299,12 @@ function makeHarness(dir: string) {
     set writeFailIds(v: Set<string>) { writeFailIds = v; },
     set writeClearToNullIds(v: Set<string>) { writeClearToNullIds = v; },
     set reloadFailIds(v: Set<string>) { reloadFailIds = v; },
+    set reloadWorkspaceMissingIds(v: Set<string>) { reloadWorkspaceMissingIds = v; },
+    set reloadSessionMissingIds(v: Set<string>) { reloadSessionMissingIds = v; },
+    set survivingBridgeIds(v: Set<string>) { survivingBridgeIds = v; },
+    set listSessionsFailRemaining(v: number) { listSessionsFailRemaining = v; },
+    set fetchAgentFailRemaining(v: number) { fetchAgentFailRemaining = v; },
+    set fetchAgentNullIds(v: Set<string>) { fetchAgentNullIds = v; },
     set reloadEmailOverrides(v: Record<string, string | null>) { reloadEmailOverrides = v; },
     set reloadUnreadyEmails(v: Set<string>) { reloadUnreadyEmails = v; },
     set reloadNativeIdOverrides(v: Record<string, string[]>) { reloadNativeIdOverrides = v; },
@@ -1438,6 +1466,530 @@ test("softSwitch fallback uses hard > 0% freshness instead of 20% soft threshold
     assert.equal(h.freshCheckArgs[0]?.softSwitch, true);
     assert.equal(h.freshCheckArgs[1]?.accountId, "acct-c");
     assert.equal(Boolean(h.freshCheckArgs[1]?.softSwitch), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("classifyReloadError distinguishes workspace-missing, session-missing and transient reload failures", () => {
+  // workspace-missing: explicit phrase (case-insensitive), ENOENT + directory context, ENOTDIR + cwd.
+  assert.equal(classifyReloadError(new Error("Working directory does not exist (ENOENT)")), "workspace-missing");
+  assert.equal(classifyReloadError(new Error("WORKING DIRECTORY DOES NOT EXIST")), "workspace-missing");
+  assert.equal(classifyReloadError(new Error("ENOENT: no such file or directory, stat 'C:\\gone'")), "workspace-missing");
+  assert.equal(classifyReloadError(new Error("spawn ENOENT while resolving cwd")), "workspace-missing");
+  assert.equal(classifyReloadError(new Error("ENOTDIR: not a directory, cwd '/gone'")), "workspace-missing");
+  // Bare ENOENT/ENOTDIR without directory context stays a transient reload failure.
+  assert.equal(classifyReloadError(new Error("spawn ENOENT")), "reload-failed");
+  assert.equal(classifyReloadError(new Error("ENOTDIR: not a directory")), "reload-failed");
+  // session-missing phrases.
+  assert.equal(classifyReloadError(new Error("Agent not found: s1")), "session-missing");
+  assert.equal(classifyReloadError(new Error("session not found")), "session-missing");
+  assert.equal(classifyReloadError(new Error("unknown agent")), "session-missing");
+  assert.equal(classifyReloadError(new Error("no such agent")), "session-missing");
+  assert.equal(classifyReloadError(new Error("Paseo 未确认会话重载。")), "session-missing");
+  assert.equal(classifyReloadError(new Error("socket timeout")), "reload-failed");
+
+  // DaemonRpcError shape: the human-facing userMessage carries the real reason.
+  const rpcError = Object.assign(new Error("Request failed requestType=agent.reload"), {
+    name: "DaemonRpcError",
+    userMessage: "Working directory does not exist",
+    code: "reload_failed",
+  });
+  assert.equal(classifyReloadError(rpcError), "workspace-missing");
+
+  // code and one cause level are inspected too.
+  assert.equal(classifyReloadError(Object.assign(new Error("request failed"), { code: "ENOENT", cause: new Error("stat working directory") })), "workspace-missing");
+  assert.equal(classifyReloadError(Object.assign(new Error("outer"), { cause: new Error("Agent not found") })), "session-missing");
+  assert.equal(classifyReloadError(Object.assign(new Error("outer"), { cause: { userMessage: "working directory does not exist" } })), "workspace-missing");
+
+  // Circular cause, throwing getters, and non-object throws must not crash.
+  const circular = new Error("boom");
+  (circular as { cause?: unknown }).cause = circular;
+  assert.equal(classifyReloadError(circular), "reload-failed");
+  const hostile = { get message(): string { throw new Error("getter"); }, get cause(): unknown { throw new Error("getter"); } };
+  assert.equal(classifyReloadError(hostile), "reload-failed");
+  assert.equal(classifyReloadError("Working directory does not exist"), "workspace-missing");
+  assert.equal(classifyReloadError(null), "reload-failed");
+  assert.equal(classifyReloadError(undefined), "reload-failed");
+  assert.equal(classifyReloadError(42), "reload-failed");
+});
+
+test("workspace-missing session without a live bridge is skipped, unlocks sending, and resumes healthy sessions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-ws-missing-partial-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "turn-1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    h.reloadWorkspaceMissingIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(h.gateBlocked, false);
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.deepEqual(tx?.excludedAccountIds, []);
+    assert.equal(h.fallbackCalls.length, 0);
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+    assert.equal(tx?.outcomes["s2"]?.skipped, true);
+    assert.equal(tx?.outcomes["s2"]?.verified, false);
+    assert.equal(tx?.outcomes["s2"]?.reason, "workspace-missing");
+    assert.equal(tx?.detail, "已切换账号并核对 1 个有效会话；1 个会话因工作目录不存在已跳过重载。");
+
+    // The healthy interrupted session still resumes on the new account.
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.agentId, "s1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("sole session reporting ENOENT auto-skips without ever excluding the target or switching accounts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-ws-missing-all-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.reloadWorkspaceMissingIds = new Set(["s1"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(tx?.outcomes["s1"]?.skipped, true);
+    assert.equal(tx?.detail, "已切换账号；1 个会话因工作目录不存在已跳过重载。");
+    assert.deepEqual(tx?.excludedAccountIds, []);
+    assert.equal(tx?.reloadFailureRounds, 0);
+    assert.equal(h.fallbackCalls.length, 0);
+    assert.deepEqual(h.writeCalls, ["acct-b"]);
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, false);
+
+    // Auto recovery has nothing left to do and must not rewrite credentials or exclude anyone.
+    await engine.maybeAutoRecover();
+    assert.equal(engine.transaction?.phase, "ready");
+    assert.deepEqual(h.writeCalls, ["acct-b"]);
+    assert.equal(h.fallbackCalls.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace-missing with a surviving old-account bridge keeps protection instead of auto-skipping", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-ws-missing-bridge-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.reloadWorkspaceMissingIds = new Set(["s1"]);
+    h.survivingBridgeIds = new Set(["s1"]);
+    h.bridges.get("s1")!.childPid = null; // bridge process alive, agy child already exited
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "recovery");
+    assert.equal(tx?.outcomes["s1"]?.skipped, undefined);
+    assert.equal(tx?.outcomes["s1"]?.verified, false);
+    assert.equal(tx?.outcomes["s1"]?.reason, "workspace-missing");
+    assert.equal(tx?.outcomes["s1"]?.email, "acct-a@example.test");
+    assert.deepEqual(tx?.excludedAccountIds, []);
+    assert.equal(tx?.reloadFailureRounds, 0);
+    assert.equal(h.fallbackCalls.length, 0);
+    assert.equal(h.gateBlocked, true);
+
+    // Even a second round must not exclude the target while the only failure is workspace-missing.
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const round2 = await engine.waitSettled();
+    assert.equal(round2?.phase, "recovery");
+    assert.deepEqual(round2?.excludedAccountIds ?? [], []);
+    assert.equal(round2?.reloadFailureRounds, 0);
+    assert.equal(h.fallbackCalls.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("recovery prunes an archived failed session on the next maybeAutoRecover and unlocks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-prune-archived-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const stuck = await engine.waitSettled();
+    assert.equal(stuck?.phase, "recovery");
+    assert.deepEqual(stuck?.ids, ["s1", "s2"]);
+
+    h.agents.get("s2")!.archivedAt = "2026-11-26T06:05:00.000Z";
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.deepEqual(settled?.ids, ["s1"]);
+    assert.equal(settled?.outcomes["s2"], undefined);
+    assert.equal(settled?.originalNativeIds["s2"], undefined);
+    assert.equal(h.gateBlocked, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("retryRecovery prunes deleted failed sessions, while transient list/fetch failures never prune", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-prune-deleted-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    assert.equal((await engine.waitSettled())?.phase, "recovery");
+
+    // Transient list failure: s2 stays in the transaction (no wrongful pruning).
+    h.agents.delete("s2");
+    h.listSessionsFailRemaining = 1;
+    await engine.retryRecovery();
+    const kept = await engine.waitSettled();
+    assert.equal(kept?.phase, "recovery");
+    assert.deepEqual(kept?.ids, ["s1", "s2"]);
+
+    // Transient fetchAgent failure also keeps the ID.
+    h.fetchAgentFailRemaining = 1;
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const kept2 = await engine.waitSettled();
+    assert.equal(kept2?.phase, "recovery");
+    assert.deepEqual(kept2?.ids, ["s1", "s2"]);
+
+    // A clean read proves s2 is gone -> pruned and unlocked.
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.deepEqual(settled?.ids, ["s1"]);
+    assert.equal(settled?.outcomes["s2"], undefined);
+    assert.equal(h.gateBlocked, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reload reporting a missing session prunes the ID after fetchAgent confirms it is gone", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-session-missing-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadSessionMissingIds = new Set(["s2"]);
+    h.fetchAgentNullIds = new Set(["s2"]); // listed by daemon, but the agent record is gone
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.deepEqual(tx?.ids, ["s1"]);
+    assert.equal(tx?.outcomes["s2"], undefined);
+    assert.equal(tx?.originalNativeIds["s2"], undefined);
+    assert.deepEqual(tx?.excludedAccountIds, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("startSwitch after recovery does not glue archived session IDs into the new transaction", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-no-dead-inherit-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const stuck = await engine.waitSettled();
+    assert.equal(stuck?.phase, "recovery");
+    assert.deepEqual(stuck?.ids, ["s1", "s2"]);
+
+    // User archives the wedged session, then starts a fresh switch to acct-c.
+    h.agents.get("s2")!.archivedAt = "2026-11-26T06:05:00.000Z";
+    h.reloadFailIds = new Set();
+    h.reloadCalls.length = 0;
+    await engine.startSwitch({ accountId: "acct-c", targetEmail: "acct-c@example.test", auto: true });
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.equal(settled?.ids.includes("s2"), false);
+    assert.equal(settled?.outcomes["s2"], undefined);
+    assert.equal(settled?.originalNativeIds["s2"], undefined);
+    assert.deepEqual(h.reloadCalls, ["s1"]);
+    assert.equal(h.currentEmail, "acct-c@example.test");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("startSwitch drops previously skipped IDs and never re-inherits dead skipped sessions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-no-skipped-inherit-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.addAgent("s3", "idle", "native-s3");
+    h.reloadWorkspaceMissingIds = new Set(["s2"]);
+    h.reloadFailIds = new Set(["s3"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const stuck = await engine.waitSettled();
+    assert.equal(stuck?.phase, "recovery");
+    assert.equal(stuck?.outcomes["s2"]?.skipped, true);
+
+    // The skipped session is deleted by the user; the failed one is fixed. A new switch must
+    // neither inherit the skipped ID nor the dead session.
+    h.agents.delete("s2");
+    h.reloadFailIds = new Set();
+    h.reloadCalls.length = 0;
+    await engine.startSwitch({ accountId: "acct-c", targetEmail: "acct-c@example.test", auto: true });
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.deepEqual([...settled!.ids].sort(), ["s1", "s3"]);
+    assert.equal(settled?.outcomes["s2"], undefined);
+    assert.deepEqual([...h.reloadCalls].sort(), ["s1", "s3"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skipUnverifiedRecovery unlocks sending, marks remaining sessions skipped, and guards stale operations", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-skip-success-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const stuck = await engine.waitSettled();
+    assert.equal(stuck?.phase, "recovery");
+
+    // Stale operationId is rejected without changing state.
+    await assert.rejects(() => engine.skipUnverifiedRecovery("tx-other"), /切换操作已变化，请刷新后重试。/);
+    assert.equal(engine.transaction?.phase, "recovery");
+
+    await engine.skipUnverifiedRecovery(stuck!.id);
+    const tx = engine.transaction;
+    assert.equal(tx?.phase, "ready");
+    assert.equal(h.gateBlocked, false);
+    assert.equal(tx?.detail, "已跳过异常会话并恢复本机消息发送。");
+    assert.equal(tx?.reloadFailureRounds, 0);
+    assert.ok(tx?.completedAt);
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+    assert.equal(tx?.outcomes["s2"]?.skipped, true);
+    assert.equal(tx?.outcomes["s2"]?.verified, false);
+    assert.equal(tx?.outcomes["s2"]?.reason, "reload-failed");
+    assert.deepEqual(tx?.excludedAccountIds, []);
+
+    // No recovery left -> further skips are rejected.
+    await assert.rejects(() => engine.skipUnverifiedRecovery(), /当前没有需要恢复的切换。/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skipUnverifiedRecovery refuses when the machine is not on the target account or the target is excluded", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-skip-refuse-login-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.reloadFailIds = new Set(["s1"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    assert.equal((await engine.waitSettled())?.phase, "recovery");
+
+    // External login change away from the target -> refuse and stay locked.
+    h.currentEmail = "acct-c@example.test";
+    await assert.rejects(() => engine.skipUnverifiedRecovery(), /当前本机登录尚未切换到目标账号，无法直接跳过恢复。/);
+    assert.equal(engine.transaction?.phase, "recovery");
+    assert.equal(h.gateBlocked, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skipUnverifiedRecovery refuses when the target account was already excluded", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-skip-refuse-excluded-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.reloadEmailOverrides = { "acct-b@example.test": "wrong@example.test" };
+    h.fallbackMode = "none";
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const stuck = await engine.waitSettled();
+    assert.equal(stuck?.phase, "recovery");
+    assert.ok(stuck?.excludedAccountIds?.includes("acct-b"));
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    await assert.rejects(() => engine.skipUnverifiedRecovery(), /当前本机登录尚未切换到目标账号，无法直接跳过恢复。/);
+    assert.equal(engine.transaction?.phase, "recovery");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skipUnverifiedRecovery refuses while an anomalous session still runs in an old-account bridge", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-skip-refuse-bridge-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    assert.equal((await engine.waitSettled())?.phase, "recovery");
+
+    // An old-account bridge reappears for the failed session.
+    h.bridges.set("s2", {
+      agentId: "s2", bridgePid: 9999, childPid: null,
+      email: "acct-a@example.test", busy: false, ready: true, starting: false,
+      sessionIds: ["native-s2"],
+    });
+    await assert.rejects(() => engine.skipUnverifiedRecovery(), /仍有异常会话运行在旧账号进程中，请先关闭或重启这些会话后再解锁。/);
+    assert.equal(engine.transaction?.phase, "recovery");
+    assert.equal(h.gateBlocked, true);
+
+    // Once that bridge is gone the same call succeeds.
+    h.bridges.delete("s2");
+    await engine.skipUnverifiedRecovery();
+    assert.equal(engine.transaction?.phase, "ready");
+    assert.equal(h.gateBlocked, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("skipUnverifiedRecovery prunes archived sessions before deciding and unlocks cleanly", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-skip-prune-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.addAgent("s2", "idle", "native-s2");
+    h.reloadFailIds = new Set(["s2"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    assert.equal((await engine.waitSettled())?.phase, "recovery");
+
+    h.agents.get("s2")!.archivedAt = "2026-11-26T06:05:00.000Z";
+    await engine.skipUnverifiedRecovery();
+    const tx = engine.transaction;
+    assert.equal(tx?.phase, "ready");
+    assert.deepEqual(tx?.ids, ["s1"]);
+    assert.equal(tx?.outcomes["s2"], undefined);
+    assert.equal(tx?.detail, "已跳过异常会话并恢复本机消息发送。");
+    assert.equal(h.gateBlocked, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("maybeAutoRecover backs off 10s/20s/30s then exponentially to a 5m cap while retryRecovery stays immediate", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-recover-backoff-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    h.writeBehavior = "definite-target-error";
+    h.fallbackMode = "none";
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+    const stuck = await engine.waitSettled();
+    assert.equal(stuck?.phase, "recovery");
+    assert.ok(stuck?.excludedAccountIds?.includes("acct-b"));
+
+    const base = h.now;
+    const tick = async (offsetMs: number, expectProceed: boolean) => {
+      h.now = base + offsetMs;
+      const before = h.fallbackCalls.length;
+      await engine.maybeAutoRecover();
+      await engine.waitSettled();
+      assert.equal(h.fallbackCalls.length > before, expectProceed, `attempt at +${offsetMs}ms`);
+    };
+
+    await tick(0, true);        // count 1 -> next at +10s
+    await tick(9_000, false);
+    await tick(10_000, true);   // count 2 -> next at +30s
+    await tick(29_000, false);
+    await tick(30_000, true);   // count 3 -> next at +60s
+    await tick(59_000, false);
+    await tick(60_000, true);   // count 4 -> exponential 60s -> next at +120s
+    await tick(119_000, false);
+    await tick(120_000, true);  // count 5 -> 120s -> next at +240s
+    await tick(239_000, false);
+    await tick(240_000, true);  // count 6 -> 240s -> next at +480s
+    await tick(479_000, false);
+    await tick(480_000, true);  // count 7 -> capped 300s -> next at +780s
+    await tick(779_000, false);
+    await tick(780_000, true);  // count 8 -> capped 300s
+
+    // Manual retry ignores the backoff window entirely.
+    const before = h.fallbackCalls.length;
+    await engine.retryRecovery();
+    await engine.waitSettled();
+    assert.ok(h.fallbackCalls.length > before);
+    assert.equal(engine.transaction?.phase, "recovery");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("processResumes surfaces workspace-missing as needs-user-check with a Chinese error instead of spinning", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-resume-ws-missing-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.currentEmail = "acct-b@example.test";
+    h.setQuota("acct-b", 0.9, 0.9);
+    h.bridges.delete("s1");
+    h.reloadWorkspaceMissingIds = new Set(["s1"]);
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1",
+      turnId: "t-1",
+      origin: "quota-error",
+      nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test",
+      modelId: "gemini-4-neon",
+      timelineSeqEnd: 10,
+    });
+
+    await engine.processResumes();
+    const row = h.state.current.pendingResumes[0];
+    assert.equal(row?.dispatchState, "needs-user-check");
+    assert.equal(row?.lastError, "会话工作目录不存在，无法自动续跑，请修复目录后手动补发或归档会话。");
+    assert.equal(h.sentMessages.length, 0);
+
+    // Subsequent ticks must not keep retrying the wedged resume.
+    h.reloadCalls.length = 0;
+    await engine.processResumes();
+    assert.deepEqual(h.reloadCalls, []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

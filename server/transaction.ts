@@ -31,6 +31,45 @@ function isDefiniteTargetWriteError(error: unknown): boolean {
   return error instanceof WinCredError && ["CONFIGURATION", "INVALID_INPUT", "INVALID_RESPONSE"].includes(error.code);
 }
 
+/**
+ * Classifies a reload failure so recovery can tell a vanished workspace or session apart
+ * from a transient reload error. Safely reads message/userMessage/code plus one cause level,
+ * tolerating circular references, throwing getters, and non-object thrown values.
+ */
+export function classifyReloadError(error: unknown): "workspace-missing" | "session-missing" | "reload-failed" {
+  const parts: string[] = [];
+  const readField = (value: unknown, key: "message" | "userMessage" | "code" | "cause"): unknown => {
+    try {
+      return (value as Record<string, unknown>)[key];
+    } catch {
+      return undefined;
+    }
+  };
+  const collect = (value: unknown, depth: number): void => {
+    if (typeof value === "string") {
+      parts.push(value);
+      return;
+    }
+    if (depth > 1 || value === null || typeof value !== "object") return;
+    for (const key of ["message", "userMessage", "code"] as const) {
+      const field = readField(value, key);
+      if (typeof field === "string") parts.push(field);
+    }
+    if (depth === 0) collect(readField(value, "cause"), 1);
+  };
+  collect(error, 0);
+  const text = parts.join(" ");
+  if (/working directory does not exist/i.test(text) ||
+      (/\bENOENT\b/i.test(text) && /working directory|cwd|\bstat\b/i.test(text)) ||
+      (/\bENOTDIR\b/i.test(text) && /working directory|cwd/i.test(text))) {
+    return "workspace-missing";
+  }
+  if (/agent not found|session not found|unknown agent|no such agent|Paseo 未确认会话重载/i.test(text)) {
+    return "session-missing";
+  }
+  return "reload-failed";
+}
+
 export interface TransactionDeps {
   state: StateStore;
   now?: () => number;
@@ -145,6 +184,8 @@ export class SwitchEngine {
     const txId = req.id ?? randomUUID();
     const prev = this.transaction;
     const preserveIds = prev?.phase === "recovery";
+    const preservedIds = preserveIds ? prev.ids.filter((id) => !prev.outcomes[id]?.skipped) : [];
+    const preservedIdSet = new Set(preservedIds);
     const resolvedPriorAccountId = priorEmail ? this.#deps.getAccountByEmail(priorEmail)?.id : undefined;
     const carryOrigin = preserveIds && sameLogin(priorEmail, prev.originPriorEmail ?? prev.priorEmail);
     const originPriorEmail = carryOrigin ? (prev.originPriorEmail ?? prev.priorEmail) : priorEmail;
@@ -169,10 +210,12 @@ export class SwitchEngine {
       detail: req.softSwitch
         ? "检测到会话空闲且当前额度较低，正在静默预切换账号。"
         : "正在核对会话，给正在运行的回合最多 5 秒自然结束。",
-      ids: preserveIds ? [...prev.ids] : [],
+      ids: [...preservedIds],
       interruptedIds: preserveIds ? [...prev.interruptedIds] : [],
       ...(req.requiredGroups?.length ? { requiredGroups: [...req.requiredGroups] } : {}),
-      originalNativeIds: preserveIds ? { ...prev.originalNativeIds } : {},
+      originalNativeIds: preserveIds
+        ? Object.fromEntries(Object.entries(prev.originalNativeIds).filter(([id]) => preservedIdSet.has(id)))
+        : {},
       outcomes: {},
       startedAt: this.#now(),
     };
@@ -277,43 +320,71 @@ export class SwitchEngine {
     const verifyRes = await this.#reloadAndVerify(tx, api);
     if (verifyRes.allVerified || this.#disposed) return;
 
-    const outcomeValues = Object.values(verifyRes.outcomes);
-    const verifiedCount = outcomeValues.filter((o) => o.verified).length;
-    const hasLoginMismatch = outcomeValues.some((o) => !o.verified && o.reason === "login-mismatch");
-    const hasNativeMismatch = outcomeValues.some((o) => !o.verified && o.reason === "native-id-mismatch");
-
-    if (verifiedCount === 0 && tx.ids.length > 0 && !hasNativeMismatch) {
-      const nextRounds = (tx.reloadFailureRounds ?? 0) + 1;
-      if (hasLoginMismatch || nextRounds >= MAX_POST_WRITE_RELOAD_ROUNDS) {
-        const current = await this.#deps.readCurrentEmail(true).catch(() => tx.targetEmail);
+    await this.#handleIncompleteReload(
+      verifyRes,
+      async ({ reasonCode, detail, nextRounds }) => {
+        const current = await this.#deps.readCurrentEmail(true).catch(() => verifyRes.tx.targetEmail);
         await this.#escalateTargetFailureFromRecovery(
-          { ...tx, outcomes: verifyRes.outcomes, reloadFailureRounds: nextRounds },
-          hasLoginMismatch ? "新账号登录核验失败。" : "新账号会话连续多次未能就绪，判定为目标账号异常。",
-          hasLoginMismatch ? "target-auth-failed" : "target-runtime-not-ready",
+          { ...verifyRes.tx, outcomes: verifyRes.outcomes, reloadFailureRounds: nextRounds },
+          detail,
+          reasonCode,
           current,
           api,
         );
-        return;
+        return "stop";
+      },
+      (next) => this.#saveTx(next),
+    );
+  }
+
+  /**
+   * Single escalation decision for incomplete post-write reloads, shared by #runSwitch and
+   * #recoverPostWriteReload. Only a fully unverified, non-native-mismatch, non-workspace-missing
+   * remainder advances reloadFailureRounds and may exclude the target account.
+   */
+  async #handleIncompleteReload(
+    verifyRes: { outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction },
+    escalate: (input: { reasonCode: string; detail: string; nextRounds: number }) => Promise<"retry" | "stop">,
+    saveRecovery: (next: SwitchTransaction) => Promise<void>,
+  ): Promise<"retry" | "stop"> {
+    const verifyTx = verifyRes.tx;
+    const outcomes = verifyRes.outcomes;
+    const unsettled = verifyTx.ids.filter((id) => !outcomes[id]?.verified && !outcomes[id]?.skipped);
+    const verifiedCount = verifyTx.ids.filter((id) => outcomes[id]?.verified).length;
+    const hasLoginMismatch = unsettled.some((id) => outcomes[id]?.reason === "login-mismatch");
+    const hasNativeMismatch = unsettled.some((id) => outcomes[id]?.reason === "native-id-mismatch");
+    const unsettledAllWorkspaceMissing = unsettled.length > 0 &&
+      unsettled.every((id) => outcomes[id]?.reason === "workspace-missing");
+
+    if (verifiedCount === 0 && unsettled.length > 0 && !hasNativeMismatch && !unsettledAllWorkspaceMissing) {
+      const nextRounds = (verifyTx.reloadFailureRounds ?? 0) + 1;
+      if (hasLoginMismatch || nextRounds >= MAX_POST_WRITE_RELOAD_ROUNDS) {
+        return escalate({
+          reasonCode: hasLoginMismatch ? "target-auth-failed" : "target-runtime-not-ready",
+          detail: hasLoginMismatch ? "新账号登录核验失败。" : "新账号会话连续多次未能就绪，判定为目标账号异常。",
+          nextRounds,
+        });
       }
-      await this.#saveTx({
-        ...tx,
+      await saveRecovery({
+        ...verifyTx,
         phase: "recovery",
-        outcomes: verifyRes.outcomes,
+        outcomes,
         reloadFailureRounds: nextRounds,
         detail: "新账号会话尚未就绪，将自动重试一次，若仍失败将排除该账号并改切备用账号。",
       });
-      return;
+      return "stop";
     }
 
-    if (verifiedCount > 0 && (tx.reloadFailureRounds ?? 0) > 0) {
-      await this.#saveTx({
-        ...tx,
+    if (verifiedCount > 0 && (verifyTx.reloadFailureRounds ?? 0) > 0) {
+      await saveRecovery({
+        ...verifyTx,
         phase: "recovery",
-        outcomes: verifyRes.outcomes,
+        outcomes,
         reloadFailureRounds: 0,
         detail: "部分会话尚未完成新账号核验，将自动重试恢复。",
       });
     }
+    return "stop";
   }
 
   async retryRecovery(api?: HostApi): Promise<void> {
@@ -372,6 +443,57 @@ export class SwitchEngine {
     throw new Error("当前本机登录既不是原账号也不是目标账号，请重新选择目标账号。");
   }
 
+  /**
+   * Manual safe escape hatch: marks still-unverified sessions as skipped and unlocks sending,
+   * but only while the machine is genuinely logged into the target account and no anomalous
+   * session is still running inside an old-account bridge process.
+   */
+  async skipUnverifiedRecovery(operationId?: string, api?: HostApi): Promise<void> {
+    if (this.#disposed || this.#job) throw new Error("当前有切换操作正在进行。");
+    const tx = this.transaction;
+    if (!tx || tx.phase !== "recovery") throw new Error("当前没有需要恢复的切换。");
+    if (operationId && tx.id !== operationId) throw new Error("切换操作已变化，请刷新后重试。");
+
+    const current = await this.#deps.readCurrentEmail(true);
+    if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
+      throw new Error("当前有切换操作正在进行。");
+    }
+    if (!sameEmail(current, tx.targetEmail) || tx.excludedAccountIds?.includes(tx.accountId)) {
+      throw new Error("当前本机登录尚未切换到目标账号，无法直接跳过恢复。");
+    }
+
+    const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
+    const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
+    const currentTx = pruneRes.tx;
+    if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
+      throw new Error("当前有切换操作正在进行。");
+    }
+
+    const unsettled = currentTx.ids.filter((id) => !outcomes[id]?.verified && !outcomes[id]?.skipped);
+    for (const id of unsettled) {
+      const b = this.#deps.bridges().find((bridge) => bridge.agentId === id);
+      if (b && b.ready && b.email && !sameEmail(b.email, currentTx.targetEmail)) {
+        throw new Error("仍有异常会话运行在旧账号进程中，请先关闭或重启这些会话后再解锁。");
+      }
+    }
+
+    for (const id of unsettled) {
+      const prev = outcomes[id];
+      outcomes[id] = { email: prev?.email ?? null, verified: false, skipped: true, reason: prev?.reason ?? "skipped-by-user" };
+    }
+
+    this.#deps.setGate(false);
+    await this.#saveTx({
+      ...currentTx,
+      phase: "ready",
+      outcomes,
+      reloadFailureRounds: 0,
+      completedAt: this.#now(),
+      detail: "已跳过异常会话并恢复本机消息发送。",
+    });
+    this.#triggerResumes("all");
+  }
+
   async maybeAutoRecover(): Promise<void> {
     if (this.#disposed || this.#job) return;
     const tx = this.transaction;
@@ -391,7 +513,12 @@ export class SwitchEngine {
     if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") return;
     const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
     this.#recoveryAttempts.count++;
-    this.#recoveryAttempts.nextAt = now + Math.min(30_000, 10_000 * this.#recoveryAttempts.count);
+    const attempt = this.#recoveryAttempts.count;
+    // Keep 10s/20s/30s for the first three attempts, then back off exponentially (60s/120s/240s,
+    // capped at 5m) so a wedged recovery cannot spam daemon.log at a fixed high frequency.
+    this.#recoveryAttempts.nextAt = now + (attempt <= 3
+      ? 10_000 * attempt
+      : Math.min(300_000, 30_000 * (2 ** (attempt - 3))));
 
     if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
       await this.#startJob(() => this.#recoverPostWriteReload(tx));
@@ -948,7 +1075,14 @@ export class SwitchEngine {
         }
       }
 
-      const allIds = [...new Set([...currentTx.ids, ...verifiedSessions.map((s) => s.id)])];
+      // Never glue archived/deleted/closed dead IDs back into the new transaction: keep only
+      // inherited IDs that are still live in the freshly listed sessions (verifiedSessions).
+      const liveIds = new Set(verifiedSessions.map((s) => s.id));
+      const inheritedIds = currentTx.ids.filter((id) => liveIds.has(id));
+      for (const id of currentTx.ids) {
+        if (!liveIds.has(id)) delete verifiedNativeIds[id];
+      }
+      const allIds = [...new Set([...inheritedIds, ...verifiedSessions.map((s) => s.id)])];
       currentTx = {
         ...currentTx,
         phase: "switching",
@@ -1082,32 +1216,13 @@ export class SwitchEngine {
 
       const verifyRes = await this.#reloadAndVerify(currentTx, api);
       if (verifyRes.allVerified) return;
-
-      const outcomeValues = Object.values(verifyRes.outcomes);
-      const verifiedCount = outcomeValues.filter((o) => o.verified).length;
-      const hasLoginMismatch = outcomeValues.some((o) => !o.verified && o.reason === "login-mismatch");
-      const hasNativeMismatch = outcomeValues.some((o) => !o.verified && o.reason === "native-id-mismatch");
-      if (verifiedCount === 0 && currentTx.ids.length > 0 && !hasNativeMismatch) {
-        const nextRounds = (currentTx.reloadFailureRounds ?? 0) + 1;
-        if (hasLoginMismatch || nextRounds >= MAX_POST_WRITE_RELOAD_ROUNDS) {
-          if (await handleTargetFailure(
-            currentTx.accountId,
-            currentTx.targetEmail,
-            hasLoginMismatch ? "target-auth-failed" : "target-runtime-not-ready",
-            hasLoginMismatch ? "新账号登录核验失败。" : "新账号会话连续多次未能就绪，判定为目标账号异常。",
-          ) === "retry") continue;
-          return;
-        }
-        await this.#saveTx({
-          ...currentTx,
-          phase: "recovery",
-          excludedAccountIds: [...excluded],
-          outcomes: verifyRes.outcomes,
-          reloadFailureRounds: nextRounds,
-          detail: "新账号会话尚未就绪，将自动重试一次，若仍失败将排除该账号并改切备用账号。",
-        });
-        return;
-      }
+      currentTx = verifyRes.tx;
+      const incomplete = await this.#handleIncompleteReload(
+        verifyRes,
+        ({ reasonCode, detail }) => handleTargetFailure(currentTx.accountId, currentTx.targetEmail, reasonCode, detail),
+        async (next) => { await this.#saveTx({ ...next, excludedAccountIds: [...excluded] }); },
+      );
+      if (incomplete === "retry") continue;
       return;
     }
   }
@@ -1202,66 +1317,177 @@ export class SwitchEngine {
     }
   }
 
+  /**
+   * Drops archived/deleted/closed session IDs from a transaction before reloading, so dead
+   * sessions cannot wedge recovery. A transient list/fetch failure never prunes anything.
+   * Mutates `outcomes` in place and returns the (possibly rebuilt) transaction.
+   */
+  async #pruneInactiveTxIds(
+    tx: SwitchTransaction,
+    outcomes: SwitchTransaction["outcomes"],
+    api?: HostApi,
+  ): Promise<{ tx: SwitchTransaction; pruned: boolean }> {
+    const sessions = await this.#deps.listSessions(api).catch(() => null);
+    if (sessions === null) return { tx, pruned: false };
+    const sessionById = new Map(sessions.map((s) => [s.id, s]));
+    const pendingQuotaIds = new Set(
+      this.#deps.state.current.pendingResumes.filter((r) => r.confirmed && r.origin !== "switch").map((r) => r.agentId),
+    );
+    const toPrune: string[] = [];
+    for (const id of tx.ids) {
+      if (outcomes[id]?.verified || outcomes[id]?.skipped) continue;
+      const session = sessionById.get(id);
+      if (session) {
+        if (session.archived || (session.status === "closed" && !pendingQuotaIds.has(id))) toPrune.push(id);
+        continue;
+      }
+      let agent: AgentDetail | null;
+      try {
+        agent = await this.#deps.fetchAgent(id);
+      } catch {
+        // Transient fetch failure: keep the ID instead of wrongly dropping a live session.
+        continue;
+      }
+      if (agent === null || Boolean(agent.archivedAt) || (agent.status === "closed" && !pendingQuotaIds.has(id))) {
+        toPrune.push(id);
+      }
+    }
+    if (!toPrune.length) return { tx, pruned: false };
+    const pruneSet = new Set(toPrune);
+    for (const id of toPrune) delete outcomes[id];
+    return {
+      tx: {
+        ...tx,
+        ids: tx.ids.filter((id) => !pruneSet.has(id)),
+        originalNativeIds: Object.fromEntries(Object.entries(tx.originalNativeIds).filter(([id]) => !pruneSet.has(id))),
+      },
+      pruned: true,
+    };
+  }
+
   async #reloadAndVerify(
     tx: SwitchTransaction,
     api?: HostApi,
-  ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"] }> {
+  ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction }> {
     const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
+    const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
+    let currentTx = pruneRes.tx;
+    const pendingQuotaIds = new Set(
+      this.#deps.state.current.pendingResumes.filter((r) => r.confirmed && r.origin !== "switch").map((r) => r.agentId),
+    );
+    const isSettled = (id: string) => Boolean(outcomes[id]?.verified || outcomes[id]?.skipped);
 
-    await this.#saveTx({ ...tx, phase: "reloading", detail: "正在恢复原会话并核对新登录账号。" });
+    const settleSuccess = async (): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction }> => {
+      const verifiedCount = currentTx.ids.filter((id) => outcomes[id]?.verified).length;
+      const skippedCount = currentTx.ids.filter((id) => outcomes[id]?.skipped).length;
+      this.#deps.setGate(false);
+      const detail = skippedCount === 0
+        ? "已切换账号并核对全部会话。"
+        : verifiedCount > 0
+          ? `已切换账号并核对 ${verifiedCount} 个有效会话；${skippedCount} 个会话因工作目录不存在已跳过重载。`
+          : `已切换账号；${skippedCount} 个会话因工作目录不存在已跳过重载。`;
+      const savedTx: SwitchTransaction = {
+        ...currentTx,
+        phase: "ready",
+        outcomes,
+        reloadFailureRounds: 0,
+        completedAt: this.#now(),
+        detail,
+      };
+      await this.#saveTx(savedTx);
+      this.#triggerResumes("all");
+      return { allVerified: true, outcomes, tx: savedTx };
+    };
 
-    const runVerifyPass = async () => {
-      const targetsToReload = tx.ids.filter((id) => !outcomes[id]?.verified);
+    // Nothing left to reload after pruning (or everything already settled): release directly.
+    if (currentTx.ids.length === 0 || currentTx.ids.every(isSettled)) {
+      return settleSuccess();
+    }
+
+    await this.#saveTx({ ...currentTx, phase: "reloading", detail: "正在恢复原会话并核对新登录账号。" });
+
+    const runVerifyPass = async (): Promise<void> => {
+      const targetsToReload = currentTx.ids.filter((id) => !isSettled(id));
       for (let offset = 0; offset < targetsToReload.length; offset += 4) {
         if (this.#disposed) return;
         const batch = targetsToReload.slice(offset, offset + 4);
         await Promise.all(batch.map(async (id) => {
-          const expectedNatives = tx.originalNativeIds[id] ?? [];
+          const expectedNatives = currentTx.originalNativeIds[id] ?? [];
           const existing = this.#deps.bridges().find((b) => b.agentId === id);
-          if (existing?.ready && sameEmail(existing.email, tx.targetEmail) &&
+          if (existing?.ready && sameEmail(existing.email, currentTx.targetEmail) &&
               (!expectedNatives.length || expectedNatives.every((nid) => existing.sessionIds.includes(nid)))) {
             outcomes[id] = { email: existing.email, verified: true };
             return;
           }
           try {
             await this.#deps.reloadAgent(id, api);
-            const ok = await this.#waitForBridge(id, tx.targetEmail, expectedNatives, 10_000);
-            outcomes[id] = ok;
-          } catch {
-            outcomes[id] = { email: null, verified: false, reason: "reload-failed" };
+            outcomes[id] = await this.#waitForBridge(id, currentTx.targetEmail, expectedNatives, 10_000);
+          } catch (error) {
+            const kind = classifyReloadError(error);
+            if (kind === "session-missing") {
+              let agent: AgentDetail | null = null;
+              let fetchFailed = false;
+              try {
+                agent = await this.#deps.fetchAgent(id);
+              } catch {
+                fetchFailed = true;
+              }
+              if (!fetchFailed && (agent === null || Boolean(agent.archivedAt) || (agent.status === "closed" && !pendingQuotaIds.has(id)))) {
+                delete outcomes[id];
+                currentTx = {
+                  ...currentTx,
+                  ids: currentTx.ids.filter((x) => x !== id),
+                  originalNativeIds: Object.fromEntries(Object.entries(currentTx.originalNativeIds).filter(([key]) => key !== id)),
+                };
+              } else {
+                outcomes[id] = { email: null, verified: false, reason: "reload-failed" };
+              }
+            } else if (kind === "workspace-missing") {
+              const bridge = this.#deps.bridges().find((b) => b.agentId === id);
+              if (!bridge) {
+                // Old processes were all closed before the switch and the directory is gone,
+                // so this session can never reload: settle it as a non-blocking skip.
+                outcomes[id] = { email: null, verified: false, skipped: true, reason: "workspace-missing" };
+              } else {
+                // A live bridge (typically still on the old account) must keep protection.
+                outcomes[id] = { email: bridge.email, verified: false, reason: "workspace-missing" };
+              }
+            } else {
+              outcomes[id] = { email: null, verified: false, reason: "reload-failed" };
+            }
           }
         }));
       }
     };
 
     await runVerifyPass();
-    if (!this.#disposed && !tx.ids.every((id) => outcomes[id]?.verified)) {
+    if (!this.#disposed && !currentTx.ids.every(isSettled)) {
       await this.#sleep(1_000);
       if (!this.#disposed) await runVerifyPass();
     }
 
-    const allVerified = tx.ids.every((id) => outcomes[id]?.verified);
-    if (!allVerified) {
-      await this.#saveTx({
-        ...tx,
-        phase: "recovery",
-        outcomes,
-        detail: "部分会话尚未完成新账号核验，将自动重试恢复。",
-      });
-      return { allVerified: false, outcomes };
+    if (currentTx.ids.every(isSettled)) {
+      return settleSuccess();
     }
 
-    this.#deps.setGate(false);
-    await this.#saveTx({
-      ...tx,
-      phase: "ready",
+    const unsettled = currentTx.ids.filter((id) => !isSettled(id));
+    const reasonLabels: Record<string, string> = {
+      "reload-failed": "会话重载失败",
+      "workspace-missing": "工作目录不存在",
+      "login-mismatch": "登录后账号不匹配",
+      "native-id-mismatch": "底层记录不一致",
+      "runtime-not-ready": "启动未就绪",
+      "session-missing": "会话已归档或不存在",
+    };
+    const reasons = [...new Set(unsettled.map((id) => reasonLabels[outcomes[id]?.reason ?? ""] ?? "恢复待核验"))];
+    const savedTx: SwitchTransaction = {
+      ...currentTx,
+      phase: "recovery",
       outcomes,
-      reloadFailureRounds: 0,
-      completedAt: this.#now(),
-      detail: "已切换账号并核对全部会话。",
-    });
-    this.#triggerResumes("all");
-    return { allVerified: true, outcomes };
+      detail: `${unsettled.length} 个会话尚未完成新账号核验（${reasons.join("、")}），将自动重试恢复；若该会话已失效可点击跳过异常并解锁。`,
+    };
+    await this.#saveTx(savedTx);
+    return { allVerified: false, outcomes, tx: savedTx };
   }
 
   async #waitForBridge(
@@ -1371,7 +1597,17 @@ export class SwitchEngine {
         await this.#deps.reloadAgent(resume.agentId);
         const verified = await this.#waitForBridge(resume.agentId, currentEmail, resume.nativeIds, 8_000);
         if (!verified.verified) return;
-      } catch {
+      } catch (error) {
+        if (classifyReloadError(error) === "workspace-missing") {
+          // Surface the wedged resume to the user instead of silently retrying forever.
+          await this.#deps.state.update((draft) => {
+            const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+            if (item) {
+              item.dispatchState = "needs-user-check";
+              item.lastError = "会话工作目录不存在，无法自动续跑，请修复目录后手动补发或归档会话。";
+            }
+          });
+        }
         return;
       }
       bridge = this.#deps.bridges().find((b) => b.agentId === resume.agentId);

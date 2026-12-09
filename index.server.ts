@@ -105,6 +105,29 @@ function formatElectionSummary(audit: ElectionAuditEntry | undefined, accounts: 
   return top ? `${prefix}${chosen}；候选：${top}` : `${prefix}${chosen}`;
 }
 
+function recoveryOutcomeDetail(outcome: { reason?: string; skipped?: boolean }): string {
+  switch (outcome.reason) {
+    case "workspace-missing":
+      return outcome.skipped
+        ? "工作目录不存在，切号时已跳过重载；请修复目录或归档该会话。"
+        : "工作目录不存在，无法重载该会话；请修复目录或归档。";
+    case "session-missing":
+      return "会话已归档或不存在。";
+    case "skipped-by-user":
+      return "已按你的确认跳过本次切号核验。";
+    case "reload-failed":
+      return "会话重载失败，等待恢复核验。";
+    case "login-mismatch":
+      return "会话登录后账号不匹配，等待恢复核验。";
+    case "native-id-mismatch":
+      return "会话底层记录不一致，等待恢复核验。";
+    case "runtime-not-ready":
+      return "会话启动未就绪，等待恢复核验。";
+    default:
+      return `恢复待核验（${outcome.reason}）。`;
+  }
+}
+
 export default function contribute(server: PluginServerContext) {
   const pushSubscribers = new Set<() => void>();
   let disposed = false;
@@ -1038,6 +1061,7 @@ export default function contribute(server: PluginServerContext) {
       ready: runtimeManaged && !hostProblem && !broker.isBlocked(),
       switchAllowed: runtimeManaged && !hostProblem && !authorization && !engine.inFlight,
       cancelAllowed: engine.canCancel,
+      skipRecoveryAllowed: Boolean(tx?.phase === "recovery" && !engine.inFlight && sameEmail(activeEmail, tx.targetEmail) && !tx.excludedAccountIds?.includes(tx.accountId)),
       operationId: authorization?.id ?? tx?.id ?? null,
       quotaMonitor: activeMonitor,
       quotaAutomation: {
@@ -1068,7 +1092,7 @@ export default function contribute(server: PluginServerContext) {
           if (b?.ready && sameEmail(b.email, activeEmail) && outcome?.verified) {
             detailParts.push("已核对登录账号。");
           } else if (outcome?.reason) {
-            detailParts.push(`恢复待核验（${outcome.reason}）。`);
+            detailParts.push(recoveryOutcomeDetail(outcome));
           }
         }
         if (resume) {
@@ -1084,6 +1108,7 @@ export default function contribute(server: PluginServerContext) {
           accountEmail: b?.email ?? null,
           ...(detailParts.length ? { detail: detailParts.join(" ") } : {}),
           ...(resume?.dispatchState === "needs-user-check" ? { needsUserCheck: true } : {}),
+          ...(outcome?.skipped || (tx?.phase === "recovery" && outcome && !outcome.verified) ? { attention: true } : {}),
         };
       }),
     };
@@ -1364,6 +1389,11 @@ export default function contribute(server: PluginServerContext) {
         resetAutoSwitchBackoff();
         resetSoftSwitchCooldown();
         await engine.retryRecovery(context.paseo);
+      } else if (input.action === "skip-recovery") {
+        clearDecision(true);
+        resetAutoSwitchBackoff();
+        resetSoftSwitchCooldown();
+        await engine.skipUnverifiedRecovery(input.operationId, context.paseo);
       } else if (input.action === "remove") {
         if (busy) throw new Error("请先完成当前操作。");
         const target = pickAccount();

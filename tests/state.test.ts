@@ -181,3 +181,66 @@ test("round-trips new transaction and election audit fields and loads legacy v2 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("persists outcome skipped flag and loads legacy v2 outcomes without it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "state-skipped-"));
+  const now = Date.UTC(2026, 10, 26, 11, 0, 0);
+  try {
+    // Legacy v2 ledger: outcomes carry no skipped field at all.
+    await writeFile(join(dir, "state.json"), JSON.stringify({
+      version: 2,
+      autoSwitchEnabled: false,
+      cooldown: { until: 0, departedAccountIds: [] },
+      lastUsedAt: {},
+      pendingResumes: [],
+      sentKeys: [],
+      transaction: {
+        id: "tx-legacy-outcomes",
+        accountId: "acct-b",
+        targetEmail: "b@example.test",
+        priorEmail: "a@example.test",
+        auto: true,
+        allowInterrupt: true,
+        phase: "recovery",
+        detail: "legacy",
+        ids: ["s1", "s2"],
+        interruptedIds: [],
+        originalNativeIds: { s1: ["n1"], s2: ["n2"] },
+        outcomes: {
+          s1: { email: "b@example.test", verified: true },
+          s2: { email: null, verified: false, reason: "reload-failed" },
+        },
+        startedAt: now - 10_000,
+      },
+      recentElections: [],
+    }), "utf8");
+
+    const store = new StateStore(dir, { now: () => now });
+    const loaded = await store.load();
+    assert.equal(loaded.transaction?.outcomes["s1"]?.verified, true);
+    assert.equal(loaded.transaction?.outcomes["s1"]?.skipped, undefined);
+    assert.equal(loaded.transaction?.outcomes["s2"]?.reason, "reload-failed");
+
+    // Mark s2 skipped and persist; a fresh instance must read the flag back.
+    await store.update((draft) => {
+      draft.transaction!.outcomes["s2"] = { email: null, verified: false, skipped: true, reason: "workspace-missing" };
+      draft.transaction!.phase = "ready";
+      draft.transaction!.completedAt = now;
+    });
+    const reloaded = await new StateStore(dir, { now: () => now }).load();
+    assert.equal(reloaded.transaction?.outcomes["s2"]?.skipped, true);
+    assert.equal(reloaded.transaction?.outcomes["s2"]?.verified, false);
+    assert.equal(reloaded.transaction?.outcomes["s2"]?.reason, "workspace-missing");
+    assert.equal(reloaded.transaction?.phase, "ready");
+
+    const onDisk = JSON.parse(await readFile(join(dir, "state.json"), "utf8")) as {
+      version: number;
+      transaction: { outcomes: Record<string, { skipped?: boolean }> };
+    };
+    assert.equal(onDisk.version, 2);
+    assert.equal(onDisk.transaction.outcomes["s2"]?.skipped, true);
+    assert.equal(onDisk.transaction.outcomes["s1"]?.skipped, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

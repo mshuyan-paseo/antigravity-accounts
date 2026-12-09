@@ -49,7 +49,7 @@ function operationId() {
 type Theme = PluginScreenProps["theme"];
 type Navigation = PluginScreenProps["navigation"];
 type Styles = ReturnType<typeof makeStyles>;
-type Confirmation = { action: "switch" | "remove"; account: Account } | { action: "activate" | "deactivate" | "enable-auto-switch" };
+type Confirmation = { action: "switch" | "remove"; account: Account } | { action: "activate" | "deactivate" | "enable-auto-switch" | "skip-recovery" };
 type Authorization = { epoch: string; operationId: string; url?: string; claim?: string };
 type ScreenSection = "accounts" | "sessions";
 
@@ -187,6 +187,8 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
         toast.show("已触发补发续跑", { variant: "info" });
       } else if (input.action === "remove") {
         toast.show("已移除该账号授权", { variant: "success" });
+      } else if (input.action === "skip-recovery") {
+        toast.show("已跳过异常会话并解除发送锁定", { variant: "success" });
       }
       if (input.action === "authorize" && reply.snapshot.operationId &&
           latest.current?.epoch === reply.snapshot.epoch &&
@@ -295,7 +297,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
   );
 
   const attentionSessionCount = useMemo(
-    () => snapshot?.sessions.filter((s) => s.phase === "error" || s.needsUserCheck).length ?? 0,
+    () => snapshot?.sessions.filter((s) => s.phase === "error" || s.needsUserCheck || Boolean(s.attention)).length ?? 0,
     [snapshot?.sessions],
   );
 
@@ -313,7 +315,9 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     ? snapshot?.accounts.find((account) => account.id === confirmation.account.id && account.email === confirmation.account.email)
     : undefined;
   const selectedAccountActive = Boolean(selectedAccount && snapshot && sameEmail(snapshot.activeEmail, selectedAccount.email));
-  const canConfirm = confirmation?.action === "enable-auto-switch"
+  const canConfirm = confirmation?.action === "skip-recovery"
+    ? Boolean(snapshot?.phase === "recovery" && snapshot.skipRecoveryAllowed && !pending && !connectionError)
+    : confirmation?.action === "enable-auto-switch"
     ? Boolean(quotaAutomation?.canToggle && !quotaAutomation.enabled)
     : confirmation?.action === "activate"
     ? canManage && !snapshot?.runtimeManaged
@@ -327,6 +331,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     const input: OperationInput = "account" in confirmation
       ? { action: confirmation.action, accountId: confirmation.account.id }
       : confirmation.action === "enable-auto-switch" ? { action: "set-auto-switch", enabled: true }
+      : confirmation.action === "skip-recovery" ? { action: "skip-recovery", operationId: snapshot?.operationId ?? undefined }
       : { action: confirmation.action };
     setConfirmation(null);
     void run(input);
@@ -442,6 +447,10 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
                   {snapshot.phase === "recovery" && (
                     <Action styles={styles} theme={theme} icon="RotateCw" label="重试恢复" primary disabled={pending || connectionError}
                       onPress={() => void run({ action: "retry", operationId: snapshot.operationId ?? undefined })} />
+                  )}
+                  {snapshot.phase === "recovery" && snapshot.skipRecoveryAllowed && (
+                    <Action styles={styles} theme={theme} icon="AlertTriangle" label="跳过异常并解锁" disabled={pending || connectionError}
+                      onPress={() => setConfirmation({ action: "skip-recovery" })} />
                   )}
                   {unavailable && (
                     <Action styles={styles} theme={theme} icon="RefreshCw" label="重新检查" disabled={pending || quotaRefresh.refreshing}
@@ -705,6 +714,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
             : confirmation?.action === "activate" ? "接入会话"
             : confirmation?.action === "deactivate" ? "还原官方启动方式"
             : confirmation?.action === "remove" ? "移除账号授权"
+            : confirmation?.action === "skip-recovery" ? "跳过异常会话并解锁"
             : "确认切换账号"
         }
         onOpenChange={(open) => { if (!open) setConfirmation(null); }}>
@@ -754,10 +764,15 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
               <Text style={styles.body}>确认从本机账号中心移除这个已保存的授权。</Text>
             </>
           )}
+          {confirmation?.action === "skip-recovery" && (
+            <Text style={styles.body}>
+              将跳过当前未通过核验的异常会话并解除本机消息发送锁定。正常会话会继续使用新账号，被跳过的会话需你稍后修复工作目录、重启或归档。
+            </Text>
+          )}
           <View style={styles.actions}>
             <Action styles={styles} theme={theme} label="取消" onPress={() => setConfirmation(null)} />
             <Action styles={styles} theme={theme}
-              label={confirmation?.action === "enable-auto-switch" ? "确认启用" : confirmation?.action === "remove" ? "确认移除" : confirmation?.action === "switch" ? "确认切换" : "确认"}
+              label={confirmation?.action === "enable-auto-switch" ? "确认启用" : confirmation?.action === "remove" ? "确认移除" : confirmation?.action === "switch" ? "确认切换" : confirmation?.action === "skip-recovery" ? "确认跳过并解锁" : "确认"}
               primary disabled={!canConfirm} onPress={confirm} />
           </View>
         </Modal.Content>
@@ -1312,7 +1327,7 @@ function SessionsPanel({
   return (
     <View style={styles.sessionList}>
       {sessions.map((session) => {
-        const isErr = session.phase === "error" || session.needsUserCheck;
+        const isErr = session.phase === "error" || session.needsUserCheck || Boolean(session.attention);
         const isRun = session.phase === "running";
         const dotColor = isErr ? theme.colors.statusDanger
           : isRun ? theme.colors.accent
