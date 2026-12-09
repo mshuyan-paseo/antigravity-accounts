@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { createConnection } from 'node:net';
-import { isAbsolute, join } from 'node:path';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -27,6 +28,98 @@ const NOTICE_RE = /^\u26a0\uFE0F? Individual quota reached\. Please upgrade your
 const keyOf = (id) => `${typeof id}:${String(id)}`;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const upper = (v) => (typeof v === 'string' ? v.toUpperCase() : undefined);
+
+// Windows env names are case-insensitive; a copied env keeps whatever case it had.
+function readEnvIgnoreCase(env, name) {
+  const key = Object.keys(env).find((candidate) => candidate.toLowerCase() === name.toLowerCase());
+  return key === undefined ? undefined : env[key] || undefined;
+}
+
+/**
+ * Resolve the launcher executable. Paseo 0.20.3 passes the daemon-resolved absolute path in
+ * both wrap mode and legacy config-override mode; a bare name (e.g. "agy") is still accepted
+ * as a defensive fallback for older hosts and direct invocations. Bare names are found on
+ * PATH the way cmd.exe / which would find them; the current directory is never searched.
+ */
+function resolveExecutablePath(name) {
+  if (isAbsolute(name)) return name;
+  if (name.includes('/') || name.includes('\\')) return resolve(name);
+  if (isWindows) {
+    const extensions = extname(name)
+      ? ['']
+      : (readEnvIgnoreCase(process.env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+    for (const dir of (readEnvIgnoreCase(process.env, 'PATH') ?? '').split(';').filter(Boolean)) {
+      for (const extension of extensions) {
+        const candidate = join(dir, name + extension);
+        if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+      }
+    }
+  } else {
+    for (const dir of (process.env.PATH ?? '').split(':').filter(Boolean)) {
+      const candidate = join(dir, name);
+      try {
+        accessSync(candidate, fsConstants.X_OK);
+        return candidate;
+      } catch {
+        // Try next PATH entry.
+      }
+    }
+  }
+  throw new Error(`在 PATH 中找不到可执行文件 ${name}，请确认 Antigravity CLI 已安装并可在终端直接运行 agy。`);
+}
+
+// The cmd.exe metacharacters, as cross-spawn's lib/util/escape.js lists them.
+const CMD_METACHARACTERS = /([()\][%!^"`<>&|;, *?])/g;
+// A batch script also splits its arguments at `=` and tab.
+const CMD_NEEDS_ESCAPE = /[()\][%!^"`<>&|;, *?=\t]/u;
+
+// Mirrors @getpaseo/plugin server/process-internal/windows-command (qntm algorithm):
+// quote for the program's own argv parser, then caret-escape every cmd.exe metacharacter.
+function escapeCmdArgument(argument, twice) {
+  const quoted = `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`;
+  const escaped = quoted.replace(CMD_METACHARACTERS, '^$1');
+  return twice ? escaped.replace(CMD_METACHARACTERS, '^$1') : escaped;
+}
+
+function quoteWindowsCommand(command) {
+  if (command.startsWith('"') && command.endsWith('"')) return command;
+  if (command === '' || /[\s()!^"<>&|%;,=]/u.test(command)) return `"${command}"`;
+  return command;
+}
+
+function windowsCommandLine(command, commandArgs, commandScript) {
+  const escaped = commandArgs.map((argument) => {
+    if (/[\r\n]/u.test(argument)) {
+      throw new Error(`cmd.exe 无法传递含换行的参数给 ${command}`);
+    }
+    if (argument !== '' && !CMD_NEEDS_ESCAPE.test(argument)) return argument;
+    return escapeCmdArgument(argument, commandScript && argument.includes('"'));
+  });
+  return `"${[quoteWindowsCommand(command), ...escaped].join(' ')}"`;
+}
+
+/**
+ * Start the resolved executable. A Windows `.cmd`/`.bat` launcher (e.g. an npm-style agy
+ * shim) cannot be spawned directly by Node; it runs through `cmd.exe /d /s /c "<line>"`
+ * with the line passed verbatim, the same dialect Paseo itself uses.
+ */
+function spawnExecutable(resolvedPath, spawnArgs, options) {
+  if (isWindows && /\.(cmd|bat)$/i.test(resolvedPath)) {
+    const shell = readEnvIgnoreCase(process.env, 'ComSpec') ?? 'cmd.exe';
+    const line = windowsCommandLine(resolvedPath, spawnArgs, true);
+    return spawn(shell, ['/d', '/s', '/c', line], { ...options, windowsVerbatimArguments: true });
+  }
+  return spawn(resolvedPath, spawnArgs, options);
+}
+
+/** Fail fast with a clear error when wrap and a legacy config override stack two bridges. */
+function assertNotNestedBridge() {
+  const executableName = basename(executable ?? '').toLowerCase();
+  const firstArg = typeof args[0] === 'string' ? args[0] : '';
+  if (/^node(?:\.exe)?$/.test(executableName) && /agy-bridge\.mjs$/i.test(firstArg)) {
+    throw new Error('检测到嵌套的 agy-bridge 启动（官方 wrap 与旧版 config.json 覆写叠加）。插件启动时会通过官方 config.patch 自动还原旧覆写；若仍出现，请检查 config.json 中 agents.providers 下是否残留旧 bridge 命令并查看插件日志（仅重启 daemon 不会清除已落盘的覆写）。');
+  }
+}
 
 function output(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -123,11 +216,11 @@ async function readEmailFromLog(logPath, previous) {
   }
 }
 
-async function runPassthrough() {
+async function runPassthrough(resolvedPath) {
   const allowed = (args.length === 1 && ['--version', '--help', 'version', 'models'].includes(args[0])) ||
     (args.includes('-p') && args.includes('/usage') && args.includes('--output-format'));
   if (!allowed) throw new Error('Unsupported agy helper command');
-  const child = spawn(executable, args, { stdio: ['ignore', 'inherit', 'ignore'], windowsHide: true });
+  const child = spawnExecutable(resolvedPath, args, { stdio: ['ignore', 'inherit', 'ignore'], windowsHide: true });
   const exit = await new Promise((resolve) => {
     child.once('error', () => resolve(1));
     child.once('close', (code) => resolve(code ?? 1));
@@ -135,7 +228,7 @@ async function runPassthrough() {
   process.exitCode = exit;
 }
 
-async function runAcp() {
+async function runAcp(resolvedPath) {
   let ended = false;
   let closing = false;
   let blocked = false;
@@ -163,7 +256,7 @@ async function runAcp() {
     if (args[i] === '--log-file') i++;
     else if (!args[i].startsWith('--log-file=')) launchArgs.push(args[i]);
   }
-  const child = spawn(executable, [...launchArgs, '--log-file', logPath], {
+  const child = spawnExecutable(resolvedPath, [...launchArgs, '--log-file', logPath], {
     stdio: ['pipe', 'pipe', 'ignore'],
     windowsHide: true,
   });
@@ -519,12 +612,14 @@ async function runAcp() {
 }
 
 try {
-  if (!directory || !executable || !isAbsolute(directory) || !isAbsolute(executable)) {
-    throw new Error('Invalid launcher arguments');
+  if (!directory || !executable || !isAbsolute(directory)) {
+    throw new Error('Invalid launcher arguments: 需要绝对路径的 dataDir 与可执行文件参数。');
   }
-  if (isAcp) await runAcp();
-  else await runPassthrough();
-} catch {
-  process.stderr.write(`${BLOCKED_MSG}\n`);
+  assertNotNestedBridge();
+  const resolvedPath = resolveExecutablePath(executable);
+  if (isAcp) await runAcp(resolvedPath);
+  else await runPassthrough(resolvedPath);
+} catch (error) {
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
   process.exitCode = 1;
 }

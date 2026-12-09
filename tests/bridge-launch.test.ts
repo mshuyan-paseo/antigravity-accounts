@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { RuntimeBroker } from "../server/runtime-broker.ts";
+import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const fakeChildScript = join(testDir, "runtime-fake-acp.mjs");
+
+async function waitFor(predicate: () => boolean, timeoutMs = 8_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for condition");
+    await sleep(30);
+  }
+}
+
+function spawnBridge(bridgeScript: string, dir: string, launcherArgs: string[], env: NodeJS.ProcessEnv) {
+  const child = spawn(process.execPath, [bridgeScript, dir, ...launcherArgs], {
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const frames: Array<Record<string, unknown>> = [];
+  let stderr = "";
+  child.stderr!.setEncoding("utf8");
+  child.stderr!.on("data", (chunk: string) => { stderr += chunk; });
+  const rl = createInterface({ input: child.stdout! });
+  rl.on("line", (line) => { frames.push(JSON.parse(line)); });
+  const send = (msg: Record<string, unknown>) => child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  const waitFrame = async (id: string | number) => {
+    await waitFor(() => frames.some((f) => f.id === id));
+    return frames.find((f) => f.id === id)!;
+  };
+  return { child, frames, rl, send, waitFrame, stderr: () => stderr };
+}
+
+test("wrap-mode bare executable name resolves via PATH and a Windows .cmd shim runs through cmd.exe", { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-launch-"));
+  const binDir = join(dir, "bin");
+  await mkdir(binDir, { recursive: true });
+  // cmd.exe reads .cmd files in the OEM code page: keep every path inside the shim ASCII
+  // by copying the fake child next to the temp dir instead of referencing the repo path.
+  const localChild = join(dir, "fake-acp.mjs");
+  await copyFile(fakeChildScript, localChild);
+  const broker = new RuntimeBroker(dir);
+  await broker.start();
+  t.after(async () => {
+    await broker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  if (process.platform === "win32") {
+    // npm-style agy.cmd shim: forwards every argument to the fake ACP child.
+    await writeFile(join(binDir, "agy.cmd"), `@echo off\r\n"${process.execPath}" "${localChild}" %*\r\n`, "utf8");
+  } else {
+    const shim = join(binDir, "agy");
+    await writeFile(shim, `#!/bin/sh\nexec "${process.execPath}" "${localChild}" "$@"\n`, "utf8");
+    await chmod(shim, 0o755);
+  }
+
+  const bridgeScript = await ensureStableBridgeFile(dir);
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+  const b = spawnBridge(bridgeScript, dir, ["agy", "acp"], {
+    ...process.env,
+    [pathKey]: binDir,
+    AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-bare",
+    TEST_RUNTIME_EMAIL: "bare@example.test",
+  });
+
+  try {
+    b.send({ id: 1, method: "initialize" });
+    await b.waitFrame(1);
+    b.send({ id: 2, method: "session/load", params: { sessionId: "native-bare" } });
+    const loadRes = await b.waitFrame(2);
+    assert.ok(loadRes.result, "session/load must reach the fake child through the resolved launcher");
+    await waitFor(() => broker.snapshot().some((s) => s.agentId === "agent-bare" && s.ready && s.email === "bare@example.test"));
+
+    await broker.closeAll(5_000);
+    b.child.stdin!.end();
+    await waitFor(() => b.child.exitCode === 0);
+  } finally {
+    b.rl.close();
+    if (b.child.exitCode === null) b.child.kill();
+  }
+});
+
+test("nested bridge invocation (wrap stacked on legacy config override) fails fast with a clear error", { timeout: 15_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-nested-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const bridgeScript = await ensureStableBridgeFile(dir);
+  // Double-wrapped argv: [dataDir, node, agy-bridge.mjs, dataDir, agy, acp]
+  const b = spawnBridge(bridgeScript, dir, [process.execPath, bridgeScript, dir, "agy", "acp"], { ...process.env });
+  try {
+    await waitFor(() => b.child.exitCode !== null);
+    assert.equal(b.child.exitCode, 1);
+    assert.match(b.stderr(), /嵌套的 agy-bridge/);
+  } finally {
+    b.rl.close();
+    if (b.child.exitCode === null) b.child.kill();
+  }
+});
+
+test("unresolvable bare executable exits 1 with a PATH diagnostic instead of a misleading blocked message", { timeout: 15_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-missing-"));
+  const emptyBin = join(dir, "empty-bin");
+  await mkdir(emptyBin, { recursive: true });
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const bridgeScript = await ensureStableBridgeFile(dir);
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+  const b = spawnBridge(bridgeScript, dir, ["agy-not-installed-xyz", "acp"], {
+    ...process.env,
+    [pathKey]: emptyBin,
+  });
+  try {
+    await waitFor(() => b.child.exitCode !== null);
+    assert.equal(b.child.exitCode, 1);
+    assert.match(b.stderr(), /PATH/);
+    assert.doesNotMatch(b.stderr(), /登录正在切换/);
+  } finally {
+    b.rl.close();
+    if (b.child.exitCode === null) b.child.kill();
+  }
+});
