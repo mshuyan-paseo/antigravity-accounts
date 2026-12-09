@@ -2,6 +2,10 @@
 
 从 Paseo 查看本机官方 AGY 登录、管理已保存的账号和额度。切换时给所有正在进行的相关回合共用最多 5 秒自然结束时间，随后安全中止仍在运行的回合，在切换并核验新账号后自动接续原任务。
 
-此版本适用于使用官方 `agy` 的 Windows 与 Ubuntu Linux（x64/arm64）主机，客户端最低支持 Paseo 0.17.3。账号列表、Google 授权和统一额度查询由本机回环 Antigravity Tools 5.0.4 后台提供（Windows 经官方 MSI、Linux 经官方 `.deb` 免 root 解包部署，均校验 SHA-256）。活动登录在 Windows 使用预编译 Win32 原生凭据助手读写系统凭据库，在 Linux 使用 `python3` 助手读写 GNOME Keyring（无头或锁定时回退到 `~/.gemini/antigravity-cli/antigravity-oauth-token`）。运行中的会话进程在插件热重载时保持不断开。
+此版本适用于使用官方 `agy` 的 Windows 与 Ubuntu Linux（x64/arm64）主机，依赖 Paseo 0.20.3 及以上内置的 `antigravity` 执行器，不再依赖任何第三方 Antigravity provider 插件（迁移说明见 CHANGELOG）。插件运行时通过官方 `agent.open.before` 启动包装（wrap）自动接管内置 antigravity 会话：进程以 `[node, agy-bridge.mjs, dataDir, agy, acp, ...]` 启动，无需手动接入，也不改写主机配置；停用本插件即恢复官方直连。旧版本写入 config.json 的 bridge 启动覆写会在插件启动时经官方配置接口一次性还原（原文件备份在插件数据目录的 config-backups 下），用户自定义的启动命令一律不碰。非 antigravity 会话的打开不受任何等待影响。
+
+账号列表、Google 授权和统一额度查询由本机回环 Antigravity Tools 5.0.4 后台提供（Windows 经官方 MSI、Linux 经官方 `.deb` 免 root 解包部署，均校验 SHA-256）。活动登录在 Windows 使用预编译 Win32 原生凭据助手读写系统凭据库，在 Linux 使用 `python3` 助手读写 GNOME Keyring（无头或锁定时回退到 `~/.gemini/antigravity-cli/antigravity-oauth-token`）。运行中的会话进程在插件热重载时保持不断开。
+
+额度采样为事件驱动：回合结束、额度类报错、切号选主与手动刷新按需采样；后台兜底刷新为小时级，对 5xx、空额度、限流等失败按账号指数退避，同一账号同一时刻仅一个采样在飞。额度耗尽、自动切号结果、所有账号不可用通过 Paseo 官方通知服务提醒（稳定 key 防重复、邮箱脱敏；插件不读取任何推送 token）。
 
 开启「自动切换」后（桌面与手机共用状态），插件监控当前登录账号所需模型组额度：降至 10% 及以下时会在后台异步预热备用账号；当所有会话均空闲、所需模型组 5 小时剩余降至 5% 及以下（或周剩余降至 1% 及以下）且存在更充裕的备用账号（5 小时剩余 ≥ 20% 且周剩余 ≥ 5%）时，在回合间隙静默预切换；当额度降至 0%（耗尽）或出现明确限额时，优先复用新鲜预取缓存立即选号并仅实时核验选中的目标账号后迅速切号，并在单点网络抖动时允许使用最近有效缓存兜底；切号失败时绝不回滚切回原账号，非新账号问题会自动重走切号流程，新账号自身切不过去则将其排除并重新选号继续完成切换。

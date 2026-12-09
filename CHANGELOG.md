@@ -1,0 +1,42 @@
+# 更新日志
+
+## v0.2.0
+
+### 启动方式迁移（用户可见变化）
+
+- 启动接管从「改写 `~/.paseo/config.json` 的 provider command」改为 Paseo 0.20.3 官方 `agent.open.before` 启动包装（wrap）：仅对内置 `antigravity` 执行器（含 `antigravity/<model>` 变体）返回 `[node, agy-bridge.mjs, dataDir]`，进程以 `[...wrap, command, ...args]` 启动。其他执行器绝不返回 wrap。
+- 移除手动「接入会话 / 还原官方启动方式」操作：插件运行时自动接管内置 antigravity 会话；停用本插件即恢复官方直连。
+- 一次性、幂等、可回退地清理旧版写入的 bridge 启动覆写：只识别旧版自身写入的完整 bridge 形状（node + runtime/agy-bridge.mjs + 本插件 dataDir + agy + acp），经官方 `config.patch` 还原为覆写尾部保存的原 agy 命令（daemon 即时热生效）；改动前原配置整文件备份到插件数据目录 `config-backups/`。用户自定义命令与其他 provider 设置一律不碰。清理失败只记日志，插件照常启动，旧覆写继续接管会话，巡检会重试清理。
+- 不再适配 antigravity-forms / antigravity-forms-provider：会话列表、切号、续跑、通知只针对内置 antigravity。原 forms 会话迁移到内置执行器的工作由主控在升级阶段统一处理（见下方升级顺序）。
+- wrap 中的 node 必须是真实 node 可执行文件：桌面版 daemon 以 Electron（ELECTRON_RUN_AS_NODE）运行插件，而 provider 子进程环境会剥离该变量，因此复用 `resolveDefaultNodeExecutable`（优先真实 node.exe 的 execPath，回退 where/PATH/系统路径），绝不把 Electron 二进制放进 wrap。
+
+### 性能与正确性
+
+- P0：非 antigravity 会话的打开钩子零等待立即放行；antigravity 会话等待启动初始化上限 10 秒（低于 daemon 30 秒钩子硬限），超时按「本次未接管」放行并记日志，绝不无限挂起。
+- 额度采样改为事件驱动：回合结束（距上次采样超过间隔）、额度类报错、切号选主、手动刷新按需采样；去掉每 5 分钟全账号扫描，后台兜底刷新拉长到 1 小时。
+- 对 500 UNAVAILABLE / EMPTY_QUOTA / 限流 / 超时等失败按账号指数退避（60 秒起、翻倍、1 小时封顶），仅约束后台 scheduled 读取；手动、选号、直接读取按需 bypass。同一账号同一时刻仅一个采样在飞（single-flight）。
+- 切号决策不依赖过期数据：快路径缓存超龄（>5 分钟）即先实时采样；当前账号读数过期（>3 分钟）时选举返回「待核实」而非切换；目标账号提交前单次新鲜核验保留。
+- 修复客户端 `useMemo` 依赖错误：`standbyAccounts` 的依赖含每次渲染都变化的 `now`（Date.now()），memo 永远不命中；改为直接计算。
+- 移除过期硬编码模型列表（gemini-4-neon / claude-opus-5-6）：回退选号改为直传规范额度组（`requiredGroupIds`），模型→组解析继续按名称动态匹配。
+- bridge 增强：裸可执行名按 PATH/PATHEXT 解析（防御性兜底，0.20.3 daemon 实际下发已解析绝对路径）；Windows `.cmd`/`.bat` 启动镜像官方 `cmd.exe /d /s /c` 转义方言；检测到 wrap 与旧覆写叠加的嵌套 bridge 调用时立即给出清晰报错。
+
+### 通知
+
+- 额度耗尽、自动切号结果（成功/待恢复）、所有账号不可用改用官方 `server.notifications.send`：稳定 key、episode 级防重复（60 秒 daemon 去重之上）、邮箱脱敏、点击跳转账号中心屏幕。本插件从不读取推送 token（核实旧版亦无此行为）。
+
+### 依赖与契约
+
+- `@getpaseo/plugin` 与 `@getpaseo/client` 升至 0.20.3（精确版本声明方式不变）；`requirements.paseo` 提高到 `>=0.20.3`。
+- `accounts.control` 契约移除 `activate` / `deactivate` 动作；快照 `runtimeManaged` 语义改为「启动接管是否生效」（wrap 生效或旧覆写尚未清理）。
+
+### 升级顺序（重要，主控阶段 C 执行）
+
+1. 升级本插件到 v0.2.0。插件启动时自动经官方配置接口还原旧 bridge 覆写（热生效，无需重启即对新开会话生效）。
+2. 在 Paseo 中启用内置 `antigravity` 执行器。注意：公司-pc 现状是 `agents.providers.antigravity.enabled: false`、实际启用的是 antigravity-forms；不启用内置执行器则其会话无法打开（恢复会话会报 Provider not available）。
+3. 将原 antigravity-forms 会话迁移到内置 antigravity（或归档），随后停用/卸载 antigravity-forms-provider。迁移完成前，forms 会话若仍经旧 bridge 运行，切号时其 bridge 会被一并关闭且不在本插件恢复范围内；若 forms 以官方直连运行，其 agy 进程会被切号的外部进程守卫视为外部进程而暂缓切号。
+4. 重启 Paseo daemon，使全部会话以新 wrap 链路重开（推荐）。不重启时：新开会话已走 wrap，清理前已打开的会话保持原链路直到下次重开。
+5. 仅重启 daemon 不会清除已落盘的旧覆写——清理由插件通过官方 `config.patch` 完成；备份可在插件数据目录 `config-backups/` 找到用于回退。
+
+## v0.1.8 及更早
+
+见 Git 标签与发布提交（v0.1.1–v0.1.8）。
