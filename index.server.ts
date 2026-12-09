@@ -5,10 +5,12 @@ import {
   IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H, IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY,
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
+import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
-import { inspectManagementChangeGuard, type ManagementChangeMode } from "./server/management-guard.ts";
-import { isAgyExecutablePath, isAntigravityProvider, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
-import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type NormalizedAccountQuota, type StandbySample } from "./server/quota-store.ts";
+import { AccountNotifier } from "./server/notifications.ts";
+import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
+import { asCommandArray, isAntigravityProvider, isStandardAgyLaunchCommand, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
+import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
@@ -18,11 +20,11 @@ import { control, getSnapshot, resumeQuotaTurns, statusUpdates, type Snapshot } 
 const AUTH_LIFETIME_MS = 4 * 60_000;
 const TICK_NORMAL_MS = 30_000;
 const TICK_PRESSURE_MS = 15_000;
-const SCHEDULED_REFRESH_MS = 5 * 60_000;
-const IDLE_SESSIONS_REFRESH_MS = 10 * 60_000;
-const IDLE_SCHEDULED_REFRESH_MS = 30 * 60_000;
-const ACTIVE_POLL_IDLE_SESSIONS_MS = 2 * 60_000;
-const ACTIVE_POLL_NO_SESSIONS_MS = 10 * 60_000;
+// Event-driven sampling (turn end, quota errors/notifications, election, manual refresh) carries
+// the normal load; one hour-scale fallback round keeps caches from going arbitrarily stale.
+const FALLBACK_REFRESH_MS = 60 * 60_000;
+const ACTIVE_POLL_IDLE_SESSIONS_MS = 10 * 60_000;
+const ACTIVE_POLL_NO_SESSIONS_MS = 30 * 60_000;
 const LOW_PREFETCH_SAMPLE_COOLDOWN_MS = 3 * 60_000;
 const WAIT_RESAMPLE_COOLDOWN_MS = 2 * 60_000;
 const KEEP_ALIVE_PUSH_MS = 15_000;
@@ -31,6 +33,12 @@ const UNCONFIRMED_NOTICE_FAST_WINDOW_MS = 45_000;
 const POST_TURN_CHECK_THRESHOLD = 0.15;
 const SOFT_SWITCH_ABORT_COOLDOWN_MS = 30_000;
 const TARGET_FRESH_FETCH_TIMEOUT_MS = 12_000;
+
+/** Canonical groups of the synthetic prior quota used by fallback election (stable group ids, not model versions). */
+const FALLBACK_ELECTION_GROUPS: NormalizedGroup[] = [
+  { groupId: "gemini", name: "Gemini Models", w5h: null, weekly: null },
+  { groupId: "claude-gpt", name: "Claude and GPT models", w5h: null, weekly: null },
+];
 
 const sameEmail = (a: string | null | undefined, b: string | null | undefined) =>
   Boolean(a && b && a.toLowerCase() === b.toLowerCase());
@@ -76,13 +84,24 @@ function summarizeCurrentQuota(
   }));
 }
 
-function modelIdsFromGroups(groups?: readonly string[]): string[] {
-  const models: string[] = [];
-  for (const g of groups ?? []) {
-    if (g === "gemini") models.push("gemini-4-neon");
-    else if (g === "claude-gpt") models.push("claude-opus-5-6");
+/**
+ * Reset boundary of the exhausted windows: undefined = nothing exhausted, null = exhausted with
+ * no known future reset, number = the latest future reset (used as the notification episode key).
+ */
+function exhaustedWindowResetAt(quota: NormalizedAccountQuota | undefined, now: number): number | null | undefined {
+  if (!quota) return undefined;
+  let exhausted = false;
+  const resets: number[] = [];
+  for (const g of quota.groups) {
+    for (const w of [g.w5h, g.weekly]) {
+      if (w && w.remaining !== null && w.remaining <= 0) {
+        exhausted = true;
+        if (w.resetAt && w.resetAt > now) resets.push(w.resetAt);
+      }
+    }
   }
-  return models;
+  if (!exhausted) return undefined;
+  return resets.length ? Math.max(...resets) : null;
 }
 
 function formatElectionSummary(audit: ElectionAuditEntry | undefined, accounts: readonly { id: string; email: string }[]): string | undefined {
@@ -158,8 +177,14 @@ export default function contribute(server: PluginServerContext) {
   const epoch = randomUUID();
 
   let revision = 0;
-  let runtimeManaged = false;
+  // Launch management: the official wrap is primary; a legacy config override that has not been
+  // cleaned yet keeps sessions managed the old way. Never both at once (that would stack bridges).
+  let wrapNodeExe: string | null = null;
+  let wrapBridgePath: string | null = null;
+  let wrapEnabled = false;
+  let legacyOverrideActive = false;
   let hostProblem = "";
+  const launchManaged = () => !hostProblem && (wrapEnabled || legacyOverrideActive);
   let activeEmail: string | null = null;
   let sessionsCache: Awaited<ReturnType<PaseoLocalClient["listAntigravitySessions"]>> = [];
   let lastDecision: ElectionDecision | null = null;
@@ -229,7 +254,7 @@ export default function contribute(server: PluginServerContext) {
   const broker = new RuntimeBroker(dataDir, {
     onChanged: notifySubscribers,
     onPokeQuotaCheck: (event) => {
-      if (disposed || !runtimeManaged) return;
+      if (disposed || !launchManaged()) return;
       const now = Date.now();
       pokedDemand = event.model ? { model: event.model, expiresAt: now + 2 * 60_000 } : null;
       forceActivePoll = true;
@@ -238,7 +263,7 @@ export default function contribute(server: PluginServerContext) {
     },
     onQuotaStop: (event) => {
       void (async () => {
-        if (disposed || !runtimeManaged) return;
+        if (disposed || !launchManaged()) return;
         const tail = await paseoClient.fetchTailTimeline(event.agentId).catch(() => null);
         const agent = tail?.agent;
         if (!agent || agent.archivedAt || !isAntigravityProvider(agent.provider)) return;
@@ -364,7 +389,7 @@ export default function contribute(server: PluginServerContext) {
     },
     writeAccountCredential: (accountId) => wincred.writeAccount(backend.accountJsonPath(accountId), accountId),
     listAgyPids: () => wincred.listAgyPids(),
-    isManagedLaunch: async () => paseoClient.isManagedCommand(await paseoClient.getProviderCommand()),
+    isManagedLaunch: async () => launchManaged(),
     bridges: () => broker.snapshot(),
     setGate: (blocked, options) => broker.setGate(blocked, options),
     closeBridges: (timeoutMs) => broker.closeAll(timeoutMs),
@@ -388,17 +413,21 @@ export default function contribute(server: PluginServerContext) {
       const skipSet = new Set(excludedAccountIds);
 
       const now = Date.now();
-      let modelIds: string[];
+      // Pass canonical quota groups directly to the election; no hardcoded model catalog.
+      let requiredGroupIds: string[];
       if (requiredGroups?.length) {
-        modelIds = modelIdsFromGroups(requiredGroups);
+        requiredGroupIds = [...requiredGroups];
       } else {
         const liveSessions = await paseoClient.listAntigravitySessions().catch(() => sessionsCache);
         const activeSessions = liveSessions.filter((s) => !s.archived && s.status !== "closed");
         const running = activeSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
         const demandSessions = running.length > 0 ? running : activeSessions;
-        modelIds = demandSessions.flatMap((s) => (s.modelId ? [s.modelId] : []));
+        requiredGroupIds = [...new Set(demandSessions.flatMap((s) => {
+          const resolved = resolveGroupForModel(s.modelId, FALLBACK_ELECTION_GROUPS);
+          return resolved ? [resolved] : [];
+        }))];
       }
-      if (!modelIds.length) modelIds.push("gemini-4-neon");
+      if (!requiredGroupIds.length) requiredGroupIds = ["gemini"];
 
       const realPriorQuota = priorAccountId ? quotaStore.getQuota(priorAccountId) : undefined;
       const buildSyntheticPriorQuota = (ts: number, candidatesList: readonly StandbySample[]): NormalizedAccountQuota => {
@@ -439,7 +468,8 @@ export default function contribute(server: PluginServerContext) {
         now,
         currentAccountId: excludeBaseId,
         currentQuota: buildSyntheticPriorQuota(now, cachedCandidates),
-        requiredModelIds: modelIds,
+        requiredModelIds: [],
+        requiredGroupIds,
         candidates: cachedCandidates,
         cooldown: stateStore.current.cooldown,
         lastUsedAt: stateStore.current.lastUsedAt,
@@ -456,7 +486,8 @@ export default function contribute(server: PluginServerContext) {
           now: sampleNow,
           currentAccountId: excludeBaseId,
           currentQuota: buildSyntheticPriorQuota(sampleNow, candidates),
-          requiredModelIds: modelIds,
+          requiredModelIds: [],
+          requiredGroupIds,
           candidates,
           cooldown: stateStore.current.cooldown,
           lastUsedAt: stateStore.current.lastUsedAt,
@@ -478,17 +509,31 @@ export default function contribute(server: PluginServerContext) {
     onChanged: notifySubscribers,
   });
 
+  const notifier = new AccountNotifier({
+    send: (input) => server.notifications.send(input),
+    onResult: (kind, status) => {
+      if (status !== "sent") console.warn(`[antigravity-accounts] notification ${kind}: ${status}`);
+    },
+  });
+
+  let resolveLaunchReady!: () => void;
+  const launchReadyPromise = new Promise<void>((resolve) => { resolveLaunchReady = resolve; });
+
   let hooksRegistered = false;
   function registerHooks() {
     if (hooksRegistered) return;
     hooksRegistered = true;
-    server.addHook("agent.open.before", async ({ request }) => {
-      await initialized;
-      if (disposed || !runtimeManaged || !isAntigravityProvider(request.provider)) return;
-      return { ...request, env: { ...request.env, AGY_ACCOUNT_MANAGER_AGENT_ID: request.agentId } };
-    });
+    server.addHook("agent.open.before", createOpenBeforeHook({
+      launchReady: launchReadyPromise,
+      wrapEnabled: () => wrapEnabled,
+      wrap: () => (wrapNodeExe && wrapBridgePath ? [wrapNodeExe, wrapBridgePath, dataDir] : null),
+      disposed: () => disposed,
+      onTimeout: (agentId) => console.warn(
+        `[antigravity-accounts] launch init not ready within ${LAUNCH_READY_TIMEOUT_MS}ms; agent ${agentId} opens without wrap this time.`,
+      ),
+    }));
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
-      if (disposed || !runtimeManaged || !isAntigravityProvider(agent.provider) || !turnId) return;
+      if (disposed || !launchManaged() || !isAntigravityProvider(agent.provider) || !turnId) return;
       await engine.settleTurnOutcome(agent.id, turnId, outcome.kind);
       resetSoftSwitchCooldown();
       if (outcome.kind === "failed" && isExplicitQuotaFailure(outcome.error)) {
@@ -529,9 +574,56 @@ export default function contribute(server: PluginServerContext) {
     });
   }
 
-  async function reconcileRuntimeBridge(): Promise<void> {
+  /**
+   * Keeps launch management coherent: stage the stable bridge, resolve a genuine node executable,
+   * clean any legacy config override through the official hot-applying patch, and enable the wrap
+   * only for the standard agy ACP launch. Idempotent; retried by the tick until it succeeds.
+   */
+  async function reconcileLaunchMode(api?: HostApi): Promise<void> {
     try {
-      await paseoClient.reconcileManagedProviders();
+      wrapBridgePath = await paseoClient.prepareBridge();
+      wrapNodeExe ??= await paseoClient.resolveNodeExecutable();
+      let command: string[] | null = null;
+      let configReadable = true;
+      try {
+        const cfg = await paseoClient.loadConfig();
+        command = asCommandArray(cfg.agents?.providers?.antigravity?.command);
+      } catch {
+        configReadable = false;
+      }
+      if (command && isLegacyBridgeCommand(command, dataDir)) {
+        const cleanup = await cleanupLegacyOverrides(paseoClient, { api });
+        if (cleanup.restored.length) {
+          console.warn(
+            `[antigravity-accounts] restored legacy launch override (${cleanup.restored.join(", ")}); backup: ${cleanup.backupPath ?? "n/a"}`,
+          );
+        }
+        if (!cleanup.clean) {
+          // The old override still manages sessions; returning wrap now would stack two bridges.
+          legacyOverrideActive = true;
+          wrapEnabled = false;
+          if (cleanup.error) console.warn("[antigravity-accounts] legacy launch cleanup pending: " + cleanup.error);
+          return;
+        }
+        legacyOverrideActive = false;
+        try {
+          const cfg = await paseoClient.loadConfig();
+          command = asCommandArray(cfg.agents?.providers?.antigravity?.command);
+        } catch {
+          command = null;
+          configReadable = false;
+        }
+      } else {
+        legacyOverrideActive = false;
+      }
+      if (!configReadable) {
+        wrapEnabled = false;
+        return;
+      }
+      const custom = Boolean(command) && !isStandardAgyLaunchCommand(command!, process.platform);
+      wrapEnabled = Boolean(wrapNodeExe && wrapBridgePath) && !custom;
+      if (!wrapNodeExe) console.warn("[antigravity-accounts] no genuine node executable found; launch wrap disabled.");
+      if (custom) console.warn("[antigravity-accounts] custom antigravity command detected; launch wrap disabled to preserve it.");
       lastBridgeFailureAt = -Infinity;
     } catch (error) {
       const now = Date.now();
@@ -539,11 +631,12 @@ export default function contribute(server: PluginServerContext) {
       lastBridgeFailureAt = now;
       const code = (error as NodeJS.ErrnoException | null)?.code;
       const detail = typeof code === "string" && /^E[A-Z0-9_]{1,30}$/.test(code) ? " code=" + code : "";
-      console.warn("[antigravity-accounts] reconcile agy bridge failed" + detail);
+      console.warn("[antigravity-accounts] reconcile launch mode failed" + detail);
     }
   }
 
-  const initialized = (async () => {
+  // Fast phase: everything the launch wrap needs. The open hook waits only for this (bounded).
+  const launchReady = (async () => {
     try {
       if (process.platform !== "win32" && process.platform !== "linux") {
         hostProblem = "antigravity-accounts 仅支持 Windows 与 Linux 主机。";
@@ -551,22 +644,27 @@ export default function contribute(server: PluginServerContext) {
       }
       await broker.start();
       await engine.initialize();
-      runtimeManaged = paseoClient.isManagedCommand(await paseoClient.getProviderCommand());
-      if (runtimeManaged) {
-        await reconcileRuntimeBridge();
-      }
-      activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
-        console.error("[antigravity-accounts] startup readEmail failed:", err instanceof Error ? err.message : String(err));
-        return null;
-      });
-      await quotaStore.syncAccounts().catch((err) => {
-        console.error("[antigravity-accounts] startup syncAccounts failed:", err instanceof Error ? err.message : String(err));
-      });
-      lastSyncedAccountsAt = Date.now();
-      sessionsCache = await paseoClient.listAntigravitySessions().catch(() => []);
+      await reconcileLaunchMode();
     } catch (error) {
       hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
+    } finally {
+      resolveLaunchReady();
     }
+  })();
+
+  // Slow phase: account state. Its failure must not disable launch management; the tick retries.
+  const initialized = (async () => {
+    await launchReady;
+    if (hostProblem) return;
+    activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
+      console.error("[antigravity-accounts] startup readEmail failed:", err instanceof Error ? err.message : String(err));
+      return null;
+    });
+    await quotaStore.syncAccounts().catch((err) => {
+      console.error("[antigravity-accounts] startup syncAccounts failed:", err instanceof Error ? err.message : String(err));
+    });
+    lastSyncedAccountsAt = Date.now();
+    sessionsCache = await paseoClient.listAntigravitySessions().catch(() => []);
   })();
   registerHooks();
 
@@ -593,8 +691,8 @@ export default function contribute(server: PluginServerContext) {
       }
 
       if (!exclusive && !authorization && !engine.inFlight) {
-        if (runtimeManaged) {
-          await reconcileRuntimeBridge();
+        await reconcileLaunchMode();
+        if (launchManaged()) {
           await engine.maybeAutoRecover().catch(() => undefined);
         }
         activeEmail = await wincred.readEmail({ force: false }).catch((err) => {
@@ -610,14 +708,11 @@ export default function contribute(server: PluginServerContext) {
       const liveSessions = sessionsCache.filter((s) => !s.archived && s.status !== "closed");
       const runningSessions = liveSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
       const hasActiveResumes = stateStore.current.pendingResumes.some((r) => r.dispatchState !== "needs-user-check");
-      const refreshInterval =
-        runningSessions.length > 0 || hasActiveResumes ? SCHEDULED_REFRESH_MS
-        : liveSessions.length > 0 ? IDLE_SESSIONS_REFRESH_MS
-        : IDLE_SCHEDULED_REFRESH_MS;
 
       if (!exclusive && !authorization && !engine.inFlight) {
         const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
-        if (now - quotaStore.lastRefreshAllAt() >= refreshInterval) {
+        // Hour-scale fallback only; per-account exponential backoff inside QuotaStore gates retries.
+        if (now - quotaStore.lastRefreshAllAt() >= FALLBACK_REFRESH_MS) {
           scheduledRecoveryAt = 0;
           void quotaStore.refreshAll("scheduled", undefined, priorityId)?.then(notifySubscribers).catch(() => undefined);
         } else {
@@ -648,7 +743,17 @@ export default function contribute(server: PluginServerContext) {
         }
         const shouldMonitorActive = stateStore.current.autoSwitchEnabled || liveSessions.length > 0 || hasActiveResumes;
 
-        if (runtimeManaged && activeAccount && !quotaStore.getUnavailability(activeAccount.id) && (shouldMonitorActive || forceActivePoll)) {
+        // Health-based availability alert, independent of the auto-switch setting.
+        const knownAccounts = quotaStore.accounts();
+        if (knownAccounts.length > 0) {
+          if (knownAccounts.every((a) => quotaStore.getUnavailability(a.id))) {
+            void notifier.notifyAllAccountsUnavailable();
+          } else {
+            notifier.resetAvailability();
+          }
+        }
+
+        if (launchManaged() && activeAccount && !quotaStore.getUnavailability(activeAccount.id) && (shouldMonitorActive || forceActivePoll)) {
           const lowPressureRunning =
             lastDecision?.pressure === "low" &&
             lastDecisionAccountId === activeAccount.id &&
@@ -698,7 +803,7 @@ export default function contribute(server: PluginServerContext) {
               activePollRetryAt = 0;
             } else {
               activePollFailStreak = Math.min(6, activePollFailStreak + 1);
-              activePollRetryAt = Date.now() + Math.min(180_000, activePollFailStreak * 30_000);
+              activePollRetryAt = Date.now() + Math.min(30 * 60_000, 30_000 * (2 ** (activePollFailStreak - 1)));
             }
           }
           if (activePollRequiredAfter <= pollRequiredAfter) {
@@ -707,6 +812,16 @@ export default function contribute(server: PluginServerContext) {
           }
           await engine.reconcileQuotaNotices(activeEmail).catch(() => undefined);
           await engine.processResumes().catch(() => undefined);
+
+          // Exhaustion alert even when auto-switch is off (the election path below covers the on case).
+          if (!stateStore.current.autoSwitchEnabled) {
+            const resetAt = exhaustedWindowResetAt(quotaStore.getQuota(activeAccount.id), Date.now());
+            if (resetAt !== undefined) {
+              void notifier.notifyQuotaExhausted({ accountId: activeAccount.id, email: activeEmail, resetAt });
+            } else {
+              notifier.resetExhaustion(activeAccount.id);
+            }
+          }
 
           const stillFastUnconfirmedNotice = stateStore.current.pendingResumes.some(
             (r) =>
@@ -727,6 +842,20 @@ export default function contribute(server: PluginServerContext) {
               const decision = await evaluateAutoSwitch(activeAccount.id, liveSessions);
               lastDecision = decision;
               lastDecisionAccountId = decision ? activeAccount.id : null;
+              if (decision?.pressure === "exhausted" && decision.action === "wait") {
+                if (decision.reasonCode === "no-eligible-account") {
+                  void notifier.notifyAllAccountsUnavailable();
+                } else {
+                  void notifier.notifyQuotaExhausted({
+                    accountId: activeAccount.id,
+                    email: activeEmail,
+                    resetAt: exhaustedWindowResetAt(quotaStore.getQuota(activeAccount.id), Date.now()),
+                  });
+                }
+              } else if (decision?.pressure === "ok") {
+                notifier.resetAvailability();
+                notifier.resetExhaustion(activeAccount.id);
+              }
               if ((decision?.pressure === "low" && runningSessions.length > 0) || decision?.action === "switch") {
                 nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
               }
@@ -779,6 +908,8 @@ export default function contribute(server: PluginServerContext) {
                       let switchSucceeded = false;
                       let settledPhase: string | undefined;
                       let switchDetail = "";
+                      let settledTxId = "";
+                      let settledPriorEmail: string | null = null;
                       try {
                         await engine.startSwitch({
                           accountId: target.id,
@@ -792,6 +923,8 @@ export default function contribute(server: PluginServerContext) {
                         settledPhase = settled?.phase;
                         switchSucceeded = settledPhase === "ready";
                         switchDetail = settled?.detail ?? "";
+                        settledTxId = settled?.id ?? "";
+                        settledPriorEmail = settled?.priorEmail ?? null;
                         if (isSoftSwitch && settledPhase !== undefined && settledPhase !== "canceled" && !(settled?.excludedAccountIds?.length)) {
                           await recordElectionAudit(decision, activeAccount.id, priorActiveQuota, "idle-low");
                         }
@@ -803,6 +936,13 @@ export default function contribute(server: PluginServerContext) {
                         if (switchSucceeded) {
                           resetAutoSwitchBackoff();
                           resetSoftSwitchCooldown();
+                          notifier.resetAvailability();
+                          if (settledTxId) {
+                            void notifier.notifyAutoSwitchResult({
+                              txId: settledTxId, success: true,
+                              priorEmail: settledPriorEmail, targetEmail: target.email,
+                            });
+                          }
                           nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
                         } else if (isSoftSwitch && settledPhase === "canceled") {
                           bumpSoftSwitchCooldown();
@@ -810,6 +950,13 @@ export default function contribute(server: PluginServerContext) {
                         } else if (settledPhase === "recovery") {
                           resetAutoSwitchBackoff();
                           lastAutoSwitchError = switchDetail || "切号未完成，正在自动重试或重新选号。";
+                          if (settledTxId) {
+                            void notifier.notifyAutoSwitchResult({
+                              txId: settledTxId, success: false,
+                              priorEmail: settledPriorEmail, targetEmail: target.email,
+                              detail: lastAutoSwitchError,
+                            });
+                          }
                           nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
                         } else {
                           autoSwitchFailStreak++;
@@ -979,6 +1126,7 @@ export default function contribute(server: PluginServerContext) {
 
   async function buildSnapshot(refreshMeta = false): Promise<Snapshot> {
     await initialized;
+    const runtimeManaged = launchManaged();
     if (refreshMeta && !engine.inFlight) {
       await Promise.allSettled([
         wincred.readEmail({ force: false }).then((e) => { activeEmail = e; }),
@@ -1008,7 +1156,7 @@ export default function contribute(server: PluginServerContext) {
       (externalLogin ? "检测到桌面登录已变化，可重新选择目标账号以同步会话。" : "") ||
       (!hideTxReceipt ? tx?.detail : "") ||
       quotaStore.lastSyncError() ||
-      (runtimeManaged ? "本机 Antigravity 已接入。" : "请先完成本机接入，再切换账号。");
+      (runtimeManaged ? "本机 Antigravity 已由官方启动包装接管。" : "本机接管未就绪（初始化未完成、缺少 node 或检测到自定义启动命令），会话暂以官方直连运行。");
 
     const activeMonitor = quotaStore.buildActiveMonitorView(activeEmail);
     const autoEnabled = state.autoSwitchEnabled;
@@ -1121,85 +1269,6 @@ export default function contribute(server: PluginServerContext) {
     };
   }
 
-  async function assertCanChangeManagement(api: HostApi, mode: ManagementChangeMode): Promise<string[]> {
-    const [rows, pids] = await Promise.all([
-      paseoClient.listAntigravitySessions(api),
-      wincred.listAgyPids(),
-    ]);
-    const result = inspectManagementChangeGuard({
-      sessions: rows,
-      agyPids: pids,
-      bridges: broker.snapshot(),
-      mode,
-    });
-    if (!result.ok) throw new Error(result.reason);
-    return result.reloadSessionIds;
-  }
-
-  async function reloadIdleSessionsAfterManagementChange(
-    api: HostApi,
-    sessionIds: readonly string[],
-    mode: ManagementChangeMode,
-  ): Promise<void> {
-    let failedCount = 0;
-    if (sessionIds.length > 0) {
-      const settled = await Promise.allSettled(
-        sessionIds.map((id) => paseoClient.reloadAgent(id, api, mode === "activate")),
-      );
-      for (let i = 0; i < settled.length; i++) {
-        const outcome = settled[i]!;
-        if (outcome.status === "rejected") {
-          failedCount++;
-          console.error(
-            `[antigravity-accounts] ${mode} reloadAgent failed for ${sessionIds[i]}:`,
-            outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
-          );
-        }
-      }
-    }
-    sessionsCache = await paseoClient.listAntigravitySessions(api).catch(() => sessionsCache);
-    wakeTick();
-    if (failedCount > 0) {
-      throw new Error(
-        mode === "activate"
-          ? `已完成本机接入，但有 ${failedCount} 个空闲会话未能自动重载，请在会话页重新打开或关闭后重试。`
-          : `已还原官方启动命令，但有 ${failedCount} 个空闲会话未能自动重载，请手动关闭或重试。`,
-      );
-    }
-  }
-
-  async function activate(api: HostApi) {
-    if (hostProblem) throw new Error(hostProblem);
-    const original = await paseoClient.getProviderCommand();
-    if (runtimeManaged && paseoClient.isManagedCommand(original)) return;
-    await assertCanChangeManagement(api, "activate");
-    const next = await paseoClient.prepareManagedCommand(original);
-    const reloadSessionIds = await assertCanChangeManagement(api, "activate");
-    await paseoClient.patchProviderCommand(api, original, next);
-    runtimeManaged = true;
-    broker.setGate(false);
-    await reloadIdleSessionsAfterManagementChange(api, reloadSessionIds, "activate");
-  }
-
-  async function deactivate(api: HostApi) {
-    const command = await paseoClient.getProviderCommand();
-    if (!paseoClient.isManagedCommand(command)) throw new Error("启动命令已改变，请先核对当前配置。");
-    const reloadSessionIds = await assertCanChangeManagement(api, "deactivate");
-    const original = command.slice(3);
-    if (!isAgyExecutablePath(original[0] ?? "") || original[1] !== "acp") {
-      throw new Error("无法还原官方启动命令。");
-    }
-    broker.setGate(true);
-    try {
-      await paseoClient.patchProviderCommand(api, command, original);
-    } catch (err) {
-      broker.setGate(false);
-      throw err;
-    }
-    runtimeManaged = false;
-    await reloadIdleSessionsAfterManagementChange(api, reloadSessionIds, "deactivate");
-  }
-
   function clearAuthorization() {
     if (authorizationTimer) clearTimeout(authorizationTimer);
     authorizationTimer = undefined;
@@ -1209,7 +1278,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getSnapshot, async () => {
     await initialized;
     const acct = quotaStore.findAccountByEmail(activeEmail);
-    if (runtimeManaged && acct && !quotaStore.getUnavailability(acct.id) && !exclusive && !authorization && !engine.inFlight) {
+    if (launchManaged() && acct && !quotaStore.getUnavailability(acct.id) && !exclusive && !authorization && !engine.inFlight) {
       const q = quotaStore.getQuota(acct.id);
       if (!q || Date.now() - q.fetchedAt > ACTIVE_FRESH_MAX_AGE_MS) {
         forceActivePoll = true;
@@ -1329,7 +1398,7 @@ export default function contribute(server: PluginServerContext) {
 
     if (input.action === "set-auto-switch") {
       if (typeof input.enabled !== "boolean") throw new Error("请明确选择是否开启自动切换。");
-      if (input.enabled && (exclusive || !runtimeManaged || hostProblem || authorization || engine.inFlight)) {
+      if (input.enabled && (exclusive || !launchManaged() || hostProblem || authorization || engine.inFlight)) {
         throw new Error("请先完成接管或当前操作后再开启自动切换。");
       }
       await stateStore.update((draft) => { draft.autoSwitchEnabled = Boolean(input.enabled); });
@@ -1367,13 +1436,7 @@ export default function contribute(server: PluginServerContext) {
       };
       const busy = Boolean(authorization || engine.inFlight || engine.transaction?.phase === "recovery");
 
-      if (input.action === "activate") {
-        if (busy) throw new Error("请先完成当前操作。");
-        await activate(context.paseo);
-      } else if (input.action === "deactivate") {
-        if (busy) throw new Error("请先完成当前操作。");
-        await deactivate(context.paseo);
-      } else if (input.action === "switch") {
+      if (input.action === "switch") {
         if (authorization) throw new Error("请先完成账号授权。");
         if (engine.inFlight) throw new Error("请先完成当前切换步骤。");
         await quotaStore.syncAccounts();
@@ -1405,7 +1468,7 @@ export default function contribute(server: PluginServerContext) {
         if (!input.agentId) throw new Error("缺少需要重新加载的会话编号。");
         const agentId = input.agentId;
         if (hostProblem) throw new Error(hostProblem);
-        if (!runtimeManaged) throw new Error("请先完成本机接入，再重新加载会话。");
+        if (!launchManaged()) throw new Error("本机接管未就绪，暂不能重新加载会话。");
         if (authorization || engine.inFlight) throw new Error("请先完成当前操作。");
         await paseoClient.reloadAgent(agentId, context.paseo);
         // Briefly wait (<= 3s) for the fresh bridge to report ready + email, then clear the

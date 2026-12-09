@@ -182,7 +182,7 @@ test('cannot enable while offline or unmanaged, but an enabled setting can be st
 
   const unmanaged = quotaAutomationPresentation({ ...snapshot, runtimeManaged: false });
   assert.equal(unmanaged.canToggle, false);
-  assert.equal(unmanaged.reason, '请先完成上方「接入会话」，接管本机后再开启自动切号');
+  assert.equal(unmanaged.reason, '本机接管未就绪（初始化未完成或检测到自定义启动命令），就绪后可开启自动切号');
 
   const drifted = quotaAutomationPresentation({ ...snapshot, phase: 'external-login' });
   assert.equal(drifted.canToggle, false);

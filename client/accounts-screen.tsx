@@ -20,7 +20,7 @@ const phases: Record<string, string> = {
   switching: "正在切号", reloading: "正在恢复会话", resuming: "正在自动续跑",
   restoring: "正在恢复会话", authorizing: "等待授权", recovery: "需要恢复",
   "external-login": "登录已变化", "timed-out": "切换超时",
-  canceled: "已取消", unavailable: "暂不可用", activating: "正在接入",
+  canceled: "已取消", unavailable: "暂不可用",
   running: "运行中", verifying: "核验中", closed: "已关闭", error: "异常",
   incomplete: "待核验", failed: "失败", loaded: "已加载", unmanaged: "未接入", paused: "已暂停",
 };
@@ -49,7 +49,7 @@ function operationId() {
 type Theme = PluginScreenProps["theme"];
 type Navigation = PluginScreenProps["navigation"];
 type Styles = ReturnType<typeof makeStyles>;
-type Confirmation = { action: "switch" | "remove"; account: Account } | { action: "activate" | "deactivate" | "enable-auto-switch" | "skip-recovery" };
+type Confirmation = { action: "switch" | "remove"; account: Account } | { action: "enable-auto-switch" | "skip-recovery" };
 type Authorization = { epoch: string; operationId: string; url?: string; claim?: string };
 type ScreenSection = "accounts" | "sessions";
 
@@ -177,10 +177,6 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
       setConnectionError(false);
       if (input.action === "set-auto-switch") {
         toast.show(input.enabled ? "已开启自动切号" : "已关闭自动切号", { variant: "info" });
-      } else if (input.action === "activate") {
-        toast.show("已完成本机接入", { variant: "success" });
-      } else if (input.action === "deactivate") {
-        toast.show("已还原官方启动方式", { variant: "info" });
       } else if (input.action === "cancel") {
         toast.show("已请求取消切换", { variant: "info" });
       } else if (input.action === "retry-resume") {
@@ -256,7 +252,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
   const hasVerifiedDrift = Boolean(snapshot?.activeEmail && (["external-login", "recovery"].includes(snapshot.phase)
     || snapshot.sessions.some(session => session.phase !== "closed" && session.accountEmail
       && !sameEmail(snapshot.activeEmail, session.accountEmail))));
-  const operationBusy = snapshot !== null && ["waiting", "draining", "switching", "reloading", "resuming", "restoring", "activating", "authorizing", "timed-out"].includes(snapshot.phase);
+  const operationBusy = snapshot !== null && ["waiting", "draining", "switching", "reloading", "resuming", "restoring", "authorizing", "timed-out"].includes(snapshot.phase);
 
   const quotaRefresh = quotaRefreshPresentation(snapshot?.quotaRefresh, now, {
     disconnected: connectionError, requesting: pendingAction === "refresh" || pendingAction === "recheck", accounts: snapshot?.accounts,
@@ -293,23 +289,14 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     return snapshot.accounts.find((a) => sameEmail(a.email, snapshot.activeEmail));
   }, [snapshot?.accounts, snapshot?.activeEmail]);
 
-  const standbyAccounts = useMemo(
-    () => snapshot ? standbyAccountsForDisplay(snapshot.accounts, snapshot.activeEmail, sortMode, now) : [],
-    [snapshot, sortMode, now],
-  );
+  // `now` is Date.now() recomputed on every render, so a useMemo keyed on it never caches.
+  // The sort is cheap (a handful of accounts); compute it directly instead of a pointless memo.
+  const standbyAccounts = snapshot
+    ? standbyAccountsForDisplay(snapshot.accounts, snapshot.activeEmail, sortMode, now)
+    : [];
 
   const attentionSessionCount = useMemo(
     () => snapshot?.sessions.filter((s) => s.phase === "error" || s.needsUserCheck || Boolean(s.attention)).length ?? 0,
-    [snapshot?.sessions],
-  );
-
-  const runningSessionCount = useMemo(
-    () => snapshot?.sessions.filter((s) => ["running", "initializing", "waiting_permission"].includes(s.phase)).length ?? 0,
-    [snapshot?.sessions],
-  );
-
-  const idleSessionCount = useMemo(
-    () => snapshot?.sessions.filter((s) => s.phase === "idle").length ?? 0,
     [snapshot?.sessions],
   );
 
@@ -321,9 +308,6 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     ? Boolean(snapshot?.phase === "recovery" && snapshot.skipRecoveryAllowed && !pending && !connectionError)
     : confirmation?.action === "enable-auto-switch"
     ? Boolean(quotaAutomation?.canToggle && !quotaAutomation.enabled)
-    : confirmation?.action === "activate"
-    ? canManage && !snapshot?.runtimeManaged
-    : confirmation?.action === "deactivate" ? canManage && Boolean(snapshot?.runtimeManaged)
     : Boolean(selectedAccount && (confirmation?.action === "switch"
       ? canSwitch && !displayedUnavailability(selectedAccount) && (!selectedAccountActive || hasVerifiedDrift)
       : canManage && !selectedAccountActive));
@@ -438,10 +422,6 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
                   </View>
                 </View>
                 <View style={styles.actions}>
-                  {!snapshot.runtimeManaged && stable && (
-                    <Action styles={styles} theme={theme} icon="Plug" label="接入会话" primary disabled={pending || connectionError}
-                      onPress={() => setConfirmation({ action: "activate" })} />
-                  )}
                   {(snapshot.cancelAllowed ?? (snapshot.phase === "waiting" || snapshot.phase === "draining")) && (
                     <Action styles={styles} theme={theme} icon="X" label="取消切换" disabled={pending || connectionError}
                       onPress={() => void run({ action: "cancel", operationId: snapshot.operationId ?? undefined })} />
@@ -673,23 +653,16 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
                   <Pressable onPress={() => setShowAdvanced((v) => !v)} style={styles.advancedToggle}>
                     <View style={styles.cardTitleGroup}>
                       <Icon name={showAdvanced ? "ChevronDown" : "ChevronRight"} size={15} color={theme.colors.foregroundMuted} />
-                      <Text style={styles.muted}>高级设置与本机接入详情</Text>
+                      <Text style={styles.muted}>高级设置与本机接管详情</Text>
                     </View>
                     <Text style={styles.muted}>{snapshot.runtimeManaged ? "已接管" : "官方直连"}</Text>
                   </Pressable>
                   {showAdvanced && (
                     <View style={styles.advancedBody}>
                       <Text style={styles.muted}>状态：{phaseLabel(snapshot.phase)} · {snapshot.message}</Text>
-                      <View style={styles.actions}>
-                        {snapshot.runtimeManaged && stable && (
-                          <Action styles={styles} theme={theme} icon="Unplug" label="还原官方启动方式" disabled={!canManage}
-                            onPress={() => setConfirmation({ action: "deactivate" })} />
-                        )}
-                        {!snapshot.runtimeManaged && stable && (
-                          <Action styles={styles} theme={theme} icon="Plug" label="接入 Antigravity 会话" primary disabled={pending || connectionError}
-                            onPress={() => setConfirmation({ action: "activate" })} />
-                        )}
-                      </View>
+                      <Text style={styles.muted}>
+                        启动方式：官方 agent.open.before 启动包装（wrap）。插件运行时自动接管内置 antigravity 会话，无需手动接入；停用本插件即恢复官方直连。
+                      </Text>
                     </View>
                   )}
                 </View>
@@ -714,42 +687,12 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
       <Modal open={confirmation !== null}
         title={
           confirmation?.action === "enable-auto-switch" ? "启用自动切换账号"
-            : confirmation?.action === "activate" ? "接入会话"
-            : confirmation?.action === "deactivate" ? "还原官方启动方式"
             : confirmation?.action === "remove" ? "移除账号授权"
             : confirmation?.action === "skip-recovery" ? "跳过异常会话并解锁"
             : "确认切换账号"
         }
         onOpenChange={(open) => { if (!open) setConfirmation(null); }}>
         <Modal.Content>
-          {confirmation?.action === "activate" && (
-            <>
-              <Text style={styles.body}>接入本机 Antigravity 会话，主机会安全托管切号与续跑边界。</Text>
-              {runningSessionCount > 0 ? (
-                <Text style={[styles.body, styles.dangerText]}>
-                  当前有 {runningSessionCount} 个正在运行中的 Antigravity 会话，请等待回合结束后再接入。
-                </Text>
-              ) : idleSessionCount > 0 ? (
-                <Text style={styles.muted}>
-                  当前有 {idleSessionCount} 个空闲 Antigravity 会话，接入时将自动重载到托管模式，对话记录不会丢失。
-                </Text>
-              ) : null}
-            </>
-          )}
-          {confirmation?.action === "deactivate" && (
-            <>
-              <Text style={styles.body}>还原官方 AGY 启动命令，退出本机切号托管。</Text>
-              {runningSessionCount > 0 ? (
-                <Text style={[styles.body, styles.dangerText]}>
-                  当前有 {runningSessionCount} 个正在运行中的 Antigravity 会话，请等待回合结束后再还原。
-                </Text>
-              ) : idleSessionCount > 0 ? (
-                <Text style={styles.muted}>
-                  当前有 {idleSessionCount} 个空闲 Antigravity 会话，还原时将自动切回官方直连，对话记录不会丢失。
-                </Text>
-              ) : null}
-            </>
-          )}
           {confirmation?.action === "enable-auto-switch" && (
             <Text style={styles.body}>
               对当前主机生效（桌面和手机共用）。低额度（≤ 10%）后台预热备用账号；所有会话空闲且 5h ≤ 5%（或周额度 ≤ 1%）并有更充裕备用号时，在回合间隙静默预切；耗尽（0%）或明确限额时优先用预取缓存立即切至最优备用账号。切号期间最多等待 5 秒后中止未完成回合，切号失败时不回滚原账号（自动重试或排除故障目标重新选号），在新账号就绪后自动续跑。

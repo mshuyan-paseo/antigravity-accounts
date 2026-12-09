@@ -198,7 +198,7 @@ export class SwitchEngine {
   async startSwitch(req: SwitchRequest): Promise<void> {
     if (this.#disposed) throw new Error("插件正在停止。");
     if (this.#job) throw new Error("当前切换操作尚未完成。");
-    if (!await this.#deps.isManagedLaunch()) throw new Error("请先接入本机 Antigravity 会话。");
+    if (!await this.#deps.isManagedLaunch()) throw new Error("本机接管未就绪（初始化未完成、缺少 node 或检测到自定义启动命令），暂不能切换账号。");
 
     const priorEmail = await this.#deps.readCurrentEmail(true);
     const txId = req.id ?? randomUUID();

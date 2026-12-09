@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, posix, resolve, win32 } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { promisify } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -50,11 +50,15 @@ export interface TimelineTail {
 }
 
 const PROVIDER_ID = "antigravity";
-const MANAGED_PROVIDER_IDS = ["antigravity", "antigravity-forms"] as const;
 
+/**
+ * Only the built-in `antigravity` executor (and its `antigravity/<model>` variants) is managed.
+ * The deprecated forms executor uses a connector that rejects launch wrap, so it is deliberately
+ * excluded everywhere: session lists, hooks, switching and resume.
+ */
 export function isAntigravityProvider(value: unknown): value is string {
   if (typeof value !== "string") return false;
-  return MANAGED_PROVIDER_IDS.some((id) => value === id || value.startsWith(`${id}/`));
+  return value === PROVIDER_ID || value.startsWith(`${PROVIDER_ID}/`);
 }
 
 /**
@@ -65,11 +69,25 @@ export function isAgyExecutablePath(value: string, platform: NodeJS.Platform = p
   return platform === "win32" ? /[\\/]agy\.exe$/i.test(value) : /\/agy$/.test(value);
 }
 
+/**
+ * True for the standard built-in antigravity ACP launch (`["agy","acp",...]` or an absolute agy
+ * executable followed by "acp"). A user-customized command (different wrapper or subcommand) is
+ * NOT standard: the plugin leaves it untouched and disables the launch wrap for it, preserving
+ * the old "custom adaptation" safety boundary.
+ */
+export function isStandardAgyLaunchCommand(
+  command: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (command.length < 2 || command[1] !== "acp") return false;
+  const exe = command[0] ?? "";
+  if (/^agy(?:\.exe|\.cmd|\.bat)?$/i.test(exe)) return true;
+  return platform === "win32" ? /[\\/]agy\.(?:exe|cmd|bat)$/i.test(exe) : /\/agy$/.test(exe);
+}
+
 function modelOf(provider: string, model: unknown): string | undefined {
   if (typeof model === "string" && model.trim()) return model.trim();
-  for (const id of MANAGED_PROVIDER_IDS) {
-    if (provider.startsWith(`${id}/`)) return provider.slice(id.length + 1) || undefined;
-  }
+  if (provider.startsWith(`${PROVIDER_ID}/`)) return provider.slice(PROVIDER_ID.length + 1) || undefined;
   return undefined;
 }
 
@@ -115,90 +133,8 @@ export interface LoadedHostConfig {
   daemon?: { listen?: unknown };
   plugins?: Record<string, { enabled?: unknown }>;
   agents?: {
-    providers?: Record<string, { command?: unknown }> & {
-      antigravity?: { command?: unknown };
-      "antigravity-forms"?: { command?: unknown };
-    };
+    providers?: Record<string, { command?: unknown }>;
   };
-}
-
-export async function resolveDefaultAgyExecutable(options?: {
-  env?: NodeJS.ProcessEnv;
-  wherePaths?: readonly string[];
-  platform?: NodeJS.Platform;
-}): Promise<string | null> {
-  const env = options?.env ?? process.env;
-  const platform = options?.platform ?? process.platform;
-  const candidates: string[] = [];
-
-  if (options?.wherePaths) {
-    candidates.push(...options.wherePaths);
-  } else if (platform === "win32") {
-    const systemRoot = env.SystemRoot || "C:\\Windows";
-    const whereExe = join(systemRoot, "System32", "where.exe");
-    try {
-      const { stdout } = await execFileAsync(whereExe, ["agy.exe"], { cwd: systemRoot, env, windowsHide: true, timeout: 4_000 });
-      for (const line of stdout.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (trimmed) candidates.push(trimmed);
-      }
-    } catch {
-      // Fall back to standard Antigravity install locations.
-    }
-  } else if (platform === "linux") {
-    try {
-      const { stdout } = await execFileAsync("which", ["agy"], { cwd: posix.sep, env, timeout: 4_000 });
-      for (const line of stdout.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (trimmed) candidates.push(trimmed);
-      }
-    } catch {
-      // Fall back to PATH and standard Antigravity install locations.
-    }
-    if (env.PATH) {
-      for (const dir of env.PATH.split(":")) {
-        if (dir) candidates.push(posix.join(dir, "agy"));
-      }
-    }
-  }
-
-  if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA;
-    if (localAppData) {
-      candidates.push(join(localAppData, "Programs", "Antigravity", "resources", "app", "bin", "agy.exe"));
-      candidates.push(join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"));
-    }
-    const userHome = env.USERPROFILE || homedir();
-    if (userHome) {
-      candidates.push(join(userHome, ".local", "bin", "agy.exe"));
-      candidates.push(join(userHome, ".antigravity", "bin", "agy.exe"));
-    }
-    const programFiles = env.ProgramFiles;
-    if (programFiles) {
-      candidates.push(join(programFiles, "Antigravity", "resources", "app", "bin", "agy.exe"));
-    }
-  } else if (platform === "linux") {
-    const userHome = env.HOME || homedir();
-    if (userHome) {
-      candidates.push(posix.join(userHome, ".local", "bin", "agy"));
-      candidates.push(posix.join(userHome, ".antigravity", "bin", "agy"));
-    }
-    candidates.push("/usr/local/bin/agy");
-    candidates.push("/usr/bin/agy");
-  }
-
-  const isPathAbsolute = platform === "win32" ? win32.isAbsolute : posix.isAbsolute;
-  for (const cand of [...new Set(candidates)]) {
-    if (!isPathAbsolute(cand) || !isAgyExecutablePath(cand, platform)) continue;
-    try {
-      if (platform === "win32") await access(cand);
-      else await access(cand, constants.X_OK);
-      return cand;
-    } catch {
-      // Try next candidate.
-    }
-  }
-  return null;
 }
 
 /**
@@ -293,14 +229,10 @@ export async function resolveDefaultNodeExecutable(options?: {
   return null;
 }
 
-function asCommandArray(cmd: unknown): string[] | null {
+export function asCommandArray(cmd: unknown): string[] | null {
   return Array.isArray(cmd) && cmd.length > 0 && cmd.every((p) => typeof p === "string")
     ? (cmd as string[])
     : null;
-}
-
-function sameCommand(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /**
@@ -455,8 +387,9 @@ export class PaseoLocalClient {
     return this.#preparingBridge;
   }
 
-  async reloadAgent(agentId: string, api?: HostApi, managedLaunch = true): Promise<void> {
-    if (managedLaunch) await this.#prepareBridge();
+  /** Every managed reload launches behind the wrap bridge, so the stable bridge file must exist first. */
+  async reloadAgent(agentId: string, api?: HostApi): Promise<void> {
+    await this.#prepareBridge();
     if (api) {
       const res = await api.agents.ref(agentId).reload();
       if (!res) throw new Error("Paseo 未确认会话重载。");
@@ -475,114 +408,41 @@ export class PaseoLocalClient {
     });
   }
 
-  async getProviderCommand(): Promise<string[]> {
-    const cfg = await this.loadConfig();
-    const configured = asCommandArray(cfg.agents?.providers?.antigravity?.command);
-    if (configured) return configured;
-
-    const resolvedAgy = await resolveDefaultAgyExecutable({ platform: this.#platform });
-    if (resolvedAgy) {
-      return [resolvedAgy, "acp", "--disable-telemetry"];
-    }
-    throw new Error("无法读取现有 Antigravity 启动命令，且未在本机找到 agy 可执行文件。");
+  /** Stage (or verify) the stable bridge file used by the launch wrap. */
+  prepareBridge(): Promise<string> {
+    return this.#prepareBridge();
   }
 
-  isManagedCommand(command: readonly string[]): boolean {
-    return command.length >= 5 && /[\\/]runtime[\\/]agy-bridge\.mjs$/i.test(command[1] ?? "") && command[2] === this.dataDir;
-  }
-
-  async prepareManagedCommand(original: readonly string[]): Promise<string[]> {
-    const platform = this.#platform;
-    let resolvedExe = original[0] ?? "";
-    if (!isAbsolute(resolvedExe) && /^agy(?:\.exe)?$/i.test(resolvedExe)) {
-      resolvedExe = (await resolveDefaultAgyExecutable({ platform })) ?? resolvedExe;
-    }
-    const isPathAbsolute = platform === "win32" ? win32.isAbsolute : posix.isAbsolute;
-    if (!isPathAbsolute(resolvedExe) || !isAgyExecutablePath(resolvedExe, platform) || original[1] !== "acp") {
-      throw new Error("现有 Antigravity 命令有自定义适配，请先核对其登录范围。");
-    }
-    const nodeExe = await resolveDefaultNodeExecutable({
+  /**
+   * Resolve a genuine `node` executable for the launch wrap. `process.execPath` is preferred only
+   * when it is a real node binary: the desktop daemon runs plugins under Electron with
+   * ELECTRON_RUN_AS_NODE, and provider launches strip that variable, so an Electron binary in
+   * wrap[0] would start the full GUI app instead of node.
+   */
+  resolveNodeExecutable(): Promise<string | null> {
+    return resolveDefaultNodeExecutable({
       env: this.#env,
-      platform,
+      platform: this.#platform,
       execPath: this.#execPath,
       whichPaths: this.#whichNodePaths,
       systemNodePaths: this.#systemNodePaths,
     });
-    if (!nodeExe) throw new Error("无法找到本机 node 可执行文件。");
-    await Promise.all([access(nodeExe), access(resolvedExe)]);
-    const bridgePath = await this.#prepareBridge();
-    return [nodeExe, bridgePath, this.dataDir, resolvedExe, ...original.slice(1)];
-  }
-
-  async #hasAntigravityForms(
-    config: { providers?: Record<string, unknown> },
-    diskCfg: LoadedHostConfig,
-  ): Promise<boolean> {
-    if (config.providers?.["antigravity-forms"] !== undefined) return true;
-    const formsPlugin = diskCfg.plugins?.["antigravity-forms-provider"];
-    return Boolean(formsPlugin && formsPlugin.enabled !== false);
-  }
-
-  async patchProviderCommand(api: HostApi, previous: readonly string[], next: readonly string[]): Promise<void> {
-    const { config } = await api.config.get();
-    const diskCfg = await this.loadConfig().catch(() => ({} as LoadedHostConfig));
-    const currentCmd = asCommandArray(config.providers?.antigravity?.command);
-    const casOk = currentCmd
-      ? sameCommand(currentCmd, previous)
-      : !this.isManagedCommand(previous);
-    if (!casOk) {
-      throw new Error("Antigravity 启动命令已被其他操作修改。");
-    }
-    const providerPatch: Record<string, { command: string[] }> = {
-      antigravity: { command: [...next] },
-    };
-    if (await this.#hasAntigravityForms(config, diskCfg)) {
-      providerPatch["antigravity-forms"] = { command: [...next] };
-    }
-    const updated = await api.config.patch({ providers: providerPatch });
-    if (!sameCommand(asCommandArray(updated.config.providers?.antigravity?.command) ?? undefined, next) ||
-        !sameCommand(await this.getProviderCommand(), next)) {
-      throw new Error("Paseo 未确认新的启动命令。");
-    }
   }
 
   /**
-   * Re-stages the stable `agy-bridge.mjs` inside `dataDir`, migrates any legacy checkout-scoped
-   * bridge path onto the stable path, and ensures `antigravity-forms` shares the managed launch
-   * regardless of plugin installation order.
+   * Official daemon config patch (persisted AND hot-applied by the daemon; no file watcher exists).
+   * Uses the handler-scoped API when available, otherwise the persistent loopback client.
    */
-  async reconcileManagedProviders(api?: HostApi): Promise<boolean> {
-    const cfg = await this.loadConfig();
-    const currentCmd = asCommandArray(cfg.agents?.providers?.antigravity?.command);
-    if (!currentCmd || !this.isManagedCommand(currentCmd)) return false;
-
-    const stableBridge = await this.#prepareBridge();
-    const desiredCmd = [currentCmd[0]!, stableBridge, this.dataDir, ...currentCmd.slice(3)];
-
-    const norm = (p: string) => (this.#platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
-    const antigravityNeedsUpdate = norm(currentCmd[1]!) !== norm(stableBridge);
-
-    const formsEnabled = Boolean(
-      cfg.plugins?.["antigravity-forms-provider"]?.enabled !== false &&
-      (cfg.plugins?.["antigravity-forms-provider"] !== undefined ||
-       cfg.agents?.providers?.["antigravity-forms"] !== undefined),
-    );
-    const currentFormsCmd = asCommandArray(cfg.agents?.providers?.["antigravity-forms"]?.command);
-    const formsNeedsUpdate = formsEnabled && !sameCommand(currentFormsCmd ?? undefined, desiredCmd);
-
-    if (!antigravityNeedsUpdate && !formsNeedsUpdate) return false;
-
-    const providerPatch: Record<string, { command: string[] }> = {};
-    if (antigravityNeedsUpdate) providerPatch.antigravity = { command: desiredCmd };
-    if (formsNeedsUpdate) providerPatch["antigravity-forms"] = { command: desiredCmd };
-
+  async patchConfigProviders(
+    providers: Record<string, { command: string[] }>,
+    api?: HostApi,
+  ): Promise<void> {
     if (api) {
-      await api.config.patch({ providers: providerPatch });
-    } else {
-      const client = await this.connect();
-      await client.patchDaemonConfig({ providers: providerPatch } as never);
+      await api.config.patch({ providers });
+      return;
     }
-    return true;
+    const client = await this.connect();
+    await client.patchDaemonConfig({ providers } as never);
   }
 
   async loadConfig(): Promise<LoadedHostConfig> {

@@ -105,7 +105,7 @@ const operationSchema = z.object({
   action: z.enum([
     "refresh", "recheck", "switch", "cancel", "retry", "authorize",
     "submit-authorization", "complete-authorization", "cancel-authorization",
-    "remove", "activate", "deactivate", "set-auto-switch", "retry-resume", "skip-recovery",
+    "remove", "set-auto-switch", "retry-resume", "skip-recovery",
     "reload-session",
   ]),
   accountId: z.string().min(1).max(160).optional(),

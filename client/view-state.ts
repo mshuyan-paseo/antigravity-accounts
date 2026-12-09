@@ -245,7 +245,7 @@ export function quotaAutomationPresentation(
   const canEnable = settled && status !== "switching";
   const disabledOffReason = !canEnable
     ? !snapshot.runtimeManaged
-      ? "请先完成上方「接入会话」，接管本机后再开启自动切号"
+      ? "本机接管未就绪（初始化未完成或检测到自定义启动命令），就绪后可开启自动切号"
       : snapshot.phase === "external-login"
         ? "检测到桌面登录已变化，请先核对或切换目标账号后再开启"
         : "请等待当前操作完成后再开启自动切号"
