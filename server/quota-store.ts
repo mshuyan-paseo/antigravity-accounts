@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Account, QuotaMonitorView, QuotaRefreshView, RefreshReadingView } from "../shared/contracts.ts";
 import { awaitWithAbort } from "./await-with-abort.ts";
+import { HostHealth, type HostHealthView } from "./host-health.ts";
 import { backendAccountUnavailability, BackendError, type BackendAccount, type BackendQuota } from "./managed-backend.ts";
 
 export type CanonicalGroupId = "gemini" | "claude-gpt" | string;
@@ -73,7 +74,9 @@ export function isScheduledBackoffFailure(error: unknown): boolean {
   if (error.failureKind === "EMPTY_QUOTA" || error.failureKind === "RATE_LIMITED") return true;
   if (error.unavailability) return false;
   if (error.httpStatus === 429) return true;
-  if (error.code === "UNAVAILABLE") return error.httpStatus === undefined || error.httpStatus >= 500;
+  // Temporary UNAVAILABLE covers 5xx, transport failures and — since environmental 401/403
+  // (HTML ACL pages) are observation failures too — temporary non-structured auth rejections.
+  if (error.code === "UNAVAILABLE") return error.httpStatus === undefined || error.httpStatus >= 500 || error.temporary;
   return error.code === "TIMEOUT";
 }
 
@@ -240,6 +243,8 @@ export class QuotaStore {
   #lastRefreshAllAt = 0;
   #lastTransientFailureIds: string[] = [];
   #lastSyncError = "";
+  readonly #hostHealth: HostHealth;
+  #degradedProbeCursor = 0;
 
   constructor(
     backend: BackendLike,
@@ -257,6 +262,7 @@ export class QuotaStore {
     this.#onProgress = options.onProgress;
     this.#onRead = options.onRead;
     this.#refreshBudgetMs = options.refreshBudgetMs ?? REFRESH_BUDGET_MS;
+    this.#hostHealth = new HostHealth(this.#now);
   }
 
   accounts(): readonly BackendAccount[] {
@@ -313,6 +319,11 @@ export class QuotaStore {
     return this.#readFailures.get(accountId);
   }
 
+  /** Host-level observation health (host-degraded aggregation); never an account conclusion. */
+  hostHealth(): HostHealthView {
+    return this.#hostHealth.view();
+  }
+
   #rememberHealth(accountId: string, next: AccountUnavailability): void {
     const old = this.#observedHealth.get(accountId);
     if (old && ["validation-required", "needs-auth", "banned"].includes(old.kind) && next.kind === "restricted") return;
@@ -349,6 +360,15 @@ export class QuotaStore {
       streak,
       nextAllowedAt: this.#now() + scheduledBackoffDelayMs(streak),
     });
+  }
+
+  /** Rotate exactly one probe account per host-degraded scheduled cycle; locked accounts never probe. */
+  #nextDegradedProbeTarget(targets: readonly BackendAccount[]): string | undefined {
+    const pool = targets.filter((a) => !backendAccountUnavailability(this.getAccount(a.id) ?? a));
+    if (!pool.length) return undefined;
+    const pick = pool[this.#degradedProbeCursor % pool.length]!;
+    this.#degradedProbeCursor = (this.#degradedProbeCursor + 1) % pool.length;
+    return pick.id;
   }
 
   async syncAccounts(timeoutMs?: number, outerSignal?: AbortSignal): Promise<readonly BackendAccount[]> {
@@ -402,12 +422,26 @@ export class QuotaStore {
       pass?: QuotaReadEvent["pass"];
       signal?: AbortSignal;
       deferHealthConfirmation?: boolean;
+      /**
+       * Respect the shared per-account read-failure backoff (readFailure.nextRetryAt) instead
+       * of issuing a fresh read. Used by live verification reads (quota-notice reconciliation
+       * and resume processing) so a failure period cannot amplify into per-tick retry bursts;
+       * callers keep their cached verdict / pending notice while backed off.
+       */
+      respectReadBackoff?: boolean;
     } = {},
   ): Promise<NormalizedAccountQuota> {
     const active = this.#inFlight.get(accountId);
     const deadlineError = new BackendError("TIMEOUT", { temporary: true });
     if (options.signal?.aborted) throw deadlineError;
     if (active) return awaitWithAbort(active, options.signal, deadlineError);
+    if (options.respectReadBackoff) {
+      const failure = this.#readFailures.get(accountId);
+      if (failure && this.#now() < failure.nextRetryAt) {
+        // No observation happened: do not record a failure, do not extend the backoff.
+        throw new BackendError("UNAVAILABLE", { temporary: true, detail: "read backoff" });
+      }
+    }
 
     const maxRetries = options.retries ?? 2;
     const delays = options.retryDelaysMs ?? RETRY_BACKOFF_MS;
@@ -484,6 +518,8 @@ export class QuotaStore {
       }
       this.#liveQuotas.set(accountId, normalized);
       this.#readFailures.delete(accountId);
+      // Any successful read recovers the host-level degraded state immediately.
+      this.#hostHealth.recordSuccess();
       if (!options.deferHealthConfirmation) {
         this.#observedHealth.delete(accountId);
         this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
@@ -600,6 +636,11 @@ export class QuotaStore {
       () => controller.abort(),
       Math.max(0, Math.floor(deadline - performance.now())),
     );
+    // Host-degraded scheduled rounds probe exactly one rotating account per cycle (P1-B);
+    // manual refreshes keep full fan-out because they are explicit user diagnostics.
+    const reducedProbing = origin === "scheduled" && this.#hostHealth.degraded;
+    const probeTargetId = reducedProbing ? this.#nextDegradedProbeTarget(targets) : undefined;
+    const cycleOutcome = new Map<number, "success" | "temporary" | "other" | "locked">();
     const run = (async () => {
       const updateRow = (index: number, reading: RefreshReadingView) => {
         if (!this.#refreshView?.accounts) return;
@@ -621,12 +662,22 @@ export class QuotaStore {
           transientFailures.add(acct.id);
           return;
         }
+        // Host-degraded: only the rotating probe account is read this cycle; the rest are
+        // deferred without any change to their availability conclusions.
+        if (reducedProbing && acct.id !== probeTargetId) {
+          updateRow(index, { status: "skipped", reason: "host-degraded" });
+          this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass, attempt: 0, durationMs: 0, result: "skipped", reason: "HOST_DEGRADED" });
+          transientFailures.add(acct.id);
+          return;
+        }
         // Per-account exponential backoff gates background rounds only (manual/election/direct
-        // reads bypass it) and covers both the initial and the in-round recovery pass.
-        if (origin === "scheduled" && this.#now() < this.scheduledBackoffUntil(acct.id)) {
+        // reads bypass it) and covers both the initial and the in-round recovery pass. The
+        // degraded probe target bypasses it so every cycle keeps exactly one observation.
+        if (origin === "scheduled" && acct.id !== probeTargetId && this.#now() < this.scheduledBackoffUntil(acct.id)) {
           updateRow(index, { status: "skipped", reason: "temporary-network" });
           this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass, attempt: 0, durationMs: 0, result: "skipped", reason: "BACKOFF" });
           transientFailures.add(acct.id);
+          cycleOutcome.set(index, "temporary");
           return;
         }
         const current = this.getAccount(acct.id) ?? acct;
@@ -652,6 +703,7 @@ export class QuotaStore {
           }
           updateRow(index, { status: "failed", reason: lock.kind });
           this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass, attempt: 0, durationMs: 0, result: "skipped", reason: lock.kind });
+          cycleOutcome.set(index, "locked");
           return;
         }
         updateRow(index, { status: "checking" });
@@ -667,15 +719,19 @@ export class QuotaStore {
           }
           if (origin === "scheduled") this.#scheduledBackoff.delete(acct.id);
           updateRow(index, { status: "updated", fetchedAt: new Date(quota.fetchedAt).toISOString() });
+          cycleOutcome.set(index, "success");
         } catch (error) {
           if (origin === "scheduled" && isScheduledBackoffFailure(error)) this.#bumpScheduledBackoff(acct.id);
           const reason = mapFailureReason(error);
           const transient = error instanceof BackendError && !error.unavailability && (error.temporary || error.code === "BUSY");
-          if (pass === "initial" && transient && reason !== "rate-limited" && !signal.aborted) {
+          if (pass === "initial" && transient && reason !== "rate-limited" && !signal.aborted && !reducedProbing) {
             retryQueue.push({ acct, index });
             updateRow(index, { status: "waiting" });
+            cycleOutcome.set(index, "temporary");
           } else {
             if (transient) transientFailures.add(acct.id);
+            cycleOutcome.set(index,
+              error instanceof BackendError && error.unavailability ? "locked" : transient ? "temporary" : "other");
             // EMPTY_QUOTA is a read failure now; still probe once to discover a hidden real lock,
             // but the probe outcome alone decides whether any unavailability is recorded.
             const probe = error instanceof BackendError && (
@@ -746,6 +802,7 @@ export class QuotaStore {
           const health = this.getUnavailability(item.id);
           if (health) {
             transientFailures.delete(item.id);
+            cycleOutcome.set(index, "locked");
             if (item.reason !== "rate-limited" && item.reason !== "timeout" && item.reason !== "temporary-network") {
               updateRow(index, { status: "failed", reason: health.kind });
             }
@@ -765,6 +822,19 @@ export class QuotaStore {
       } else {
         this.#lastTransientFailureIds = targets.map((a) => a.id).filter((id) => transientFailures.has(id));
       }
+
+      // Feed the host-level aggregation: a cycle where every participating account ended in a
+      // temporary observation failure counts toward host-degraded; any success recovers.
+      let cycleParticipants = 0;
+      let cycleTemporary = 0;
+      let cycleSuccesses = 0;
+      for (const outcome of cycleOutcome.values()) {
+        if (outcome === "locked") continue;
+        cycleParticipants++;
+        if (outcome === "temporary") cycleTemporary++;
+        else if (outcome === "success") cycleSuccesses++;
+      }
+      this.#hostHealth.recordCycle({ participants: cycleParticipants, temporary: cycleTemporary, successes: cycleSuccesses });
 
       if (!this.#refreshView) return;
       const rows = (this.#refreshView.accounts ?? []).map((row) => {

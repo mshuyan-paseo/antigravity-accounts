@@ -6,6 +6,7 @@ import {
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
+import { maskEmails, readErrorLogTail } from "./server/error-log.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
 import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
@@ -81,10 +82,6 @@ export function isQuotaSuspectFailure(error: { message: string; code?: string })
   const code = error.code?.trim().toLowerCase() ?? "";
   return /quota|exhausted|resource_exhausted|429|限额|额度|配额/i.test(error.message.slice(0, 4096)) ||
     /quota|exhausted|429/.test(code);
-}
-
-function maskEmails(text: string): string {
-  return text.replace(/[^\s<>"',;]+@[^\s<>"',;]+\.[^\s<>"',;]+/g, "[email-redacted]");
 }
 
 function summarizeCurrentQuota(
@@ -424,7 +421,10 @@ export default function contribute(server: PluginServerContext) {
       const acct = quotaStore.findAccountByEmail(email);
       return acct ? { id: acct.id, email: acct.email, needsAuth: Boolean(quotaStore.getUnavailability(acct.id)) } : undefined;
     },
-    fetchFreshQuota: (accountId) => quotaStore.fetchAccountQuota(accountId, 45_000),
+    // Live verification reads share the per-account read-failure backoff (P2-A): during a
+    // failure period they keep the cached verdict / pending notice instead of re-reading
+    // every tick, so they cannot amplify into retry bursts.
+    fetchFreshQuota: (accountId) => quotaStore.fetchAccountQuota(accountId, 45_000, { respectReadBackoff: true }),
     getCachedQuota: (accountId) => quotaStore.getQuota(accountId),
     isTargetFreshForSwitch: (accountId, requiredGroups, options) =>
       checkTargetFreshForSwitch(accountId, requiredGroups, options),
@@ -1184,12 +1184,27 @@ export default function contribute(server: PluginServerContext) {
       : hideTxReceipt ? "idle"
       : tx?.phase ?? "idle";
 
+    const hostHealthView = quotaStore.hostHealth();
+    const hostDegradedMessage = hostHealthView.degraded
+      ? "本机账号服务上游不可达：全部账号连续多轮读取临时失败，已降频为每轮单账号探测；任一账号读取成功即自动恢复，账号可用性结论不受影响。"
+      : "";
+
     const message = hostProblem ||
       (authorization ? "等待在 Google 完成授权。" : "") ||
       (externalLogin ? "检测到桌面登录已变化，可重新选择目标账号以同步会话。" : "") ||
       (!hideTxReceipt ? tx?.detail : "") ||
       quotaStore.lastSyncError() ||
+      hostDegradedMessage ||
       (runtimeManaged ? "本机 Antigravity 已由官方启动包装接管。" : "本机接管未就绪（初始化未完成、缺少 node 或检测到自定义启动命令），会话暂以官方直连运行。");
+
+    // Host-level diagnostics: the sanitized error.log tail is only read while degraded, and
+    // the reader itself is bounded to the last 64KB (never the whole file).
+    const hostHealth: NonNullable<Snapshot["hostHealth"]> = {
+      degraded: hostHealthView.degraded,
+      consecutiveTemporaryCycles: hostHealthView.consecutiveTemporaryCycles,
+      ...(hostHealthView.since !== null ? { since: new Date(hostHealthView.since).toISOString() } : {}),
+      ...(hostHealthView.degraded ? { errorLog: await readErrorLogTail(backend.paths.dataDir) } : {}),
+    };
 
     const activeMonitor = quotaStore.buildActiveMonitorView(activeEmail);
     const autoEnabled = state.autoSwitchEnabled;
@@ -1273,6 +1288,7 @@ export default function contribute(server: PluginServerContext) {
         lastElectionSummary: formatElectionSummary(lastAudit, quotaStore.accounts()),
       },
       quotaRefresh: quotaStore.refreshView(),
+      hostHealth,
       sessions: sessionsCache.filter((s) => !s.archived).map((s) => {
         const b = bridgeByAgent.get(s.id);
         const resume = state.pendingResumes.find((r) => r.agentId === s.id);

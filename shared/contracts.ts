@@ -27,7 +27,7 @@ const quotaMonitorSchema = z.object({
 
 const quotaAutomationSchema = z.object({
   enabled: z.boolean(),
-  status: z.enum(["off", "watching", "evaluating", "blocked", "recommended", "switching", "cooldown"]),
+  status: z.enum(["off", "watching", "blocked", "recommended", "switching", "cooldown"]),
   reason: z.string().optional(),
   recommendedAccountId: z.string().optional(),
   standbyAccountId: z.string().optional(),
@@ -49,7 +49,7 @@ const unavailabilitySchema = z.object({
 const refreshReadingSchema = z.object({
   status: z.enum(["waiting", "checking", "updated", "failed", "skipped"]),
   fetchedAt: z.string().optional(),
-  reason: z.enum(["read-failed", "timeout", "rate-limited", "temporary-network", "empty-quota", ...accountUnavailabilityKinds, "no-reading", "account-changed", "not-new"]).optional(),
+  reason: z.enum(["read-failed", "timeout", "rate-limited", "temporary-network", "empty-quota", "host-degraded", ...accountUnavailabilityKinds, "no-reading", "account-changed", "not-new"]).optional(),
 });
 
 const quotaRefreshSchema = z.object({
@@ -66,6 +66,20 @@ const readFailureSchema = z.object({
   at: z.number(),
   streak: z.number().int().nonnegative(),
   nextRetryAt: z.number(),
+});
+
+/**
+ * Host-level observation health (never an account conclusion). `errorLog` is the sanitized
+ * tail of the managed server's own data/logs/error.log and is only attached while degraded.
+ */
+const hostHealthSchema = z.object({
+  degraded: z.boolean(),
+  since: z.string().optional(),
+  consecutiveTemporaryCycles: z.number().int().nonnegative(),
+  errorLog: z.object({
+    present: z.boolean(),
+    lines: z.array(z.string().max(480)).max(20),
+  }).optional(),
 });
 
 export const accountSchema = z.object({
@@ -107,6 +121,7 @@ export const snapshotSchema = z.object({
   quotaMonitor: quotaMonitorSchema.optional(),
   quotaAutomation: quotaAutomationSchema.optional(),
   quotaRefresh: quotaRefreshSchema.optional(),
+  hostHealth: hostHealthSchema.optional(),
 });
 
 const operationSchema = z.object({

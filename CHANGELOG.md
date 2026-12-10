@@ -1,5 +1,20 @@
 # 更新日志
 
+## v0.2.3
+
+### 误诊修复（用户可见变化）
+
+- P1-A：企业网 UberProxy 403 HTML 拒绝页不再被误判为账号级「账号受限」锁。账号级结论（封禁/需验证/需重授权/受限）现在只来自可解析的结构化 Google 错误证据（JSON error.status/code/details.reason 中的 VALIDATION_REQUIRED、BANNED 族、AUTHORIZATION_REQUIRED/UNAUTHENTICATED/invalid_grant）或服务端显式账号禁用字段；HTML/非 JSON/无法解析的响应体与 5xx 一律归为临时观测失败（UNAVAILABLE temporary），账号保持可用、仍参与监控与切号候选。probe 诊断路径同规则；环境性 401/403 临时失败同样进入后台读退避。
+- P1-B：新增主机级健康聚合。所有参与检查的账号连续 3 个检查周期临时失败（5xx/连接失败/超时/空额度/限流，含退避跳过）时进入「主机级降级」：后台 scheduled 轮询降频为每轮只用一个轮换账号探测（手动刷新保持全量），任一账号读取成功即自动恢复；不改变任何账号的可用性结论，不自动重启存活的账号服务进程（子进程退出的既有重启逻辑不变）。面板新增主机级降级横幅，附服务端 data/logs/error.log 的脱敏尾部摘要（最多 20 行、仅读尾部 64KB；去除邮箱、token、Authorization、cookie、JWT、公网 IP；文件缺失显示「无」）。
+- P2-A：限额通知核验与续跑前的新鲜额度核验改为共享按账号读失败退避（readFailure.nextRetryAt），故障期不再每个 tick 重发三连读；退避期内沿用缓存判定、保留未确认通知。
+- P2-C：会话相位标签补齐 initializing（初始化中）与 waiting_permission（等待权限审批，防御性覆盖；0.20.3 公开状态枚举为 initializing/idle/running/error/closed）。相位映射移至 view-state 单一权威并加完整性测试。
+- P2-D：移除 quotaAutomation 契约中服务端从不产出的死枚举值 evaluating 及对应客户端文案。
+
+### 测试
+
+- 修正把裸 403 固化为账号锁的 negative_ban / oversize 用例契约；新增 UberProxy 403 HTML 回归夹具（quota 读与 probe 双路径）、结构化账号级 403 仍加锁的正向对照、5xx 携带锁词也不加锁用例。
+- 新增主机级状态机进入/恢复/降频/轮换/退避计数测试、脱敏函数与 error.log 尾部读取（缺失/超大/长行）测试、核验读退避放大器回归、子进程崩溃后自动 respawn 回归。
+
 ## v0.2.0
 
 ### 启动方式迁移（用户可见变化）

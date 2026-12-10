@@ -9,26 +9,13 @@ import {
   accountGridSlots, accountHealthPresentation, accountQuotaRefreshPresentation, accountReadFailurePresentation,
   activeQuotaPresentation, authorizationCompletion,
   extractSafeControlError, formatConsumed, formatRelativeReset, formatRemaining,
-  groupAccountQuotaWindows, isGoogleAuthorizationUrl,
-  quotaAutomationPresentation, quotaRefreshPresentation, remainingPercent, selectNewestSnapshot,
+  groupAccountQuotaWindows, hostHealthPresentation, isGoogleAuthorizationUrl,
+  phaseLabel, quotaAutomationPresentation, quotaRefreshPresentation, remainingPercent, selectNewestSnapshot,
   standbyAccountsForDisplay, weeklyQuotaSummaryPresentation,
   type AccountSortMode, type AuthorizationMode, type WeeklyQuotaSummary,
 } from "./view-state";
 
 const noInput = {};
-const phases: Record<string, string> = {
-  idle: "待命", ready: "就绪", waiting: "正在收尾", draining: "正在收尾",
-  switching: "正在切号", reloading: "正在恢复会话", resuming: "正在自动续跑",
-  restoring: "正在恢复会话", authorizing: "等待授权", recovery: "需要恢复",
-  "external-login": "登录已变化", "timed-out": "切换超时",
-  canceled: "已取消", unavailable: "暂不可用",
-  running: "运行中", verifying: "核验中", closed: "已关闭", error: "异常",
-  incomplete: "待核验", failed: "失败", loaded: "已加载", unmanaged: "未接入", paused: "已暂停",
-};
-
-function phaseLabel(phase: string) {
-  return Object.hasOwn(phases, phase) ? phases[phase] : "待确认";
-}
 
 function timeLabel(value: string | null) {
   if (!value) return "未知";
@@ -286,6 +273,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     disconnected: connectionError, suspended: quotaSuspended,
   });
   const quotaAutomation = snapshot && quotaAutomationPresentation(snapshot, { disconnected: connectionError, pending });
+  const hostDegraded = snapshot ? hostHealthPresentation(snapshot) : undefined;
 
   const activeAccount = useMemo(() => {
     if (!snapshot?.activeEmail) return undefined;
@@ -441,6 +429,26 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
                     <Action styles={styles} theme={theme} icon="RefreshCw" label="重新检查" disabled={pending || quotaRefresh.refreshing}
                       onPress={() => void run({ action: "refresh" })} />
                   )}
+                </View>
+              </View>
+            )}
+
+            {hostDegraded && !connectionError && (
+              <View style={[styles.banner, styles.bannerWarning]} accessibilityLiveRegion="polite">
+                <View style={styles.bannerBody}>
+                  <Icon name="ServerCrash" size={16} color={theme.colors.statusWarning} />
+                  <View style={styles.bannerCopy}>
+                    <Text style={styles.bannerTitle}>{hostDegraded.title}</Text>
+                    <Text style={styles.muted}>{hostDegraded.detail}</Text>
+                    <Text style={styles.muted}>服务端错误日志（脱敏尾部）：</Text>
+                    {hostDegraded.errorLogPresent ? (
+                      hostDegraded.errorLogLines.length > 0 ? hostDegraded.errorLogLines.map((line, index) => (
+                        <Text key={index} selectable style={styles.muted}>{line}</Text>
+                      )) : <Text style={styles.muted}>（日志为空）</Text>
+                    ) : (
+                      <Text style={styles.muted}>无</Text>
+                    )}
+                  </View>
                 </View>
               </View>
             )}
@@ -803,7 +811,7 @@ function ActiveHeroCard({
   const tierLabel = activeAccount?.subscriptionTier === "FREE" ? "免费版" : activeAccount?.subscriptionTier;
 
   const autoLabels: Record<NonNullable<typeof automation>["status"], string> = {
-    off: "已关闭", offline: "离线", watching: "监控中", evaluating: "评估中",
+    off: "已关闭", offline: "离线", watching: "监控中",
     blocked: "等待中", recommended: "准备切号", switching: "切号中", cooldown: "冷却中",
   };
   const autoDotColor = !automation || automation.status === "off" || automation.status === "offline" ? theme.colors.foregroundMuted

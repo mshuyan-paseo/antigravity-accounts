@@ -24,6 +24,10 @@ test("scheduled backoff covers 5xx/transport UNAVAILABLE, EMPTY_QUOTA, rate limi
   assert.equal(isScheduledBackoffFailure(new BackendError("INVALID_RESPONSE", { temporary: true, failureKind: "EMPTY_QUOTA", unavailability: { kind: "restricted", reason: "x" } })), true);
   assert.equal(isScheduledBackoffFailure(new BackendError("TIMEOUT", { temporary: true })), true);
   assert.equal(isScheduledBackoffFailure(new BackendError("UNAVAILABLE", { httpStatus: 403 })), false);
+  // Environmental (non-structured) 401/403 rejections are temporary observation failures
+  // since P1-A, so they back off scheduled reads just like 5xx.
+  assert.equal(isScheduledBackoffFailure(new BackendError("UNAVAILABLE", { httpStatus: 403, temporary: true })), true);
+  assert.equal(isScheduledBackoffFailure(new BackendError("UNAVAILABLE", { httpStatus: 401, temporary: true })), true);
   assert.equal(isScheduledBackoffFailure(new BackendError("AUTHENTICATION", { httpStatus: 401 })), false);
   assert.equal(isScheduledBackoffFailure(new BackendError("INVALID_RESPONSE", { unavailability: { kind: "needs-auth", reason: "x" } })), false);
   assert.equal(isScheduledBackoffFailure(new Error("plain")), false);

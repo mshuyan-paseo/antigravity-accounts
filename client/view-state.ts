@@ -3,6 +3,40 @@ import type { Snapshot } from "../shared/contracts";
 
 type Versioned = { epoch: string; revision: number };
 
+/**
+ * Single authority for phase labels (transaction phases + Paseo session statuses).
+ * Session statuses come from the public Paseo agent enum (0.20.3: initializing / idle /
+ * running / error / closed); `waiting_permission` is kept as defensive coverage for hosts
+ * that surface a permission-wait status. Unknown keys fall back to “待确认”.
+ */
+export const phaseLabels: Record<string, string> = {
+  idle: "待命", ready: "就绪", waiting: "正在收尾", draining: "正在收尾",
+  switching: "正在切号", reloading: "正在恢复会话", resuming: "正在自动续跑",
+  restoring: "正在恢复会话", authorizing: "等待授权", recovery: "需要恢复",
+  "external-login": "登录已变化", "timed-out": "切换超时",
+  canceled: "已取消", unavailable: "暂不可用",
+  running: "运行中", verifying: "核验中", closed: "已关闭", error: "异常",
+  incomplete: "待核验", failed: "失败", loaded: "已加载", unmanaged: "未接入", paused: "已暂停",
+  initializing: "初始化中", waiting_permission: "等待权限审批",
+};
+
+export function phaseLabel(phase: string): string {
+  return Object.hasOwn(phaseLabels, phase) ? phaseLabels[phase]! : "待确认";
+}
+
+/** Host-level degraded banner (P1-B); undefined when the host observation path is healthy. */
+export function hostHealthPresentation(snapshot: Pick<Snapshot, "hostHealth">) {
+  const health = snapshot.hostHealth;
+  if (!health?.degraded) return undefined;
+  return {
+    title: "主机级降级 · 账号服务上游不可达",
+    detail: `全部账号连续 ${health.consecutiveTemporaryCycles} 轮读取临时失败，已降频为每轮单账号探测；任一账号读取成功即自动恢复。账号可用性结论不受影响。`,
+    since: health.since,
+    errorLogPresent: health.errorLog?.present === true,
+    errorLogLines: health.errorLog?.present ? health.errorLog.lines : [],
+  };
+}
+
 export function accountGridSlots<T>(accounts: readonly T[], compact: boolean): readonly (T | null)[] {
   return !compact && accounts.length % 2 === 1 ? [...accounts, null] : accounts;
 }
@@ -149,6 +183,7 @@ const refreshFailureCopy: Record<string, string> = {
   timeout: "读取超时，可稍后刷新",
   "rate-limited": "本次请求被限流，可稍后重试",
   "temporary-network": "网络暂时不可用，可稍后重试",
+  "host-degraded": "主机降级中，本轮已降频跳过",
   "validation-required": "Google 要求人工验证",
   banned: "账号已封禁",
   restricted: "账号或额度读取受限",

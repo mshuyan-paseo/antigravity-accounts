@@ -1302,3 +1302,57 @@ test('panel weekly summary excludes samples older than the 90min bound and keeps
   assert.equal(summary?.totalAccounts, 4);
   assert.equal(BADGE_CACHE_MAX_AGE_MS, 15 * 60_000);
 });
+
+test('P2-C: phase labels cover every public Paseo session status and keep the unknown fallback', async () => {
+  const { phaseLabel, phaseLabels } = await import('../client/view-state.ts');
+  // Public agent status enum of Paseo 0.20.3 (@getpaseo/protocol AgentSnapshotPayload):
+  // initializing / idle / running / error / closed. waiting_permission is defensive coverage.
+  for (const status of ['initializing', 'idle', 'running', 'error', 'closed', 'waiting_permission']) {
+    assert.ok(Object.hasOwn(phaseLabels, status), `missing label for session status ${status}`);
+    assert.notEqual(phaseLabel(status), '待确认', status);
+  }
+  assert.equal(phaseLabel('initializing'), '初始化中');
+  assert.equal(phaseLabel('waiting_permission'), '等待权限审批');
+  assert.equal(phaseLabel('running'), '运行中');
+  assert.equal(phaseLabel('some-unknown-phase'), '待确认');
+  // Transaction phases keep their labels.
+  assert.equal(phaseLabel('switching'), '正在切号');
+  assert.equal(phaseLabel('recovery'), '需要恢复');
+});
+
+test('P1-B: host-degraded presentation shows the sanitized log tail or 无, and stays hidden when healthy', async () => {
+  const { hostHealthPresentation } = await import('../client/view-state.ts');
+  assert.equal(hostHealthPresentation({}), undefined);
+  assert.equal(hostHealthPresentation({ hostHealth: { degraded: false, consecutiveTemporaryCycles: 0 } }), undefined);
+  const withLog = hostHealthPresentation({
+    hostHealth: {
+      degraded: true, consecutiveTemporaryCycles: 4, since: '2026-12-10T09:00:00.000Z',
+      errorLog: { present: true, lines: ['ERROR [email-redacted] client error (Connect)'] },
+    },
+  });
+  assert.ok(withLog);
+  assert.match(withLog.title, /主机级降级/);
+  assert.match(withLog.detail, /4 轮/);
+  assert.equal(withLog.errorLogPresent, true);
+  assert.deepEqual(withLog.errorLogLines, ['ERROR [email-redacted] client error (Connect)']);
+  const missingLog = hostHealthPresentation({
+    hostHealth: { degraded: true, consecutiveTemporaryCycles: 3, errorLog: { present: false, lines: [] } },
+  });
+  assert.equal(missingLog.errorLogPresent, false);
+  assert.deepEqual(missingLog.errorLogLines, []);
+  const noLogField = hostHealthPresentation({ hostHealth: { degraded: true, consecutiveTemporaryCycles: 3 } });
+  assert.equal(noLogField.errorLogPresent, false);
+});
+
+test('P2-D: the automation contract no longer carries the dead evaluating state', async () => {
+  const { quotaAutomationPresentation } = await import('../client/view-state.ts');
+  const { snapshotSchema } = await import('../shared/contracts.ts');
+  const automationShape = snapshotSchema.shape.quotaAutomation.unwrap().shape.status;
+  assert.ok(!automationShape.options.includes('evaluating'));
+  // A watching automation still presents normally without the removed state.
+  const presentation = quotaAutomationPresentation({
+    accounts: [], activeEmail: null, phase: 'idle', runtimeManaged: true,
+    quotaAutomation: { enabled: true, status: 'watching' },
+  }, {});
+  assert.equal(presentation.status, 'watching');
+});
