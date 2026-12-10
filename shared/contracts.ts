@@ -71,6 +71,8 @@ const readFailureSchema = z.object({
 /**
  * Host-level observation health (never an account conclusion). `errorLog` is the sanitized
  * tail of the managed server's own data/logs/error.log and is only attached while degraded.
+ * The server's own log records (timestamp + level) come first; other lines of the tail
+ * window fill the remaining slots.
  */
 const hostHealthSchema = z.object({
   degraded: z.boolean(),
