@@ -881,20 +881,48 @@ function deriveFiveHourBadgeFromGroups(groups: BadgeQuotaGroups, preferredKeys?:
   };
 }
 
-function deriveWeeklyBadgeFromGroups(groups: BadgeQuotaGroups, preferredKeys?: readonly string[]): SidebarQuotaBadge | null {
-  const weeklyVal = weeklyRemainingFromGroups(groups, preferredKeys);
-  if (weeklyVal === null) return null;
+const WEEKLY_BADGE_STALE_REASON = "暂无 90 分钟内的全账号有效周读数，待核实";
+
+/**
+ * Derives the right-hand sidebar badge: the all-account arithmetic mean of weekly remaining
+ * quota for the active model group, taken from `weeklyQuotaSummaryPresentation` — the same
+ * figure as the accounts screen's「全账号周剩余额度汇总」card. Group selection mirrors the
+ * left badge (active-model-group demand, then gemini, then the first group). Samples older than
+ * WEEKLY_SUMMARY_MAX_AGE_MS (90min) or already reset-crossed are excluded there; when accounts
+ * exist but none yields a valid weekly sample, a neutral stale badge replaces any number.
+ * With no accounts at all there is nothing to summarise.
+ */
+function deriveOverallWeeklyBadge(
+  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh" | "activeQuotaGroups">,
+  now: number,
+  options: { disconnected?: boolean; suspended?: boolean },
+): SidebarQuotaBadge | null {
+  if (snapshot.accounts.length === 0) return null;
+  const summary = weeklyQuotaSummaryPresentation(snapshot, now, options);
+  if (!summary || summary.groups.length === 0) {
+    return { label: "周 --", tone: "stale", cached: true, staleReason: WEEKLY_BADGE_STALE_REASON };
+  }
+  const primaryGroup = selectBadgeGroup(
+    summary.groups.map((group) => ({ name: group.label, group })),
+    snapshot.activeQuotaGroups,
+  )?.group ?? summary.groups[0]!;
+  const value = primaryGroup.remainingPercent;
   return {
-    label: `周 ${formatBadgePercent(weeklyVal)}`,
-    tone: weeklyVal <= 5 ? "exhausted" : weeklyVal <= 20 ? "low" : "ok",
+    label: `周 ${formatBadgePercent(value)}`,
+    tone: value <= 5 ? "exhausted" : value <= 20 ? "low" : "ok",
+    ...(options.disconnected || !primaryGroup.usesLiveActive ? { cached: true } : {}),
   };
 }
 
 /**
- * Derives the paired sidebar trailing badges (plan A): BOTH badges describe the current active
- * account only — left is its 5-hour remaining quota, right is its own weekly remaining quota —
- * sharing the same trust boundary, freshness guard and active-model-group selection. The
- * all-account weekly average stays in the accounts screen (WeeklySummaryHeroCard).
+ * Derives the paired sidebar trailing badges (plan A). The LEFT badge is the current active
+ * account's 5-hour remaining quota, read through the active-account trust boundary (live
+ * reading first, then identity-checked caches bounded by BADGE_CACHE_MAX_AGE_MS). The RIGHT
+ * badge is the all-account arithmetic mean of weekly remaining quota for the active model
+ * group — the same figure as the accounts screen's「全账号周剩余额度汇总」card — bounded by
+ * the 90-minute weekly sample window. Both follow the active model-group demand
+ * (`activeQuotaGroups`) for group selection, and neither renders a stale or reset-crossed
+ * number.
  */
 export function sidebarQuotaBadges(
   snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh" | "activeQuotaGroups"> | null,
@@ -904,6 +932,6 @@ export function sidebarQuotaBadges(
   if (!snapshot) return { fiveHour: null, overallWeekly: null };
   return {
     fiveHour: deriveActiveQuotaBadge(snapshot, deriveFiveHourBadgeFromGroups, options, "5h --", now),
-    overallWeekly: deriveActiveQuotaBadge(snapshot, deriveWeeklyBadgeFromGroups, options, "周 --", now),
+    overallWeekly: deriveOverallWeeklyBadge(snapshot, now, options),
   };
 }

@@ -708,7 +708,8 @@ test('shows paired sidebar badges with independent tones and gemini group prefer
   const futureReset = '2026-12-01T10:00:00Z';
   const checkedAt = '2026-11-26T04:29:00Z';
 
-  // Plan A: both badges describe the active account only — 5h 18% (low), its own weekly 60% (ok).
+  // Plan A: the left badge is the active account's own 5h 18% (low); the right badge is the
+  // all-account weekly mean — active live 60% + standby cached 90% = 75% (ok, live sample included).
   const lowFiveHour = {
     activeEmail: 'active@example.test',
     accounts: [
@@ -729,10 +730,10 @@ test('shows paired sidebar badges with independent tones and gemini group prefer
   };
   assert.deepEqual(sidebarQuotaBadges(lowFiveHour, now), {
     fiveHour: { label: '5h 18%', tone: 'low' },
-    overallWeekly: { label: '周 60%', tone: 'ok' }, // active account's own weekly, not the pool average
+    overallWeekly: { label: '周 75%', tone: 'ok' }, // all-account mean, not the active account's own 60%
   });
 
-  // Active 5h 90% (ok) with its own weekly 4% (exhausted, <=5% hero threshold).
+  // Active 5h 90% (ok) with a single-account live weekly 4% (exhausted, <=5% threshold).
   const exhaustedWeekly = {
     activeEmail: 'active@example.test',
     accounts: [{ id: 'a1', email: 'active@example.test' }],
@@ -793,11 +794,12 @@ test('shows paired sidebar badges with independent tones and gemini group prefer
   assert.deepEqual(sidebarQuotaBadges(rounded, now).fiveHour, { label: '5h 20%', tone: 'ok' });
 });
 
-test('keeps the active 5h badge intact when single-account weekly quota hits the old alert threshold', () => {
+test('keeps the active 5h badge intact; the all-account weekly badge dilutes a single account hitting the old alert threshold', () => {
   const now = Date.parse('2026-11-26T04:30:00Z');
   const futureReset = '2026-12-01T10:00:00Z';
-  // Plan A: the right badge is the active account's own weekly reading with <=5% exhausted tone.
-  const expectedWeeklyLabel = { 0: '周 0%', 0.5: '周 <1%', 1: '周 1%' };
+  // Plan A: the right badge is the all-account weekly mean — (active live + standby cached 80) / 2 —
+  // so one account's exhaustion no longer takes the badge over. Rounding follows Math.round.
+  const expectedWeeklyLabel = { 0: '周 40%', 0.5: '周 40%', 1: '周 41%' };
   for (const weeklyRemaining of [0, 0.5, 1]) {
     const snapshot = {
       activeEmail: 'active@example.test',
@@ -817,8 +819,8 @@ test('keeps the active 5h badge intact when single-account weekly quota hits the
     const badges = sidebarQuotaBadges(snapshot, now);
     // The single-account weekly alert must not replace the 5h badge anymore.
     assert.deepEqual(badges.fiveHour, { label: '5h 65%', tone: 'ok' });
-    // Right badge reflects the active account's own weekly, never the standby's 80%.
-    assert.deepEqual(badges.overallWeekly, { label: expectedWeeklyLabel[weeklyRemaining], tone: 'exhausted' });
+    // Right badge: neither the active account's near-zero reading nor the standby's 80%, but the mean.
+    assert.deepEqual(badges.overallWeekly, { label: expectedWeeklyLabel[weeklyRemaining], tone: 'ok' });
     // Contrast: the legacy single badge is still taken over by the weekly alert.
     const legacy = activePrimaryQuotaBadge(snapshot, now);
     assert.match(legacy.label, /^周/);
@@ -839,7 +841,8 @@ test('marks cached fallbacks for unavailable previous, account quota, disconnect
     ] } },
   ];
 
-  // Unavailable monitor with matching FRESH previous: both badges come from the previous snapshot.
+  // Unavailable monitor with matching FRESH previous: the 5h badge comes from the previous snapshot;
+  // the weekly badge is the all-account cached mean — active 70% + standby 30% = 50%.
   const unavailableMatching = {
     activeEmail: 'active@example.test',
     accounts,
@@ -853,10 +856,11 @@ test('marks cached fallbacks for unavailable previous, account quota, disconnect
   };
   assert.deepEqual(sidebarQuotaBadges(unavailableMatching, now), {
     fiveHour: { label: '5h 65%', tone: 'ok', cached: true },
-    overallWeekly: { label: '周 90%', tone: 'ok', cached: true },
+    overallWeekly: { label: '周 50%', tone: 'ok', cached: true },
   });
 
-  // Mismatched previous accountId must not leak: fall back to the active account's own quota.
+  // Mismatched previous accountId must not leak into the 5h badge: fall back to the active account's own quota.
+  // The weekly badge is all-account and therefore unaffected by the monitor identity.
   const unavailableMismatched = {
     ...unavailableMatching,
     quotaMonitor: { ...unavailableMatching.quotaMonitor, accountId: 'other-id', previous: {
@@ -866,10 +870,9 @@ test('marks cached fallbacks for unavailable previous, account quota, disconnect
   };
   assert.deepEqual(sidebarQuotaBadges(unavailableMismatched, now), {
     fiveHour: { label: '5h 42%', tone: 'ok', cached: true },
-    overallWeekly: { label: '周 70%', tone: 'ok', cached: true },
+    overallWeekly: { label: '周 50%', tone: 'ok', cached: true },
   });
 
-  // Disconnected or suspended hosts degrade both badges to cached account samples.
   const liveSnapshot = {
     activeEmail: 'active@example.test',
     accounts,
@@ -880,14 +883,22 @@ test('marks cached fallbacks for unavailable previous, account quota, disconnect
       ] },
     ] },
   };
+  // Connected: the live active weekly sample joins the standby's cached sample — (90 + 30) / 2 = 60%, not cached.
+  assert.deepEqual(sidebarQuotaBadges(liveSnapshot, now), {
+    fiveHour: { label: '5h 65%', tone: 'ok' },
+    overallWeekly: { label: '周 60%', tone: 'ok' },
+  });
+
+  // Disconnected or suspended hosts ignore the live monitor: both badges degrade to cached account samples.
   for (const options of [{ disconnected: true }, { suspended: true }]) {
     assert.deepEqual(sidebarQuotaBadges(liveSnapshot, now, options), {
       fiveHour: { label: '5h 42%', tone: 'ok', cached: true },
-      overallWeekly: { label: '周 70%', tone: 'ok', cached: true },
+      overallWeekly: { label: '周 50%', tone: 'ok', cached: true },
     });
   }
 
-  // Live 5h stays fresh; the weekly badge falls back to the active account's own cached weekly.
+  // Live 5h stays fresh; the live weekly window is null, so the active account contributes no weekly
+  // sample (a ready monitor never falls back to its cache) and the mean is the standby's 30% alone.
   const staleLiveWeekly = {
     activeEmail: 'active@example.test',
     accounts: [
@@ -905,10 +916,11 @@ test('marks cached fallbacks for unavailable previous, account quota, disconnect
   };
   assert.deepEqual(sidebarQuotaBadges(staleLiveWeekly, now), {
     fiveHour: { label: '5h 55%', tone: 'ok' },
-    overallWeekly: { label: '周 70%', tone: 'ok', cached: true },
+    overallWeekly: { label: '周 30%', tone: 'ok', cached: true },
   });
 
-  // Over-age previous (>15min) AND over-age account quota: neutral placeholders, no green numbers.
+  // Over-age previous (>15min) AND over-age account quota (>15min but still inside the 90min weekly
+  // window): the 5h badge goes neutral, while the weekly badge keeps the account's 70% as a cached mean.
   const overAge = {
     activeEmail: 'active@example.test',
     accounts: [{ id: 'a1', email: 'active@example.test', quota: { fetchedAt: '2026-11-26T04:00:00Z', windows: [
@@ -926,10 +938,9 @@ test('marks cached fallbacks for unavailable previous, account quota, disconnect
   const overAgeBadges = sidebarQuotaBadges(overAge, now);
   assert.equal(overAgeBadges.fiveHour.label, '5h --');
   assert.equal(overAgeBadges.fiveHour.tone, 'stale');
-  assert.equal(overAgeBadges.overallWeekly.label, '周 --');
-  assert.equal(overAgeBadges.overallWeekly.tone, 'stale');
+  assert.deepEqual(overAgeBadges.overallWeekly, { label: '周 70%', tone: 'ok', cached: true });
 
-  // Reset-crossed cache (observed before a reset that already passed) must not render either.
+  // Reset-crossed cache (observed before a reset that already passed) must not render either badge.
   const resetCrossed = {
     activeEmail: 'active@example.test',
     accounts: [{ id: 'a1', email: 'active@example.test', quota: { fetchedAt: '2026-11-26T04:25:00Z', windows: [
@@ -940,10 +951,12 @@ test('marks cached fallbacks for unavailable previous, account quota, disconnect
   };
   const crossedBadges = sidebarQuotaBadges(resetCrossed, now);
   assert.equal(crossedBadges.fiveHour.tone, 'stale');
-  assert.equal(crossedBadges.overallWeekly.tone, 'stale');
+  assert.deepEqual(crossedBadges.overallWeekly, {
+    label: '周 --', tone: 'stale', cached: true, staleReason: '暂无 90 分钟内的全账号有效周读数，待核实',
+  });
 });
 
-test('shows neutral badges for unverified or needsAuth active accounts instead of stale numbers', () => {
+test('keeps the 5h badge neutral for unverified or needsAuth active accounts while the all-account weekly badge still summarises the remaining accounts', () => {
   const now = Date.parse('2026-11-26T04:30:00Z');
   const futureReset = '2026-12-01T10:00:00Z';
   const accounts = [
@@ -955,7 +968,8 @@ test('shows neutral badges for unverified or needsAuth active accounts instead o
     ] } },
   ];
 
-  // activeEmail matches no saved account: no badge at all (never another account's data).
+  // activeEmail matches no saved account: the 5h badge disappears (never another account's data),
+  // while the weekly badge is all-account and still shows the cached mean (60 + 80) / 2.
   const unverified = {
     activeEmail: 'other@example.test',
     accounts,
@@ -963,9 +977,13 @@ test('shows neutral badges for unverified or needsAuth active accounts instead o
       { name: 'Gemini Models', state: 'ok', windows: [{ label: '5h', remaining: 50, resetAt: null }] },
     ] },
   };
-  assert.deepEqual(sidebarQuotaBadges(unverified, now), { fiveHour: null, overallWeekly: null });
+  assert.deepEqual(sidebarQuotaBadges(unverified, now), {
+    fiveHour: null,
+    overallWeekly: { label: '周 70%', tone: 'ok', cached: true },
+  });
 
-  // Active account needs re-authorization: neutral placeholders, never the standby's numbers.
+  // Active account needs re-authorization: neutral 5h placeholder; the weekly badge excludes that
+  // account and shows only the standby's 80% as the all-account mean.
   const needsAuth = {
     activeEmail: 'active@example.test',
     accounts: [{ ...accounts[0], needsAuth: true }, accounts[1]],
@@ -974,11 +992,10 @@ test('shows neutral badges for unverified or needsAuth active accounts instead o
   const needsAuthBadges = sidebarQuotaBadges(needsAuth, now);
   assert.equal(needsAuthBadges.fiveHour.label, '5h --');
   assert.equal(needsAuthBadges.fiveHour.tone, 'stale');
-  assert.equal(needsAuthBadges.overallWeekly.label, '周 --');
-  assert.equal(needsAuthBadges.overallWeekly.tone, 'stale');
+  assert.deepEqual(needsAuthBadges.overallWeekly, { label: '周 80%', tone: 'ok', cached: true });
 });
 
-test('returns null overallWeekly when no valid weekly window exists and never fakes 5h from weekly readings', () => {
+test('returns a neutral overallWeekly when no account has a valid weekly window and never fakes 5h from weekly readings', () => {
   const now = Date.parse('2026-11-26T04:30:00Z');
   const futureReset = '2026-12-01T10:00:00Z';
 
@@ -999,7 +1016,7 @@ test('returns null overallWeekly when no valid weekly window exists and never fa
   };
   assert.deepEqual(sidebarQuotaBadges(onlyFiveHour, now), {
     fiveHour: { label: '5h 70%', tone: 'ok' },
-    overallWeekly: { label: '周 --', tone: 'stale', cached: true, staleReason: '暂无 15 分钟内的有效缓存读数，待核实' },
+    overallWeekly: { label: '周 --', tone: 'stale', cached: true, staleReason: '暂无 90 分钟内的全账号有效周读数，待核实' },
   });
 
   // A weekly-only report must not masquerade as a 5h reading.
@@ -1181,23 +1198,82 @@ test('sidebar badges follow the active model group and fall back to gemini/first
       { label: 'weekly', remaining: 8, resetAt: futureReset },
     ] },
   ];
+  // A standby account with both groups cached inside the 90-minute window joins the weekly mean.
+  const standby = { id: 'a2', email: 'standby@example.test', quota: { fetchedAt: '2026-11-26T04:10:00Z', windows: [
+    { label: 'Gemini Models · weekly', remaining: 50, resetAt: futureReset },
+    { label: 'Claude and GPT models · weekly', remaining: 20, resetAt: futureReset },
+  ] } };
   const base = {
     activeEmail: 'active@example.test',
-    accounts: [{ id: 'a1', email: 'active@example.test' }],
+    accounts: [{ id: 'a1', email: 'active@example.test' }, standby],
     quotaMonitor: { status: 'ready', accountId: 'a1', checkedAt, groups },
   };
-  // Claude demand: both badges describe the claude-gpt group, not gemini.
+  // Claude demand: both badges describe the claude-gpt group — the weekly badge averages the
+  // active live 8% with the standby's cached 20% ((8 + 20) / 2 = 14), not gemini.
   assert.deepEqual(sidebarQuotaBadges({ ...base, activeQuotaGroups: ['claude-gpt'] }, now), {
     fiveHour: { label: '5h 12%', tone: 'low' },
-    overallWeekly: { label: '周 8%', tone: 'low' },
+    overallWeekly: { label: '周 14%', tone: 'low' },
   });
-  // Gemini demand and no demand both prefer gemini.
+  // Gemini demand and no demand both prefer gemini: (70 + 50) / 2 = 60.
   for (const activeQuotaGroups of [['gemini'], [], undefined]) {
     assert.deepEqual(sidebarQuotaBadges({ ...base, activeQuotaGroups }, now), {
       fiveHour: { label: '5h 80%', tone: 'ok' },
-      overallWeekly: { label: '周 70%', tone: 'ok' },
+      overallWeekly: { label: '周 60%', tone: 'ok' },
     });
   }
+});
+
+test('weekly sidebar badge shows the all-account arithmetic mean rounded from the panel summary, not the active account alone', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const snapshot = {
+    activeEmail: 'active@example.test',
+    accounts: [
+      { id: 'a1', email: 'active@example.test', quota: { fetchedAt: '2026-11-26T04:00:00Z', windows: [
+        { label: 'Gemini Models · 5h', remaining: 90, resetAt: null },
+        { label: 'Gemini Models · weekly', remaining: 76, resetAt: null },
+      ] } },
+      { id: 'a2', email: 'standby@example.test', quota: { fetchedAt: '2026-11-26T04:10:00Z', windows: [
+        { label: 'Gemini Models · weekly', remaining: 39, resetAt: null },
+      ] } },
+    ],
+    quotaMonitor: null,
+  };
+  // The active account alone would read 周 76%; the pool mean (76 + 39) / 2 = 57.5 matches the
+  // panel's summary value and the badge rounds it the same way (58), flagged as a cached reading.
+  const badges = sidebarQuotaBadges(snapshot, now);
+  assert.deepEqual(badges.overallWeekly, { label: '周 58%', tone: 'ok', cached: true });
+  const summary = weeklyQuotaSummaryPresentation(snapshot, now);
+  assert.equal(summary.groups[0].remainingPercent, 57.5);
+  assert.equal(summary.groups[0].includedAccounts, 2);
+});
+
+test('weekly sidebar badge excludes over-90min and reset-crossed samples, goes neutral without any valid sample, and is null without accounts', () => {
+  const now = Date.parse('2026-11-26T04:30:00Z');
+  const futureReset = '2026-12-01T10:00:00Z';
+  const sample = (id, remaining, fetchedAt, resetAt = futureReset) => ({
+    id, email: `${id}@example.test`,
+    quota: { fetchedAt, windows: [{ label: 'Gemini Models · weekly', remaining, resetAt }] },
+  });
+  const accounts = [
+    sample('valid', 60, '2026-11-26T04:10:00Z'),
+    sample('overage', 100, new Date(now - WEEKLY_SUMMARY_MAX_AGE_MS - 1_000).toISOString()),
+    // Observed before a reset that has already passed: the reading no longer describes this week.
+    sample('reset-crossed', 100, '2026-11-26T04:25:00Z', '2026-11-26T04:28:00Z'),
+  ];
+  // No active login: every account contributes only its own cached weekly sample; the two invalid
+  // samples are dropped and the mean is the single valid 60%.
+  const badges = sidebarQuotaBadges({ activeEmail: null, accounts }, now);
+  assert.equal(badges.fiveHour, null);
+  assert.deepEqual(badges.overallWeekly, { label: '周 60%', tone: 'ok', cached: true });
+
+  // Every remaining sample invalid: a neutral badge with the 90-minute reason, never an expired number.
+  const allStale = sidebarQuotaBadges({ activeEmail: null, accounts: [accounts[1], accounts[2]] }, now);
+  assert.deepEqual(allStale.overallWeekly, {
+    label: '周 --', tone: 'stale', cached: true, staleReason: '暂无 90 分钟内的全账号有效周读数，待核实',
+  });
+
+  // No accounts at all: there is nothing to summarise, so no weekly badge.
+  assert.deepEqual(sidebarQuotaBadges({ activeEmail: null, accounts: [] }, now), { fiveHour: null, overallWeekly: null });
 });
 
 test('panel weekly summary excludes samples older than the 90min bound and keeps the included count transparent', () => {

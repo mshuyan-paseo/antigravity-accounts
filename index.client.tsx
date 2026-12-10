@@ -48,7 +48,7 @@ function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemPro
           ) : null}
           {overallWeekly ? (
             <View
-              accessibilityLabel={`当前账号周剩余额度 ${overallWeekly.label}${badgeSuffix(overallWeekly)}`}
+              accessibilityLabel={`全账号周剩余额度 ${overallWeekly.label}${badgeSuffix(overallWeekly)}`}
               style={[styles.badge, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }, overallWeekly.cached && styles.badgeCached]}
             >
               <Text numberOfLines={1} style={[styles.badgeText, { color: badgeToneColor(overallWeekly.tone, theme) }]}>{overallWeekly.label}</Text>
