@@ -54,18 +54,41 @@ export function diagnoseAccountFieldText(text: string): Diagnosis {
  * observation failures, never account locks.
  */
 const ACCOUNT_LEVEL_CODES: ReadonlyArray<{ kind: AccountUnavailabilityKind; pattern: RegExp }> = [
-  { kind: "banned", pattern: /\b(?:ACCOUNT_BANNED|ACCOUNT_SUSPENDED|PERMANENTLY_BANNED|ACCOUNT_DISABLED|BANNED)\b/i },
-  { kind: "validation-required", pattern: /\bVALIDATION_REQUIRED\b/i },
-  { kind: "needs-auth", pattern: /\b(?:AUTHORIZATION_REQUIRED|UNAUTHENTICATED|invalid_grant)\b/i },
+  { kind: "banned", pattern: /\b(?:ACCOUNT_BANNED|ACCOUNT_SUSPENDED|PERMANENTLY_BANNED|ACCOUNT_DISABLED|BANNED)\b/gi },
+  { kind: "validation-required", pattern: /\bVALIDATION_REQUIRED\b/gi },
+  { kind: "needs-auth", pattern: /\b(?:AUTHORIZATION_REQUIRED|UNAUTHENTICATED|invalid_grant)\b/gi },
 ];
 const EVIDENCE_KEYS = new Set(["reason", "status", "code", "error"]);
 const EVIDENCE_PRIORITY: readonly AccountUnavailabilityKind[] = ["banned", "validation-required", "needs-auth"];
-const HTML_MARKUP = /<\s*(?:!doctype|html|head|body|div|span|title|a\s)/i;
+/**
+ * Markup by shape rather than by an allowlist of tag names (`<p>`, `</div>`, `<br/>`,
+ * `<!doctype`, `<!--`, …). A tag that is missing from a name list would let a serialized
+ * HTML/JS page pass as structured evidence; any tag shape rejects the value.
+ */
+const HTML_MARKUP = /<\/?[a-z][a-z0-9-]*(?:\s|\/?>)|<!/i;
+
+/**
+ * A code that directly follows a negation ("account is not banned", "no longer
+ * ACCOUNT_SUSPENDED", "not permanently banned") states that the condition is absent and is
+ * never evidence for it. Word boundaries already exclude prefixed forms such as "unbanned".
+ */
+const NEGATED_PREFIX =
+  /\b(?:not|never|no\s+longer|isn'?t|wasn'?t|aren'?t|weren'?t|cannot|can'?t)\b(?:\s+(?:be|been|being|currently|ever|yet|permanently|temporarily))*\s*$/i;
+
+/** First match of `pattern` in `text` that is not preceded by a negation. */
+function firstAffirmedMatch(pattern: RegExp, text: string): RegExpExecArray | undefined {
+  for (const match of text.matchAll(pattern)) {
+    if (!NEGATED_PREFIX.test(text.slice(0, match.index ?? 0))) return match;
+  }
+  return undefined;
+}
 
 /** Bounded scan of JSON object candidates: the whole body plus embedded balanced objects. */
 function* jsonCandidates(text: string): Generator<string> {
   const trimmed = text.trim();
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) yield trimmed;
+  // A JSON literal embedded in an HTML document is still part of an HTML page, not a JSON error.
+  if (trimmed.startsWith("<")) return;
   let attempts = 0;
   for (let i = 0; i < text.length && attempts < 32; i++) {
     if (text[i] !== "{") continue;
@@ -110,7 +133,7 @@ function collectEvidence(value: unknown, depth: number, out: StructuredEvidence[
       // An HTML rejection page serialized into a JSON string field is still not structured evidence.
       if (HTML_MARKUP.test(val)) continue;
       for (const { kind, pattern } of ACCOUNT_LEVEL_CODES) {
-        const match = pattern.exec(val);
+        const match = firstAffirmedMatch(pattern, val);
         if (match) out.push({ kind, ...(kind === "banned" ? { bannedCode: safeBanCode(match[0]) } : {}) });
       }
     } else if (val && typeof val === "object") {

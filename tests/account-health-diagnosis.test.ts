@@ -74,6 +74,71 @@ test("source (b): explicit account fields keep text-pattern diagnosis", () => {
   assert.equal(safeBackendReason("   ", "restricted"), undefined);
 });
 
+test("P2-3: HTML fragments outside a tag allowlist are never structured evidence", () => {
+  // Tag shapes absent from the old explicit allowlist (!doctype/html/head/body/div/span/title/a),
+  // in each evidence-key position a serialized page can occupy.
+  const fragments = [
+    "<p>ACCOUNT_BANNED</p>",
+    "<h1>ACCOUNT_BANNED</h1>",
+    "<li>ACCOUNT_SUSPENDED</li>",
+    "<script>alert('ACCOUNT_BANNED')</script>",
+    "<br>VALIDATION_REQUIRED",
+    "<TABLE><tr><td>ACCOUNT_BANNED</td></tr></TABLE>",
+    "Account is banned<br/>",
+    "</div>ACCOUNT_BANNED",
+    "<!ENTITY ACCOUNT_BANNED>",
+    "<!-- ACCOUNT_BANNED -->",
+  ];
+  for (const fragment of fragments) {
+    for (const body of [JSON.stringify({ error: fragment }), JSON.stringify({ error: { reason: fragment, code: fragment } })]) {
+      assert.deepEqual(diagnoseBackendResponse(body, 403), {}, fragment);
+    }
+  }
+  // A JSON lock literal embedded in an HTML document is still an HTML page, not a JSON error.
+  const page = '<html><body><script>var last = {"error":"ACCOUNT_BANNED"};</script></body></html>';
+  assert.deepEqual(diagnoseBackendResponse(page, 403), {});
+});
+
+test("P2-3: negated wording never matches an account-level code", () => {
+  const negated = [
+    "account is not banned",
+    "Account is not permanently banned by upstream",
+    "not ACCOUNT_BANNED",
+    "never banned",
+    "no longer banned",
+    "isn't banned",
+    "has not been banned",
+    "cannot be banned",
+    "not currently ACCOUNT_SUSPENDED",
+    "not VALIDATION_REQUIRED",
+    "no longer AUTHORIZATION_REQUIRED",
+    "never UNAUTHENTICATED",
+  ];
+  for (const text of negated) {
+    for (const body of [JSON.stringify({ error: text }), JSON.stringify({ error: { reason: text } }), JSON.stringify({ status: text })]) {
+      assert.deepEqual(diagnoseBackendResponse(body, 403), {}, text);
+    }
+  }
+});
+
+test("P2-3: affirmed wording that embeds a code keeps locking (no recall loss)", () => {
+  // Wording shapes the managed server itself composes (codes embedded in sentences).
+  const cases: Array<[string, string]> = [
+    ["Account is banned by upstream (TOS violation)", "banned"],
+    ["Account is permanently banned by upstream (TOS_VIOLATION)", "banned"],
+    ["Account remains banned", "banned"],
+    ["VALIDATION_REQUIRED detected on account", "validation-required"],
+    ["Verify your account: VALIDATION_REQUIRED", "validation-required"],
+    ["invalid_grant owner@example.test", "needs-auth"],
+  ];
+  for (const [text, kind] of cases) {
+    const diagnosis = diagnoseBackendResponse(JSON.stringify({ error: text }), 403);
+    assert.equal(diagnosis.health?.kind, kind, text);
+  }
+  // A negation that is not a prefix of the code does not suppress it.
+  assert.equal(diagnoseBackendResponse(JSON.stringify({ error: "not detected: ACCOUNT_BANNED" }), 403).health?.kind, "banned");
+});
+
 test("noLock / hostAuthentication markers keep their meaning", () => {
   assert.equal(diagnoseBackendResponse("Account has no active 403 or validation lock to clear", 400).noLock, true);
   assert.equal(diagnoseBackendResponse("invalid api key", 401).hostAuthentication, true);
