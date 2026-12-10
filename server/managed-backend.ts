@@ -1,5 +1,5 @@
 import { makeUnavailable, safeGoogleAccountUrl, type AccountUnavailability } from "../shared/account-health.ts";
-import { diagnoseBackendResponse, normalizedEpoch, safeBackendReason, safeBanCode } from "./account-health.ts";
+import { diagnoseAccountFieldText, diagnoseBackendResponse, normalizedEpoch, safeBackendReason, safeBanCode } from "./account-health.ts";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -227,7 +227,7 @@ function parseAccount(value: unknown): BackendAccount {
     validationBlocked: d.validation_blocked === true,
     validationBlockedReason: safeBackendReason(d.validation_blocked_reason, "validation-required"),
     validationBlockedUntil: normalizedEpoch(d.validation_blocked_until),
-    validationUrl: safeGoogleAccountUrl(d.validation_url) ?? diagnoseBackendResponse(typeof d.validation_blocked_reason === "string" ? d.validation_blocked_reason.slice(0, 8192) : "").health?.actionUrl,
+    validationUrl: safeGoogleAccountUrl(d.validation_url) ?? diagnoseAccountFieldText(typeof d.validation_blocked_reason === "string" ? d.validation_blocked_reason.slice(0, 8192) : "").health?.actionUrl,
     banned: d.banned === true,
     bannedCode: safeBanCode(d.banned_code),
     bannedReason: safeBackendReason(d.banned_reason, "banned"),
@@ -549,11 +549,12 @@ export class ManagedBackend {
 
   /**
    * 5.0.4 returns HTTP 200 even where the targeted upstream diagnostic was a 403.
-   * Hard invariant: a probe timeout, a 403 Sandbox Service Lockdown, or any 5xx is an observation
-   * failure and must NEVER attach an account lock; only an explicit real-lock diagnosis
-   * (banned / validation / needs-auth / restricted) may return unavailability.
-   * The diagnostic model stays pinned to the flash tier the managed server accepts; callers may
-   * override it once a newer verified catalog model is available.
+   * Hard invariant (enforced by diagnoseBackendResponse): a probe timeout, a 403 Sandbox
+   * Service Lockdown, an HTML / non-JSON rejection body (e.g. an enterprise UberProxy 403
+   * page), or any 5xx is an observation failure and NEVER attaches an account lock; only
+   * structured account-level evidence (banned / validation / needs-auth) may return
+   * unavailability. The diagnostic model stays pinned to the flash tier the managed server
+   * accepts; callers may override it once a newer verified catalog model is available.
    */
   async probeAccount(accountId: string, timeoutMs = 15_000, signal?: AbortSignal, model = PROBE_MODEL): Promise<AccountUnavailability | undefined> {
     if (!isAccountId(accountId)) throw new BackendError("INVALID_INPUT");
@@ -574,6 +575,11 @@ export class ManagedBackend {
     if (diagnostic.rateLimited) throw new BackendError("UNAVAILABLE", { httpStatus: status, temporary: true, failureKind: "RATE_LIMITED" });
     if (status === 429 || status === 408 || status === 504 || (status !== undefined && status >= 500)) {
       throw new BackendError(status === 408 || status === 504 ? "TIMEOUT" : "UNAVAILABLE", { httpStatus: status, temporary: true });
+    }
+    // An upstream 401/403 without structured account evidence (HTML ACL page, plain text) is a
+    // temporary observation failure on the diagnostic path, not an account conclusion.
+    if (status === 401 || status === 403) {
+      throw new BackendError("UNAVAILABLE", { httpStatus: status, temporary: true });
     }
   }
 
@@ -831,16 +837,19 @@ export class ManagedBackend {
         // The local strict-auth middleware itself returns an empty 401; it is not evidence about an account.
         const diagnostic = diagnoseBackendResponse(raw, httpStatus,
           opts.accountScoped === true && !(httpStatus === 401 && !raw.trim()));
+        // Account locks come ONLY from structured account-level evidence in the body, never
+        // from a bare status code: HTML / non-JSON 401/403 (e.g. an enterprise UberProxy ACL
+        // page) and 5xx are temporary observation failures that keep the account available.
         const unavailability = opts.accountScoped ? diagnostic.health : undefined;
         if (diagnostic.noLock) throw new BackendError("INVALID_RESPONSE", { httpStatus, failureKind: "NO_LOCK" });
         if (httpStatus === 429 || diagnostic.rateLimited) throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates, failureKind: "RATE_LIMITED", detail: "rate-limited" });
-        if (unavailability || httpStatus === 401 || httpStatus === 403) {
-          throw new BackendError("AUTHENTICATION", { httpStatus, unavailability });
-        }
+        if (unavailability) throw new BackendError("AUTHENTICATION", { httpStatus, unavailability });
+        if (httpStatus === 401 && !raw.trim()) throw new BackendError("AUTHENTICATION", { httpStatus });
         if (httpStatus === 409) throw new BackendError("BUSY", { httpStatus });
         if (opts.mutates && (httpStatus === 408 || httpStatus >= 500)) throw new BackendError("UNKNOWN_RESULT", { httpStatus });
         if (httpStatus === 408 || httpStatus === 504) throw new BackendError("TIMEOUT", { httpStatus, temporary: true });
-        throw new BackendError("UNAVAILABLE", { httpStatus, temporary: httpStatus >= 500 });
+        const observationFailure = httpStatus >= 500 || httpStatus === 401 || httpStatus === 403;
+        throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates && observationFailure });
       }
       if (opts.json === false) {
         void response.body?.cancel().catch(() => undefined);

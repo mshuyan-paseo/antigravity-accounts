@@ -28,28 +28,133 @@ function extractUrl(text: string, kind: AccountUnavailabilityKind): string | und
   }
 }
 
-/** Only return fixed labels and validated URLs; never forward arbitrary backend strings. */
+/**
+ * Source (b): explicit server-side account fields (accounts.json reason annotations such as
+ * `disabled_reason` / `validation_blocked_reason` / `banned_reason` / `proxy_disabled_reason` /
+ * `forbidden_reason`). These are trusted account-level annotations written by the managed
+ * server, so text-pattern diagnosis stays appropriate here. HTTP status never participates.
+ */
+export function diagnoseAccountFieldText(text: string): Diagnosis {
+  const bannedCode = bannedPattern.exec(text)?.[0];
+  const validation = /(?:\bVALIDATION_REQUIRED\b|verify your account|requires validation|validation_url[\s"]*:[\s"]*https:)/i.test(text);
+  const kind = bannedCode ? "banned"
+    : validation ? "validation-required"
+    : /\binvalid_grant\b|\bUNAUTHENTICATED\b|reauthoriz(?:e|ation)|authorization expired/i.test(text) ? "needs-auth"
+    : /permission_denied|\bforbidden\b/i.test(text) ? "restricted"
+    : undefined;
+  if (!kind) return {};
+  return { health: makeUnavailable(kind, { actionUrl: extractUrl(text, kind), bannedCode: safeBanCode(bannedCode) }) };
+}
+
+/**
+ * Source (a): account-level conclusions from HTTP bodies / probe diagnostics require a
+ * parseable structured error (Google API JSON or an embedded JSON object) carrying an
+ * explicit account-level reason. Generic transport words ("forbidden", "permission_denied"),
+ * HTML rejection pages (e.g. an enterprise UberProxy 403 page) and bare status codes are
+ * observation failures, never account locks.
+ */
+const ACCOUNT_LEVEL_CODES: ReadonlyArray<{ kind: AccountUnavailabilityKind; pattern: RegExp }> = [
+  { kind: "banned", pattern: /\b(?:ACCOUNT_BANNED|ACCOUNT_SUSPENDED|PERMANENTLY_BANNED|ACCOUNT_DISABLED|BANNED)\b/i },
+  { kind: "validation-required", pattern: /\bVALIDATION_REQUIRED\b/i },
+  { kind: "needs-auth", pattern: /\b(?:AUTHORIZATION_REQUIRED|UNAUTHENTICATED|invalid_grant)\b/i },
+];
+const EVIDENCE_KEYS = new Set(["reason", "status", "code", "error"]);
+const EVIDENCE_PRIORITY: readonly AccountUnavailabilityKind[] = ["banned", "validation-required", "needs-auth"];
+const HTML_MARKUP = /<\s*(?:!doctype|html|head|body|div|span|title|a\s)/i;
+
+/** Bounded scan of JSON object candidates: the whole body plus embedded balanced objects. */
+function* jsonCandidates(text: string): Generator<string> {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) yield trimmed;
+  let attempts = 0;
+  for (let i = 0; i < text.length && attempts < 32; i++) {
+    if (text[i] !== "{") continue;
+    attempts++;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let j = i; j < text.length; j++) {
+      const ch = text[j];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          const candidate = text.slice(i, j + 1);
+          if (candidate !== trimmed) yield candidate;
+          break;
+        }
+      }
+    }
+  }
+}
+
+type StructuredEvidence = { kind: AccountUnavailabilityKind; bannedCode?: string };
+
+function collectEvidence(value: unknown, depth: number, out: StructuredEvidence[]): void {
+  if (depth > 6 || out.length >= 8 || !value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectEvidence(item, depth + 1, out);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.banned === true) out.push({ kind: "banned" });
+  for (const [key, val] of Object.entries(record)) {
+    if (typeof val === "string" && EVIDENCE_KEYS.has(key.toLowerCase())) {
+      // An HTML rejection page serialized into a JSON string field is still not structured evidence.
+      if (HTML_MARKUP.test(val)) continue;
+      for (const { kind, pattern } of ACCOUNT_LEVEL_CODES) {
+        const match = pattern.exec(val);
+        if (match) out.push({ kind, ...(kind === "banned" ? { bannedCode: safeBanCode(match[0]) } : {}) });
+      }
+    } else if (val && typeof val === "object") {
+      collectEvidence(val, depth + 1, out);
+    }
+  }
+}
+
+function structuredAccountEvidence(text: string): StructuredEvidence | undefined {
+  for (const candidate of jsonCandidates(text)) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(candidate); } catch { continue; }
+    const out: StructuredEvidence[] = [];
+    collectEvidence(parsed, 0, out);
+    for (const kind of EVIDENCE_PRIORITY) {
+      const found = out.find((e) => e.kind === kind);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Only return fixed labels and validated URLs; never forward arbitrary backend strings.
+ * Account locks require structured account-level evidence (see structuredAccountEvidence);
+ * HTML / non-JSON bodies and 5xx never produce a lock.
+ */
 export function diagnoseBackendResponse(text: string, status?: number, accountScoped = true): Diagnosis {
   const noLock = /no active 403 or validation lock to clear/i.test(text);
   const hostAuthentication = /invalid api key|missing api key|invalid bearer|authentication required for admin/i.test(text);
   if (!accountScoped || hostAuthentication || noLock || status === 429 || status === 408 || status === 504) {
     return { noLock, hostAuthentication };
   }
-  const bannedCode = bannedPattern.exec(text)?.[0];
-  const validation = /(?:\bVALIDATION_REQUIRED\b|verify your account|requires validation|validation_url[\s"]*:[\s"]*https:)/i.test(text);
-  if (status === 403 && !bannedCode && !validation && /\bRESOURCE_EXHAUSTED\b|rate limit exceeded|cloud armor/i.test(text)) return { rateLimited: true };
-  const kind = bannedCode ? "banned"
-    : validation ? "validation-required"
-    : /\binvalid_grant\b|\bUNAUTHENTICATED\b|reauthoriz(?:e|ation)|authorization expired/i.test(text) || status === 401 ? "needs-auth"
-    : status === 403 || /permission_denied|\bforbidden\b/i.test(text) ? "restricted"
-    : undefined;
-  if (!kind) return {};
-  return { health: makeUnavailable(kind, { actionUrl: extractUrl(text, kind), bannedCode: safeBanCode(bannedCode) }) };
+  // A 5xx is an observation failure regardless of any text in the body.
+  if (status !== undefined && status >= 500) return {};
+  const evidence = structuredAccountEvidence(text);
+  if (status === 403 && !evidence && /\bRESOURCE_EXHAUSTED\b|rate limit exceeded|cloud armor/i.test(text)) return { rateLimited: true };
+  if (!evidence) return {};
+  return { health: makeUnavailable(evidence.kind, { actionUrl: extractUrl(text, evidence.kind), bannedCode: evidence.bannedCode }) };
 }
 
 export function safeBackendReason(value: unknown, fallback: AccountUnavailabilityKind): string | undefined {
   if (typeof value !== "string" || !value.trim()) return;
-  const diagnosed = diagnoseBackendResponse(value.slice(0, 8192)).health;
+  const diagnosed = diagnoseAccountFieldText(value.slice(0, 8192)).health;
   return codes[diagnosed?.kind ?? fallback];
 }
 

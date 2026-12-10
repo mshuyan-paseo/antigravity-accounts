@@ -413,6 +413,15 @@ test("5.0.4 probe, clear and health errors stay scoped and redact bodies", async
   await seedManagedDeployment(dir, port);
   const id = "11111111-1111-4111-8111-111111111111";
   const url = "https://accounts.google.com/account-verification";
+  // Synthetic enterprise ACL rejection page (shape only; no real account data).
+  const uberProxyHtml =
+    "<!DOCTYPE html><html><head><title>ÜberProxy: Error 403</title></head>" +
+    "<body><h1>ÜberProxy: Error 403</h1><p>You do not have access to the requested resource.</p>" +
+    '<p>Denied by ACL. <a href="https://columbo403.corp.google.com/up403?acl_name=uberproxy&amp;srcip=203.0.113.7">details</a></p>' +
+    "</body></html>";
+  const structuredBan = JSON.stringify({
+    error: { code: 403, status: "PERMISSION_DENIED", details: [{ reason: "ACCOUNT_BANNED" }] },
+  });
   const raw = {
     id, email: "owner@example.test", name: null, disabled: false, disabled_reason: null,
     disabled_at: null, proxy_disabled: true, proxy_disabled_reason: "VALIDATION_REQUIRED",
@@ -433,6 +442,12 @@ test("5.0.4 probe, clear and health errors stay scoped and redact bodies", async
         probes++;
         assert.equal(opts?.method, "POST");
         assert.deepEqual(JSON.parse(String(opts?.body)), { model: "gemini-3.8-flash-low", targetAccountId: id });
+        if (mode === "uberproxy_html") {
+          return Response.json({ success: false, account_id: id, status: 403, error: uberProxyHtml });
+        }
+        if (mode === "structured_ban") {
+          return Response.json({ success: false, account_id: id, status: 403, error: structuredBan });
+        }
         return Response.json({
           success: false, account_id: mode === "wrong_account" ? "another" : id, status: 403,
           error: JSON.stringify({ error: { details: [{ reason: "VALIDATION_REQUIRED", metadata: { validation_url: url } }] } }),
@@ -451,6 +466,9 @@ test("5.0.4 probe, clear and health errors stay scoped and redact bodies", async
       if (mode === "rate_403") return Response.json({error:"RESOURCE_EXHAUSTED"},{status:403});
       if (mode === "oversize") return new Response("x".repeat(8192) + " VALIDATION_REQUIRED " + url,{status:403});
       if (mode === "negative_ban") return Response.json({ error: "Forbidden", banned:false },{status:403});
+      if (mode === "uberproxy_html") return new Response(uberProxyHtml,{status:403});
+      if (mode === "structured_ban") return new Response(structuredBan,{status:403});
+      if (mode === "html_500") return new Response("<html><body>VALIDATION_REQUIRED</body></html>",{status:500});
       return Response.json({ error: "invalid_grant owner@example.test opaque-example-value" }, {status:401});
     },
     spawnProcess() { throw new Error("test fixture must not spawn"); },
@@ -484,11 +502,32 @@ test("5.0.4 probe, clear and health errors stay scoped and redact bodies", async
     mode = "rate_403";
     await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
       e.httpStatus === 403 && e.temporary && e.failureKind === "RATE_LIMITED" && e.unavailability === undefined);
+    // Contract fix (P1-A): a truncated non-structured 403 body is an observation failure,
+    // never an account lock — the old "restricted" expectation fossilized the misdiagnosis.
     mode = "oversize";
     await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
-      e.unavailability?.kind === "restricted" && e.unavailability.actionUrl === undefined);
+      e.code === "UNAVAILABLE" && e.httpStatus === 403 && e.temporary && e.unavailability === undefined);
+    // Contract fix (P1-A): a bare 403 with a generic JSON error ("Forbidden", banned:false)
+    // carries no account-level evidence and must not lock the account.
     mode = "negative_ban";
-    await assert.rejects(backend.fetchQuota(id), (e: BackendError) => e.unavailability?.kind === "restricted");
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.code === "UNAVAILABLE" && e.httpStatus === 403 && e.temporary && e.unavailability === undefined);
+    // Regression (P1-A): the enterprise UberProxy 403 HTML page is a temporary observation
+    // failure on both the quota read path and the diagnostic probe path.
+    mode = "uberproxy_html";
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.code === "UNAVAILABLE" && e.httpStatus === 403 && e.temporary && e.unavailability === undefined);
+    await assert.rejects(backend.probeAccount(id), (e: BackendError) =>
+      e.code === "UNAVAILABLE" && e.httpStatus === 403 && e.temporary && e.unavailability === undefined);
+    // Positive control (P1-A): structured account-level 403 evidence still locks.
+    mode = "structured_ban";
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.code === "AUTHENTICATION" && e.httpStatus === 403 && e.unavailability?.kind === "banned");
+    assert.equal((await backend.probeAccount(id))?.kind, "banned");
+    // 5xx never locks, even when the body text mentions lock words.
+    mode = "html_500";
+    await assert.rejects(backend.fetchQuota(id), (e: BackendError) =>
+      e.code === "UNAVAILABLE" && e.httpStatus === 500 && e.temporary && e.unavailability === undefined);
     mode = "wrong_account";
     await assert.rejects(backend.probeAccount(id), (e: BackendError) => e.code === "INVALID_RESPONSE");
   } finally {
@@ -548,6 +587,41 @@ test("probe sandbox lockdown, 5xx and timeouts never attach an account lock; onl
     assert.equal(await backend.probeAccount(id), undefined);
   } finally {
     await backend.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a crashed managed-server child is respawned on the next request (P2-F blind spot)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-mb-respawn-"));
+  const preferredPort = await pickLoopbackPort();
+  const { adminPassword } = await seedManagedDeployment(dir, preferredPort);
+  const spawnedPorts: number[] = [];
+  const children: Array<{ kill: () => boolean }> = [];
+  const fake = createFakeSpawn({
+    expectedToken: adminPassword,
+    accounts: [{ id: "acct-respawn", email: "respawn@example.test" }],
+    onSpawnPort: (p) => spawnedPorts.push(p),
+  });
+  const spawnProcess = ((cmd: string, args: readonly string[]) => {
+    const child = (fake.spawnProcess as unknown as (c: string, a: readonly string[]) => { kill: () => boolean })(cmd, args);
+    children.push(child);
+    return child;
+  }) as unknown as NonNullable<ConstructorParameters<typeof ManagedBackend>[1]>["spawnProcess"];
+  const backend = new ManagedBackend(dir, { autoProvision: false, spawnProcess });
+  try {
+    const first = await backend.listAccounts();
+    assert.equal(first[0]?.id, "acct-respawn");
+    assert.deepEqual(spawnedPorts, [preferredPort]);
+    // Simulate a crash: the child exits and releases the port. The existing close handler
+    // must clear the cached config so the next request starts a fresh child (no manual reload).
+    children[0]!.kill();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const second = await backend.listAccounts();
+    assert.equal(second[0]?.id, "acct-respawn");
+    assert.deepEqual(spawnedPorts, [preferredPort, preferredPort], "the next request respawns the child");
+  } finally {
+    await backend.dispose();
+    await fake.cleanup();
     await rm(dir, { recursive: true, force: true });
   }
 });
