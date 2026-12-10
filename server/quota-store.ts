@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Account, QuotaMonitorView, QuotaRefreshView, RefreshReadingView } from "../shared/contracts.ts";
 import { awaitWithAbort } from "./await-with-abort.ts";
-import { HostHealth, type HostHealthView } from "./host-health.ts";
+import { HostHealth, type HostHealthTransition, type HostHealthView } from "./host-health.ts";
 import { backendAccountUnavailability, BackendError, type BackendAccount, type BackendQuota } from "./managed-backend.ts";
 
 export type CanonicalGroupId = "gemini" | "claude-gpt" | string;
@@ -230,6 +230,7 @@ export class QuotaStore {
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #onProgress?: () => void;
   readonly #onRead?: (event: QuotaReadEvent) => void;
+  readonly #onHostHealthChange?: (event: HostHealthTransition) => void;
   readonly #refreshBudgetMs: number;
   #accounts: BackendAccount[] = [];
   #liveQuotas = new Map<string, NormalizedAccountQuota>();
@@ -253,6 +254,8 @@ export class QuotaStore {
       sleep?: (ms: number) => Promise<void>;
       onProgress?: () => void;
       onRead?: (event: QuotaReadEvent) => void;
+      /** Called once per host-level state transition (entering / leaving host-degraded). */
+      onHostHealthChange?: (event: HostHealthTransition) => void;
       refreshBudgetMs?: number;
     } = {},
   ) {
@@ -261,8 +264,9 @@ export class QuotaStore {
     this.#sleep = options.sleep ?? sleep;
     this.#onProgress = options.onProgress;
     this.#onRead = options.onRead;
+    this.#onHostHealthChange = options.onHostHealthChange;
     this.#refreshBudgetMs = options.refreshBudgetMs ?? REFRESH_BUDGET_MS;
-    this.#hostHealth = new HostHealth(this.#now);
+    this.#hostHealth = new HostHealth(this.#now, this.#onHostHealthChange);
   }
 
   accounts(): readonly BackendAccount[] {

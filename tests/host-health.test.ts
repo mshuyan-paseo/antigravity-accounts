@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { HOST_DEGRADED_CYCLES, HostHealth } from "../server/host-health.ts";
+import { HOST_DEGRADED_CYCLES, HostHealth, hostHealthLogLine, type HostHealthTransition } from "../server/host-health.ts";
 import { BackendError, type BackendAccount, type BackendQuota } from "../server/managed-backend.ts";
 import { QuotaStore } from "../server/quota-store.ts";
 
@@ -49,6 +49,48 @@ test("a success inside a cycle recovers the host immediately", () => {
   assert.equal(health.degraded, true);
   health.recordCycle({ participants: 3, temporary: 2, successes: 1 });
   assert.equal(health.degraded, false);
+});
+
+test("P2-2: entering and leaving host-degraded are reported exactly once per transition", () => {
+  const events: HostHealthTransition[] = [];
+  let now = 1_000_000;
+  const health = new HostHealth(() => now, (event) => events.push(event));
+  const allTemporary = { participants: 3, temporary: 3, successes: 0 };
+  health.recordCycle(allTemporary);
+  health.recordCycle(allTemporary);
+  assert.equal(events.length, 0, "nothing is reported before the host is degraded");
+  now += 60_000;
+  health.recordCycle(allTemporary);
+  assert.deepEqual(events, [{ transition: "enter-degraded", reason: "ALL_ACCOUNTS_TEMPORARY", at: now, consecutiveTemporaryCycles: 3 }]);
+  // Still degraded: further temporary or inconclusive cycles are not transitions.
+  now += 60_000;
+  health.recordCycle(allTemporary);
+  health.recordCycle({ participants: 0, temporary: 0, successes: 0 });
+  health.recordCycle({ participants: 2, temporary: 1, successes: 0 });
+  assert.equal(events.length, 1, "an unchanged state is not reported again");
+  now += 1_000;
+  health.recordSuccess();
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1], { transition: "exit-degraded", reason: "READ_SUCCEEDED", at: now, consecutiveTemporaryCycles: 0 });
+  // Healthy again: successes and streak resets are not transitions.
+  health.recordSuccess();
+  health.recordCycle({ participants: 0, temporary: 0, successes: 0 });
+  health.recordCycle(allTemporary);
+  assert.equal(events.length, 2);
+  // A second degradation is a new transition.
+  now += 5_000;
+  health.recordCycle(allTemporary);
+  health.recordCycle(allTemporary);
+  assert.equal(events.length, 3);
+  assert.equal(events[2]!.transition, "enter-degraded");
+  assert.equal(events[2]!.at, now);
+});
+
+test("P2-2: the daemon log line for a transition is structured and carries no account data", () => {
+  const line = hostHealthLogLine({ transition: "enter-degraded", reason: "ALL_ACCOUNTS_TEMPORARY", at: 1_000_000, consecutiveTemporaryCycles: 3 });
+  assert.equal(line, '[antigravity-accounts] host-health {"transition":"enter-degraded","reason":"ALL_ACCOUNTS_TEMPORARY","at":1000000,"consecutiveTemporaryCycles":3}');
+  const exit = hostHealthLogLine({ transition: "exit-degraded", reason: "READ_SUCCEEDED", at: 1_000_001, consecutiveTemporaryCycles: 0 });
+  assert.match(exit, /"transition":"exit-degraded"/);
 });
 
 const quota: BackendQuota = {
@@ -148,6 +190,45 @@ test("P1-B: manual refresh keeps full fan-out while degraded (explicit user diag
   await h.store.refreshAll("manual");
   assert.equal(h.calls.length, 4, "manual rounds read all accounts (initial + recovery pass)");
   assert.equal(h.store.hostHealth().degraded, true);
+});
+
+test("P2-2: QuotaStore reports host-degraded transitions through real refresh cycles, once each", async () => {
+  let failing = true;
+  const events: HostHealthTransition[] = [];
+  let now = 1_000_000;
+  const store = new QuotaStore({
+    async listAccounts() { return accounts(["a", "b"]); },
+    async fetchQuota(id) {
+      if (failing) throw new BackendError("UNAVAILABLE", { httpStatus: 500, temporary: true });
+      return quota;
+    },
+  }, { now: () => now, sleep: async () => {}, onHostHealthChange: (event) => events.push(event) });
+  // syncAccounts/refreshAll run on the real store: three all-failing scheduled cycles degrade the host.
+  await store.syncAccounts();
+  for (let cycle = 0; cycle < 3; cycle++) {
+    await store.refreshAll("scheduled");
+    now += 60_001 * (cycle + 1);
+  }
+  assert.equal(store.hostHealth().degraded, true);
+  assert.equal(events.length, 1, "entering host-degraded is reported once");
+  assert.equal(events[0]!.transition, "enter-degraded");
+  assert.equal(events[0]!.reason, "ALL_ACCOUNTS_TEMPORARY");
+  // A further degraded cycle and a failing manual refresh change nothing and report nothing.
+  now += 240_001;
+  await store.refreshAll("scheduled");
+  await store.refreshAll("manual");
+  assert.equal(events.length, 1);
+  // A successful read recovers the host: exactly one exit transition.
+  failing = false;
+  await store.fetchAccountQuota("b", 5_000, { retries: 0 });
+  assert.equal(store.hostHealth().degraded, false);
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1], { transition: "exit-degraded", reason: "READ_SUCCEEDED", at: now, consecutiveTemporaryCycles: 0 });
+  // Healthy cycles stay silent, and the report never carries account identifiers.
+  await store.refreshAll("scheduled");
+  assert.equal(events.length, 2);
+  const report = JSON.stringify(events);
+  assert.doesNotMatch(report, /example\.test|email#|"a"|"b"/);
 });
 
 test("P1-B: backoff-skipped accounts keep counting as temporary participants", async () => {

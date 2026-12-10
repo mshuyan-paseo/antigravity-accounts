@@ -7,6 +7,7 @@ import {
 } from "./server/election.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
 import { maskEmails, readErrorLogTail } from "./server/error-log.ts";
+import { hostHealthLogLine } from "./server/host-health.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
 import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
@@ -190,6 +191,8 @@ export default function contribute(server: PluginServerContext) {
     onRead: (event) => {
       if (shouldLogQuotaRead(event)) console.warn("[antigravity-accounts] quota " + JSON.stringify(event));
     },
+    // One daemon log line when the host enters / leaves host-degraded (state change only).
+    onHostHealthChange: (event) => console.warn(hostHealthLogLine(event)),
   });
   const stateStore = new StateStore(dataDir);
   const epoch = randomUUID();
