@@ -8,8 +8,20 @@ import { PaseoLocalClient, type HostApi } from "../server/paseo-client.ts";
 
 const DATA_DIR_SUFFIX = join("plugin-data", "antigravity-accounts");
 
+// Windows-shaped fixture for the explicit `platform: "win32"` branch assertions below;
+// these pure-function tests pass the platform explicitly and run on any host.
 function bridgeCommand(dataDir: string, bridgePath: string, tail: string[] = ["C:/agy/agy.exe", "acp", "--disable-telemetry"]): string[] {
   return ["C:/node/node.exe", bridgePath, dataDir, ...tail];
+}
+
+// Host-platform fixture for the end-to-end cleanup tests: cleanupLegacyOverrides defaults to
+// process.platform, so the embedded node/agy paths must be valid on the CURRENT platform to
+// exercise its real branch (Windows agy.exe vs Linux agy) instead of a hardcoded Windows shape.
+const HOST_IS_WIN = process.platform === "win32";
+const HOST_NODE = HOST_IS_WIN ? "C:/node/node.exe" : "/usr/bin/node";
+const HOST_AGY = HOST_IS_WIN ? "C:/agy/agy.exe" : "/usr/bin/agy";
+function hostBridgeCommand(dataDir: string, bridgePath: string, tail: string[] = [HOST_AGY, "acp", "--disable-telemetry"]): string[] {
+  return [HOST_NODE, bridgePath, dataDir, ...tail];
 }
 
 async function fakeHome(prefix: string) {
@@ -100,10 +112,10 @@ test("findLegacyOverrideProviders scans every provider by shape without naming a
 test("cleanup restores the original agy command, backs up the file first, and verifies the result", async () => {
   const { home, client, restore } = await fakeHome("legacy-clean-");
   try {
-    const tail = ["C:/agy/agy.exe", "acp", "--disable-telemetry"];
+    const tail = [HOST_AGY, "acp", "--disable-telemetry"];
     const providers = {
-      antigravity: { command: bridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs"), tail), enabled: false },
-      "forms-executor": { command: bridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs"), tail), enabled: true },
+      antigravity: { command: hostBridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs"), tail), enabled: false },
+      "forms-executor": { command: hostBridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs"), tail), enabled: true },
     };
     await writeConfig(home, providers);
     const original = await readFile(join(home, "config.json"), "utf8");
@@ -137,7 +149,7 @@ test("cleanup restores the original agy command, backs up the file first, and ve
 test("cleanup never touches user-customized commands", async () => {
   const { home, client, restore } = await fakeHome("legacy-custom-");
   try {
-    const custom = ["C:/my/wrapper.exe", "acp", "--flag"];
+    const custom = HOST_IS_WIN ? ["C:/my/wrapper.exe", "acp", "--flag"] : ["/opt/my/wrapper", "acp", "--flag"];
     await writeConfig(home, { antigravity: { command: custom } });
     const before = await readFile(join(home, "config.json"), "utf8");
     const { api, calls } = fakeApi(home);
@@ -154,8 +166,8 @@ test("cleanup never touches user-customized commands", async () => {
 test("cleanup falls back to the persisted file when the config RPC is unavailable", async () => {
   const { home, client, restore } = await fakeHome("legacy-fallback-");
   try {
-    const tail = ["C:/agy/agy.exe", "acp"];
-    await writeConfig(home, { antigravity: { command: bridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs"), tail) } });
+    const tail = [HOST_AGY, "acp"];
+    await writeConfig(home, { antigravity: { command: hostBridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs"), tail) } });
     const { api, calls } = fakeApi(home, { failGet: true });
     const result = await cleanupLegacyOverrides(client, { api });
     assert.equal(result.clean, true);
@@ -187,7 +199,7 @@ test("missing or corrupt config never crashes and leaves wrap disabled", async (
 test("a rejected patch keeps the override effective and reports not-clean", async () => {
   const { home, client, restore } = await fakeHome("legacy-patchfail-");
   try {
-    await writeConfig(home, { antigravity: { command: bridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs")) } });
+    await writeConfig(home, { antigravity: { command: hostBridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs")) } });
     const before = await readFile(join(home, "config.json"), "utf8");
     const { api } = fakeApi(home, { failPatch: true });
     const result = await cleanupLegacyOverrides(client, { api });
@@ -209,7 +221,7 @@ test("without an API the loopback client is used; an unreachable daemon fails cl
       async connect(): Promise<never> { throw new Error("daemon unreachable"); }
     }
     const unreachable = new UnreachableClient();
-    await writeConfig(home, { antigravity: { command: bridgeCommand(unreachable.dataDir, join(unreachable.dataDir, "runtime", "agy-bridge.mjs")) } });
+    await writeConfig(home, { antigravity: { command: hostBridgeCommand(unreachable.dataDir, join(unreachable.dataDir, "runtime", "agy-bridge.mjs")) } });
     // Detection falls back to the persisted file; the patch cannot connect and must fail closed.
     const result = await cleanupLegacyOverrides(unreachable, {});
     assert.equal(result.clean, false);
