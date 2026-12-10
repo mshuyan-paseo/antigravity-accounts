@@ -46,9 +46,43 @@ export interface ErrorLogTail {
 }
 
 /**
- * Read at most the last `maxBytes` bytes of `<dataDir>/logs/error.log`, keep the last
- * `maxLines` non-empty lines, sanitize each and cap its length. A missing or unreadable
- * file yields `{ present: false, lines: [] }` (the panel shows “无”).
+ * Shape of a record written by the managed server's own logger, e.g.
+ * `2026-12-10T16:28:36.866584900+08:00 ERROR antigravity_tools_lib::...: message`.
+ * These records carry the error summary, the status code and the time.
+ */
+const LOG_RECORD_SHAPE =
+  /^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?(?:\d{2})?)?\]?\s+\[?(?:TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\b/i;
+
+export function isLogRecordLine(line: string): boolean {
+  return LOG_RECORD_SHAPE.test(line);
+}
+
+/**
+ * Choose at most `maxLines` lines worth showing out of the non-empty lines of the tail window.
+ *
+ * The managed server writes an upstream rejection page into error.log as a whole multi-line
+ * HTML/JS document. Most of its lines carry no tag at all (indented script, bare braces), so
+ * a plain "last N lines" window fills with page fragments and pushes out the logger records
+ * that explain the failure. Logger records are therefore kept first; whatever slots remain go
+ * to the most recent other lines (stack traces, page fragments). File order is preserved and
+ * every chosen line is sanitized by the caller like before.
+ */
+export function selectErrorLogLines(lines: readonly string[], maxLines: number): string[] {
+  if (lines.length <= maxLines) return lines.slice();
+  const recordIndexes: number[] = [];
+  lines.forEach((line, index) => {
+    if (isLogRecordLine(line)) recordIndexes.push(index);
+  });
+  const keep = new Set<number>(recordIndexes.slice(-maxLines));
+  for (let index = lines.length - 1; index >= 0 && keep.size < maxLines; index--) keep.add(index);
+  return lines.filter((_, index) => keep.has(index));
+}
+
+/**
+ * Read at most the last `maxBytes` bytes of `<dataDir>/logs/error.log`, keep at most
+ * `maxLines` non-empty lines (logger records first, see selectErrorLogLines), sanitize each
+ * and cap its length. A missing or unreadable file yields `{ present: false, lines: [] }`
+ * (the panel shows “无”).
  */
 export async function readErrorLogTail(
   dataDir: string,
@@ -71,7 +105,7 @@ export async function readErrorLogTail(
     let lines = buf.subarray(0, bytesRead).toString("utf8").split(/\r?\n/);
     // A tail window that starts mid-file begins with a partial line: drop it.
     if (start > 0 && lines.length > 1) lines = lines.slice(1);
-    lines = lines.filter((line) => line.trim() !== "").slice(-maxLines);
+    lines = selectErrorLogLines(lines.filter((line) => line.trim() !== ""), maxLines);
     return {
       present: true,
       lines: lines.map((line) => {

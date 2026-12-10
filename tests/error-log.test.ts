@@ -112,6 +112,113 @@ test("readErrorLogTail: oversized files are read bounded to the tail window", as
   }
 });
 
+// Real shape (managed server 5.0.4 `data/logs/error.log`, company-pc 2026-12-10, sanitized):
+// Rust env_logger lines (timestamp + level + module), then a multi-line upstream rejection page
+// whose lines are indented JavaScript, bare punctuation and markup, then more logger lines.
+// Most page lines carry no HTML tag at all, so "skip tag lines" alone cannot recover the tail.
+const loggerLine = (n: number) =>
+  `2026-12-10T16:28:${String(n % 60).padStart(2, "0")}.866584900+08:00 ` +
+  `ERROR antigravity_tools_lib::modules::logger: loadCodeAssist network error owner${n}@example.test status=403 seq=${n} client error (Connect)`;
+
+const REJECTION_PAGE = [
+  "<!DOCTYPE html>",
+  "<html lang=en>",
+  "  <head>",
+  '<title>ÜberProxy: Error 403</title>',
+  "  </head>",
+  "  <body>",
+  '    <div id="clipboard-tooltip">',
+  '      <span class="check-mark">&#10004;</span>',
+  "      Debugging text copied to clipboard",
+  "    </div>",
+  "    <script>",
+  "    (function init() {",
+  "      let copyTextButton = document.getElementById('copy-text');",
+  "      if (navigator.clipboard ||",
+  "          (document.queryCommandSupported &&",
+  "           document.queryCommandSupported('copy'))) {",
+  "        copyTextButton.style.display = 'block';",
+  "      }",
+  "      let columbo403 = document.getElementById('columbo403-link');",
+  "      if (!columbo403) {",
+  "        return;",
+  "      }",
+  "      let fixThisContainer = document.getElementById('fix-this-container');",
+  "      fixThisContainer.hidden = false;",
+  "      function fallbackCopyText(text) {",
+  "        const textarea = document.createElement('textarea');",
+  "        try {",
+  "          copied = document.execCommand('copy');",
+  "        } catch (err) {",
+  "          copied = false;",
+  "        }",
+  "      }",
+  '      <a href="https://columbo403.corp.example/up403?acl_name=uberproxy&srcip=203.0.113.7">details</a>',
+  "    </script>",
+  "  </body>",
+  "</html>",
+];
+
+test("P2-1: a multi-line HTML/JS page never crowds logger lines out of the tail", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-errlog-page-"));
+  try {
+    await mkdir(join(dir, "logs"), { recursive: true });
+    // 30 logger lines, the 40-line page, then 6 logger lines: the old reader returned the last
+    // 20 non-empty lines, i.e. 14 page fragments and only 6 logger lines.
+    const content = [
+      ...Array.from({ length: 30 }, (_, i) => loggerLine(i)),
+      ...REJECTION_PAGE,
+      ...Array.from({ length: 6 }, (_, i) => loggerLine(100 + i)),
+    ].join("\n") + "\n";
+    await writeFile(join(dir, "logs", "error.log"), content);
+    const tail = await readErrorLogTail(dir);
+    assert.equal(tail.present, true);
+    assert.equal(tail.lines.length, ERROR_LOG_TAIL_MAX_LINES);
+    const loggerShaped = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\+08:00 ERROR /;
+    for (const line of tail.lines) assert.match(line, loggerShaped, "non-logger line leaked into a full tail: " + line);
+    // The most recent logger lines win: the 6 after the page plus the last 14 before it.
+    assert.match(tail.lines.at(-1)!, /seq=105 /);
+    assert.match(tail.lines[0]!, /seq=16 /);
+    assert.doesNotMatch(tail.lines.join("\n"), /navigator\.clipboard|<\/script>|example\.test/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("P2-1: spare slots keep the most recent non-logger lines in file order, still sanitized and bounded", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-errlog-mixed-"));
+  try {
+    await mkdir(join(dir, "logs"), { recursive: true });
+    const page = REJECTION_PAGE.slice(0, 5).concat([
+      '<a href="https://columbo403.corp.example/up403?acl_name=uberproxy&srcip=203.0.113.7">details</a>',
+    ]);
+    await writeFile(join(dir, "logs", "error.log"),
+      [loggerLine(1), loggerLine(2), loggerLine(3), ...page].join("\n") + "\n");
+    const tail = await readErrorLogTail(dir);
+    assert.equal(tail.lines.length, 3 + page.length, "nothing is dropped while slots are free");
+    assert.match(tail.lines[0]!, /seq=1 /);
+    assert.match(tail.lines[2]!, /seq=3 /);
+    assert.match(tail.lines.at(-1)!, /acl_name=uberproxy&srcip=\[ip-redacted\]/, "file order is preserved");
+    // Every line, logger-shaped or not, is sanitized before it can leave the reader.
+    const joined = tail.lines.join("\n");
+    assert.doesNotMatch(joined, /203\.0\.113\.7|example\.test/);
+    assert.match(joined, /\[email-redacted\]/);
+
+    // A page larger than the whole read window pushes older logger lines out of the 64KB tail:
+    // the read stays bounded and only the logger lines inside the window are returned.
+    const hugePage = Array.from({ length: 1500 }, (_, i) => `      document.getElementById('row-${i}').style.display = 'none';`);
+    await writeFile(join(dir, "logs", "error.log"),
+      [...Array.from({ length: 30 }, (_, i) => loggerLine(i)), ...hugePage, loggerLine(200), loggerLine(201)].join("\n") + "\n");
+    const bounded = await readErrorLogTail(dir);
+    assert.equal(bounded.lines.length, ERROR_LOG_TAIL_MAX_LINES);
+    const loggerLines = bounded.lines.filter((line) => /^\d{4}-/.test(line));
+    assert.equal(loggerLines.length, 2, "logger lines outside the 64KB window are never read");
+    assert.match(loggerLines.at(-1)!, /seq=201 /);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("readErrorLogTail: long lines are capped", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ag-errlog-long-"));
   try {
