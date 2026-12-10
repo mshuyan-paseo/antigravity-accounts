@@ -1,7 +1,7 @@
 {
   "id": "antigravity-accounts",
   "name": "Antigravity 账号中心",
-  "description": "v0.2.3 · 基于内置 antigravity 执行器管理多账号、额度与授权，自动切号并续接相关会话。",
+  "description": "v0.2.4 · 基于内置 antigravity 执行器管理多账号、额度与授权，自动切号并续接相关会话。",
   "requirements": {
     "paseo": ">=0.20.3"
   },
