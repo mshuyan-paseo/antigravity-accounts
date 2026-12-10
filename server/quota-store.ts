@@ -1,4 +1,4 @@
-import { makeUnavailable, type AccountUnavailability } from "../shared/account-health.ts";
+import { makeUnavailable, type AccountUnavailability, type ReadFailureKind } from "../shared/account-health.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Account, QuotaMonitorView, QuotaRefreshView, RefreshReadingView } from "../shared/contracts.ts";
@@ -57,17 +57,21 @@ const LOW_THRESHOLD = 0.10;
 const EXHAUSTED_THRESHOLD = 0;
 const SCHEDULED_BACKOFF_BASE_MS = 60_000;
 const SCHEDULED_BACKOFF_CAP_MS = 60 * 60_000;
+const ACTIVE_READ_RETRY_BASE_MS = 15_000;
+const ACTIVE_READ_RETRY_CAP_MS = 2 * 60_000;
 
 /**
  * Failures that make a scheduled (background) re-read pointless for a while: upstream 5xx /
- * transport UNAVAILABLE, empty quota groups, rate limits and timeouts. Account health locks
+ * transport UNAVAILABLE, empty quota groups, rate limits and timeouts. Real account health locks
  * (needs-auth / banned / validation / restricted) are NOT backoff — they are handled by the
- * unavailability state and must stay visible to manual recheck immediately.
+ * unavailability state and must stay visible to manual recheck immediately. Read-failure kinds
+ * are classified BEFORE the unavailability guard so the production EMPTY_QUOTA shape (which may
+ * carry diagnostic context) can never fall through into a dead branch.
  */
 export function isScheduledBackoffFailure(error: unknown): boolean {
   if (!(error instanceof BackendError)) return false;
-  if (error.unavailability) return false;
   if (error.failureKind === "EMPTY_QUOTA" || error.failureKind === "RATE_LIMITED") return true;
+  if (error.unavailability) return false;
   if (error.httpStatus === 429) return true;
   if (error.code === "UNAVAILABLE") return error.httpStatus === undefined || error.httpStatus >= 500;
   return error.code === "TIMEOUT";
@@ -75,6 +79,26 @@ export function isScheduledBackoffFailure(error: unknown): boolean {
 
 export function scheduledBackoffDelayMs(streak: number): number {
   return Math.min(SCHEDULED_BACKOFF_CAP_MS, SCHEDULED_BACKOFF_BASE_MS * (2 ** Math.max(0, streak - 1)));
+}
+
+/** Bounded active-account read retry: 15s doubling to a 2min cap (replaces the old 30s→30min). */
+export function activeReadRetryDelayMs(streak: number): number {
+  return Math.min(ACTIVE_READ_RETRY_CAP_MS, ACTIVE_READ_RETRY_BASE_MS * (2 ** Math.max(0, streak - 1)));
+}
+
+export interface AccountReadFailure {
+  kind: ReadFailureKind;
+  at: number;
+  streak: number;
+  nextRetryAt: number;
+}
+
+function readFailureKindOf(error: BackendError): ReadFailureKind {
+  if (error.failureKind === "EMPTY_QUOTA") return "empty-quota";
+  if (error.failureKind === "RATE_LIMITED" || error.httpStatus === 429) return "rate-limited";
+  if (error.code === "TIMEOUT") return "timeout";
+  if (error.code === "UNAVAILABLE" || error.code === "BUSY" || error.temporary) return "temporary-network";
+  return "read-failed";
 }
 
 function hasQuotaReadings(quota: NormalizedAccountQuota | undefined): boolean {
@@ -207,6 +231,7 @@ export class QuotaStore {
   #accounts: BackendAccount[] = [];
   #liveQuotas = new Map<string, NormalizedAccountQuota>();
   #observedHealth = new Map<string, AccountUnavailability>();
+  #readFailures = new Map<string, AccountReadFailure>();
   #lastProbeAt = new Map<string, number>();
   #scheduledBackoff = new Map<string, { streak: number; nextAllowedAt: number }>();
   #inFlight = new Map<string, Promise<NormalizedAccountQuota>>();
@@ -268,29 +293,47 @@ export class QuotaStore {
     const live = this.#liveQuotas.get(accountId);
     if (live) return live;
     const stored = this.getAccount(accountId)?.quota;
-    return stored ? normalizeQuota(stored, this.#now()) : undefined;
+    // Fallback 0 (not now): a stored snapshot with unknown observation time stays stale/unknown
+    // for every freshness consumer instead of masquerading as a fresh reading.
+    return stored ? normalizeQuota(stored, 0) : undefined;
   }
 
+  /** Real account locks only; transient read failures never appear here. */
   getUnavailability(accountId: string): AccountUnavailability | undefined {
     const backend = backendAccountUnavailability(this.getAccount(accountId));
     const observed = this.#observedHealth.get(accountId);
     if (backend?.kind === observed?.kind && backend && observed) {
       return { ...observed, ...backend };
     }
-    return backend?.kind === "restricted" && observed && observed.kind !== "empty-quota"
-      ? observed : backend ?? observed;
+    return backend?.kind === "restricted" && observed ? observed : backend ?? observed;
+  }
+
+  /** Transient quota-read failure state (auto-retried; does not gate monitoring or election). */
+  readFailure(accountId: string): AccountReadFailure | undefined {
+    return this.#readFailures.get(accountId);
   }
 
   #rememberHealth(accountId: string, next: AccountUnavailability): void {
     const old = this.#observedHealth.get(accountId);
-    if (old && ["validation-required", "needs-auth", "banned"].includes(old.kind) &&
-        (next.kind === "empty-quota" || next.kind === "restricted")) return;
+    if (old && ["validation-required", "needs-auth", "banned"].includes(old.kind) && next.kind === "restricted") return;
     this.#observedHealth.set(accountId, old?.kind === next.kind ? { ...old, ...next } : next);
+  }
+
+  #recordReadFailure(accountId: string, error: BackendError): void {
+    const streak = (this.#readFailures.get(accountId)?.streak ?? 0) + 1;
+    const at = this.#now();
+    this.#readFailures.set(accountId, {
+      kind: readFailureKindOf(error),
+      at,
+      streak,
+      nextRetryAt: at + activeReadRetryDelayMs(streak),
+    });
   }
 
   invalidateAccount(accountId: string): void {
     this.#liveQuotas.delete(accountId);
     this.#observedHealth.delete(accountId);
+    this.#readFailures.delete(accountId);
     this.#lastProbeAt.delete(accountId);
     this.#scheduledBackoff.delete(accountId);
   }
@@ -326,9 +369,11 @@ export class QuotaStore {
       }
       for (const acct of list) {
         if (!acct.quota || backendAccountUnavailability(acct)) continue;
-        const parsed = normalizeQuota(acct.quota, this.#now());
+        // H1 guard: stored snapshots without last_updated/observed_at must NOT be laundered into
+        // "now" (fallback 0 keeps them verifiably stale) and must never overwrite a newer live read.
+        const parsed = normalizeQuota(acct.quota, 0);
         const prev = this.#liveQuotas.get(acct.id);
-        if (hasQuotaReadings(parsed) && (!prev || parsed.fetchedAt > prev.fetchedAt)) {
+        if (hasQuotaReadings(parsed) && parsed.fetchedAt > 0 && (!prev || parsed.fetchedAt > prev.fetchedAt)) {
           this.#liveQuotas.set(acct.id, parsed);
         }
       }
@@ -397,8 +442,10 @@ export class QuotaStore {
             throw new BackendError("INVALID_RESPONSE", { unavailability: health });
           }
           if (!hasQuotaReadings(normalized)) {
+            // Read failure, NOT an account lock: no unavailability is attached, so monitoring,
+            // notice confirmation and election keep running for this account.
             throw new BackendError("INVALID_RESPONSE", { temporary: true, detail: "empty quota groups",
-              failureKind: "EMPTY_QUOTA", unavailability: makeUnavailable("empty-quota") });
+              failureKind: "EMPTY_QUOTA" });
           }
           const currentLock = backendAccountUnavailability(this.getAccount(accountId));
           if (currentLock) throw new BackendError("INVALID_RESPONSE", { unavailability: currentLock });
@@ -425,13 +472,18 @@ export class QuotaStore {
           if (error instanceof BackendError && error.unavailability) this.#rememberHealth(accountId, error.unavailability);
           const retryable = error instanceof BackendError && !error.unavailability &&
             (error.code === "TIMEOUT" || error.code === "BUSY" || error.temporary);
-          if (!retryable || attempt >= maxRetries) throw error;
+          if (!retryable || attempt >= maxRetries) {
+            // One read-failure record per failed call (not per internal retry attempt).
+            if (error instanceof BackendError && !error.unavailability) this.#recordReadFailure(accountId, error);
+            throw error;
+          }
           const delayMs = delays[Math.min(attempt, delays.length - 1)] ?? 1_500;
           attempt++;
           await this.#sleep(delayMs);
         }
       }
       this.#liveQuotas.set(accountId, normalized);
+      this.#readFailures.delete(accountId);
       if (!options.deferHealthConfirmation) {
         this.#observedHealth.delete(accountId);
         this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
@@ -536,7 +588,8 @@ export class QuotaStore {
 
     const mapFailureReason = (error: unknown): RefreshReadingView["reason"] => {
       const e = error instanceof BackendError ? error : undefined;
-      return e?.unavailability?.kind ?? (e?.httpStatus === 429 || e?.failureKind === "RATE_LIMITED" ? "rate-limited" : e?.code === "TIMEOUT" ? "timeout" :
+      return e?.unavailability?.kind ?? (e?.failureKind === "EMPTY_QUOTA" ? "empty-quota" :
+        e?.httpStatus === 429 || e?.failureKind === "RATE_LIMITED" ? "rate-limited" : e?.code === "TIMEOUT" ? "timeout" :
         e?.code === "AUTHENTICATION" && !e.httpStatus ? "needs-auth" : e?.temporary ? "temporary-network" : "read-failed");
     };
 
@@ -623,9 +676,13 @@ export class QuotaStore {
             updateRow(index, { status: "waiting" });
           } else {
             if (transient) transientFailures.add(acct.id);
-            const probe = error instanceof BackendError && Boolean(error.unavailability) &&
-              (reason === "empty-quota" || reason === "restricted" || reason === "needs-auth" ||
-                (reason === "validation-required" && !error.unavailability?.actionUrl));
+            // EMPTY_QUOTA is a read failure now; still probe once to discover a hidden real lock,
+            // but the probe outcome alone decides whether any unavailability is recorded.
+            const probe = error instanceof BackendError && (
+              error.failureKind === "EMPTY_QUOTA" ||
+              (Boolean(error.unavailability) &&
+                (reason === "restricted" || reason === "needs-auth" ||
+                  (reason === "validation-required" && !error.unavailability?.actionUrl))));
             diagnose.set(index, { id: acct.id, reason, probe });
             updateRow(index, { status: "failed", reason });
           }
@@ -786,6 +843,7 @@ export class QuotaStore {
     return this.#accounts.map((acct) => {
       const norm = this.getQuota(acct.id);
       const unavailability = this.getUnavailability(acct.id);
+      const readFailure = this.#readFailures.get(acct.id);
       return {
         id: acct.id,
         email: acct.email,
@@ -793,6 +851,7 @@ export class QuotaStore {
         subscriptionTier: norm?.tier ?? acct.quota?.subscriptionTier ?? undefined,
         needsAuth: Boolean(unavailability && ["needs-auth", "validation-required", "banned"].includes(unavailability.kind)),
         ...(unavailability ? { unavailability } : {}),
+        ...(readFailure ? { readFailure } : {}),
         quota: norm && hasQuotaReadings(norm)
           ? {
               fetchedAt: new Date(norm.fetchedAt).toISOString(),

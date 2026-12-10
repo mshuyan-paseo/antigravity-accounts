@@ -1,4 +1,4 @@
-import { accountHealthLabels, accountUnavailabilityKinds, displayedUnavailability, safeGoogleAccountUrl } from "../shared/account-health.ts";
+import { accountHealthLabels, accountUnavailabilityKinds, displayedUnavailability, READ_FAILURE_GUIDANCE, readFailureLabels, safeGoogleAccountUrl } from "../shared/account-health.ts";
 import type { Snapshot } from "../shared/contracts";
 
 type Versioned = { epoch: string; revision: number };
@@ -74,7 +74,22 @@ export function accountHealthPresentation(account?: Snapshot["accounts"][number]
     } : { actionUrl: undefined, openLabel: undefined, copyLabel: undefined }),
     recheckLabel: health.kind === "needs-auth" ? undefined : validation && actionUrl ? "验证后重新检测" : "重新检测",
     authorizeLabel: health.kind === "needs-auth" ? "立即重新授权" :
-      health.kind === "empty-quota" || health.kind === "restricted" ? "重授权" : undefined,
+      health.kind === "restricted" ? "重授权" : undefined,
+  };
+}
+
+/**
+ * Transient read-failure presentation, clearly distinct from real account locks: the account
+ * stays in monitoring/election and the client auto-retries; no "已移出候选" wording here.
+ */
+export function accountReadFailurePresentation(account?: Snapshot["accounts"][number]) {
+  const failure = account?.readFailure;
+  if (!failure || displayedUnavailability(account)) return undefined;
+  return {
+    badge: "读取暂时失败 · 自动重试中",
+    detail: readFailureLabels[failure.kind],
+    guidance: READ_FAILURE_GUIDANCE,
+    nextRetryAt: failure.nextRetryAt,
   };
 }
 
@@ -114,7 +129,6 @@ export function quotaRefreshPresentation(
     return { refreshing: true, progress: [
       updated ? "已更新 " + updated : undefined, failed ? "失败 " + failed : undefined,
       waiting ? "待完成 " + waiting : undefined,
-      report.official?.status === "checking" ? "正在读取当前账号官方额度" : undefined,
     ].filter(Boolean).join(" · ") };
   }
   if (!report) return { refreshing: false };
@@ -162,11 +176,6 @@ export function accountQuotaRefreshPresentation(
     hasPreviousQuota && Number.isFinite(time) ? quota!.fetchedAt : undefined;
   return { status: "failed", message: refreshFailureCopy[reading.reason ?? "read-failed"] ?? refreshFailureCopy["read-failed"]!,
     ...(previousAt ? { previousAt } : {}) };
-}
-
-export function officialQuotaRefreshFailure(report: QuotaRefreshReport | undefined): string | undefined {
-  if (report?.official?.status !== "failed") return undefined;
-  return refreshFailureCopy[report.official.reason ?? "read-failed"];
 }
 
 type Monitor = NonNullable<Snapshot["quotaMonitor"]>;
@@ -329,6 +338,15 @@ function parseAccountWeeklyLabel(label: string): { key: string; label: string } 
   return isWeeklyWindowToken(trimmed) ? { key: "weekly", label: "周额度" } : null;
 }
 
+/** Panel weekly summary samples older than this are excluded (matches the 1h fallback + margin). */
+export const WEEKLY_SUMMARY_MAX_AGE_MS = 90 * 60_000;
+
+function knownTimeMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
 function isValidWeeklySample(
   remaining: number | null,
   resetAt: string | null,
@@ -336,12 +354,13 @@ function isValidWeeklySample(
   now: number,
 ): remaining is number {
   if (remainingPercent(remaining) === null) return false;
+  const fetchedMs = knownTimeMs(fetchedAt);
+  if (fetchedMs === null || now - fetchedMs > WEEKLY_SUMMARY_MAX_AGE_MS) return false;
   if (!resetAt || !resetAt.trim()) return true;
   const resetMs = Date.parse(resetAt);
   if (!Number.isFinite(resetMs)) return false;
   if (resetMs <= 0 || resetMs > now) return true;
-  const fetchedMs = Date.parse(fetchedAt ?? "");
-  return Number.isFinite(fetchedMs) && fetchedMs >= resetMs;
+  return fetchedMs >= resetMs;
 }
 
 function normalizeTierLabel(tier?: string): string | undefined {
@@ -644,6 +663,8 @@ export function extractSafeControlError(error: unknown, isAuthorizationCompletio
 }
 
 const WEEKLY_BADGE_ALERT_THRESHOLD = 1;
+/** Cached badge readings older than this (or reset-crossed) render a neutral placeholder, never a number. */
+export const BADGE_CACHE_MAX_AGE_MS = 15 * 60_000;
 
 function isFiveHourWindowToken(value: string): boolean {
   return /^(?:5h|5小时)$/i.test(value.trim());
@@ -653,10 +674,42 @@ function formatBadgePercent(value: number): string {
   return value > 0 && value < 1 ? "<1%" : `${Math.round(value)}%`;
 }
 
-type BadgeQuotaGroups = readonly { name: string; windows: readonly { label: string; remaining: number | null }[] }[];
+type BadgeWindow = { label: string; remaining: number | null; resetAt?: string | null };
+type BadgeQuotaGroups = readonly { name: string; windows: readonly BadgeWindow[] }[];
 
-function fiveHourRemainingFromGroups(groups: BadgeQuotaGroups): number | null {
-  const targetGroup = groups.find((g) => g.name.toLowerCase().includes("gemini")) ?? groups[0];
+/** Mirrors the server canonicalGroupId rules so badge group selection follows active demand. */
+function canonicalGroupKey(name: string): string {
+  const lower = name.trim().toLowerCase();
+  if (lower.includes("gemini") && !lower.includes("claude") && !lower.includes("gpt")) return "gemini";
+  if (lower.includes("claude") || lower.includes("gpt") || lower.includes("3p")) return "claude-gpt";
+  return lower.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "default";
+}
+
+function selectBadgeGroup<T extends { name: string }>(groups: readonly T[], preferredKeys?: readonly string[]): T | undefined {
+  if (preferredKeys?.length) {
+    const demanded = groups.find((g) => preferredKeys.includes(canonicalGroupKey(g.name)));
+    if (demanded) return demanded;
+  }
+  return groups.find((g) => canonicalGroupKey(g.name) === "gemini") ?? groups[0];
+}
+
+/** isWindowUsable-equivalent for badge windows: known observation time, <=15min old, not reset-crossed. */
+function badgeWindowUsable(window: BadgeWindow, observedMs: number | null, now: number): boolean {
+  if (remainingPercent(window.remaining) === null || observedMs === null) return false;
+  if (now - observedMs > BADGE_CACHE_MAX_AGE_MS) return false;
+  const resetMs = knownTimeMs(window.resetAt);
+  if (resetMs !== null && resetMs <= now && observedMs < resetMs) return false;
+  return true;
+}
+
+function freshBadgeGroups(groups: BadgeQuotaGroups, observedMs: number | null, now: number): BadgeQuotaGroups {
+  return groups
+    .map((g) => ({ name: g.name, windows: g.windows.filter((w) => badgeWindowUsable(w, observedMs, now)) }))
+    .filter((g) => g.windows.length > 0);
+}
+
+function fiveHourRemainingFromGroups(groups: BadgeQuotaGroups, preferredKeys?: readonly string[]): number | null {
+  const targetGroup = selectBadgeGroup(groups, preferredKeys);
   if (!targetGroup) return null;
   let w5hVal: number | null = null;
   for (const w of targetGroup.windows) {
@@ -668,13 +721,27 @@ function fiveHourRemainingFromGroups(groups: BadgeQuotaGroups): number | null {
   return w5hVal;
 }
 
+function weeklyRemainingFromGroups(groups: BadgeQuotaGroups, preferredKeys?: readonly string[]): number | null {
+  const targetGroup = selectBadgeGroup(groups, preferredKeys);
+  if (!targetGroup) return null;
+  let weeklyVal: number | null = null;
+  for (const w of targetGroup.windows) {
+    if (!isWeeklyWindowToken(w.label)) continue;
+    const val = remainingPercent(w.remaining);
+    if (val === null) continue;
+    weeklyVal = weeklyVal === null ? val : Math.min(weeklyVal, val);
+  }
+  return weeklyVal;
+}
+
 function deriveBadgeFromGroups(
   groups: BadgeQuotaGroups,
+  preferredKeys?: readonly string[],
 ): { label: string; tone: "ok" | "low" | "exhausted" } | null {
-  const targetGroup = groups.find((g) => g.name.toLowerCase().includes("gemini")) ?? groups[0];
+  const targetGroup = selectBadgeGroup(groups, preferredKeys);
   if (!targetGroup) return null;
 
-  const w5hVal = fiveHourRemainingFromGroups(groups);
+  const w5hVal = fiveHourRemainingFromGroups(groups, preferredKeys);
   let weeklyVal: number | null = null;
   let fallbackVal: number | null = null;
 
@@ -711,26 +778,35 @@ function deriveBadgeFromGroups(
   return null;
 }
 
+export type SidebarQuotaBadge = {
+  label: string;
+  tone: "ok" | "low" | "exhausted" | "stale";
+  cached?: boolean;
+  staleReason?: string;
+};
+
 /**
  * Derives a compact percentage badge for the sidebar navigation item from verified active quota,
  * showing 5-hour remaining quota by default and switching to a weekly alert only when weekly quota
- * is exhausted or within the <=1% alert threshold, with cached fallback when live readings are unavailable.
+ * is exhausted or within the <=1% alert threshold. Cached fallbacks are bounded by
+ * BADGE_CACHE_MAX_AGE_MS and reset boundaries; beyond that a neutral placeholder is shown.
  */
 export function activePrimaryQuotaBadge(
-  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor"> | null,
-): { label: string; tone: "ok" | "low" | "exhausted"; cached?: boolean } | null {
+  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "activeQuotaGroups"> | null,
+  now = Date.now(),
+): SidebarQuotaBadge | null {
   if (!snapshot) return null;
-  return deriveActiveQuotaBadge(snapshot, deriveBadgeFromGroups);
+  return deriveActiveQuotaBadge(snapshot, deriveBadgeFromGroups, {}, "--", now);
 }
 
 function accountQuotaBadgeGroups(
   windows: readonly { label: string; remaining: number | null; resetAt: string | null }[],
-): { name: string; windows: { label: string; remaining: number | null }[] }[] {
+): { name: string; windows: BadgeWindow[] }[] {
   return groupAccountQuotaWindows(windows).map((g) => ({
     name: g.fullName,
     windows: [
-      ...(g.w5h ? [{ label: "5h", remaining: g.w5h.remaining }] : []),
-      ...(g.weekly ? [{ label: "weekly", remaining: g.weekly.remaining }] : []),
+      ...(g.w5h ? [{ label: "5h", remaining: g.w5h.remaining, resetAt: g.w5h.resetAt }] : []),
+      ...(g.weekly ? [{ label: "weekly", remaining: g.weekly.remaining, resetAt: g.weekly.resetAt }] : []),
     ],
   }));
 }
@@ -738,55 +814,66 @@ function accountQuotaBadgeGroups(
 /**
  * Shared trust boundary for active-account sidebar badges: verified live readings first, then
  * identity-checked cached fallbacks (monitor.previous only when it belongs to the active account,
- * otherwise the active account's own stored quota). Never reads another account's data.
+ * otherwise the active account's own stored quota). Never reads another account's data. Every
+ * numeric rendering passes the same freshness/reset guard; stale or unverifiable states render a
+ * neutral weakened placeholder instead of a misleading green percentage.
  */
-function deriveActiveQuotaBadge<T extends object>(
-  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor">,
-  derive: (groups: BadgeQuotaGroups) => T | null,
-  options: { disconnected?: boolean; suspended?: boolean } = {},
+function deriveActiveQuotaBadge<T extends { label: string; tone: string; cached?: boolean; staleReason?: string }>(
+  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "activeQuotaGroups">,
+  derive: (groups: BadgeQuotaGroups, preferredKeys?: readonly string[]) => T | null,
+  options: { disconnected?: boolean; suspended?: boolean },
+  neutralLabel: string,
+  now: number,
 ): T | null {
-  const live = activeQuotaPresentation(snapshot, options);
-  if (live?.state === "ready") {
-    const badge = derive(live.report.groups);
-    return badge && options.disconnected ? { ...badge, cached: true } : badge;
-  }
-  if (live?.state === "unverified") return null;
-
   const activeAccount = snapshot.activeEmail
     ? snapshot.accounts.find((a) => a.email.toLowerCase() === snapshot.activeEmail!.toLowerCase())
     : undefined;
-  if (displayedUnavailability(activeAccount)) return null;
+  if (!activeAccount) return null;
+  const preferred = snapshot.activeQuotaGroups;
+  const neutral = (staleReason: string): T =>
+    ({ label: neutralLabel, tone: "stale", cached: true, staleReason }) as T;
+
+  const live = activeQuotaPresentation(snapshot, options);
+  if (live?.state === "ready") {
+    // The server only reports "ready" for readings within its own freshness bound; when checkedAt
+    // is present we still enforce the reset boundary against the real observation time. A missing
+    // window in the live report falls through to the bounded cached fallbacks below.
+    const observedMs = knownTimeMs(live.report.checkedAt) ?? now;
+    const badge = derive(freshBadgeGroups(live.report.groups, observedMs, now), preferred);
+    if (badge) return options.disconnected ? { ...badge, cached: true } : badge;
+  }
+  if (displayedUnavailability(activeAccount)) {
+    return neutral("账号存在待处理限制，额度待核实");
+  }
+  if (live?.state === "unverified") {
+    return neutral("额度读数与当前登录尚待核对");
+  }
 
   if (live?.state === "unavailable" && live.previous?.groups.length) {
-    const monitorMatches = !snapshot.quotaMonitor?.accountId ||
-      (activeAccount && snapshot.quotaMonitor.accountId === activeAccount.id);
+    const monitorMatches = !snapshot.quotaMonitor?.accountId || snapshot.quotaMonitor.accountId === activeAccount.id;
     if (monitorMatches) {
-      const prevBadge = derive(live.previous.groups);
+      const observedMs = knownTimeMs(live.previous.checkedAt);
+      const prevBadge = derive(freshBadgeGroups(live.previous.groups, observedMs, now), preferred);
       if (prevBadge) return { ...prevBadge, cached: true };
     }
   }
 
-  if (activeAccount?.quota?.windows.length) {
-    const acctBadge = derive(accountQuotaBadgeGroups(activeAccount.quota.windows));
+  if (activeAccount.quota?.windows.length) {
+    const observedMs = knownTimeMs(activeAccount.quota.fetchedAt);
+    const acctBadge = derive(freshBadgeGroups(accountQuotaBadgeGroups(activeAccount.quota.windows), observedMs, now), preferred);
     if (acctBadge) return { ...acctBadge, cached: true };
   }
 
-  return null;
+  return neutral("暂无 15 分钟内的有效缓存读数，待核实");
 }
-
-export type SidebarQuotaBadge = {
-  label: string;
-  tone: "ok" | "low" | "exhausted";
-  cached?: boolean;
-};
 
 export type SidebarQuotaBadges = {
   fiveHour: SidebarQuotaBadge | null;
   overallWeekly: SidebarQuotaBadge | null;
 };
 
-function deriveFiveHourBadgeFromGroups(groups: BadgeQuotaGroups): SidebarQuotaBadge | null {
-  const w5hVal = fiveHourRemainingFromGroups(groups);
+function deriveFiveHourBadgeFromGroups(groups: BadgeQuotaGroups, preferredKeys?: readonly string[]): SidebarQuotaBadge | null {
+  const w5hVal = fiveHourRemainingFromGroups(groups, preferredKeys);
   if (w5hVal === null) return null;
   return {
     label: `5h ${formatBadgePercent(w5hVal)}`,
@@ -794,32 +881,29 @@ function deriveFiveHourBadgeFromGroups(groups: BadgeQuotaGroups): SidebarQuotaBa
   };
 }
 
+function deriveWeeklyBadgeFromGroups(groups: BadgeQuotaGroups, preferredKeys?: readonly string[]): SidebarQuotaBadge | null {
+  const weeklyVal = weeklyRemainingFromGroups(groups, preferredKeys);
+  if (weeklyVal === null) return null;
+  return {
+    label: `周 ${formatBadgePercent(weeklyVal)}`,
+    tone: weeklyVal <= 5 ? "exhausted" : weeklyVal <= 20 ? "low" : "ok",
+  };
+}
+
 /**
- * Derives the paired sidebar trailing badges: the active account's verified 5-hour remaining quota
- * (left) and the all-account overall weekly remaining quota (right). The 5-hour badge never
- * substitutes a single-account weekly reading, and the weekly badge uses the same <=5% / <=20%
- * tone thresholds as the main WeeklySummaryHeroCard.
+ * Derives the paired sidebar trailing badges (plan A): BOTH badges describe the current active
+ * account only — left is its 5-hour remaining quota, right is its own weekly remaining quota —
+ * sharing the same trust boundary, freshness guard and active-model-group selection. The
+ * all-account weekly average stays in the accounts screen (WeeklySummaryHeroCard).
  */
 export function sidebarQuotaBadges(
-  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh"> | null,
+  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh" | "activeQuotaGroups"> | null,
   now = Date.now(),
   options: { disconnected?: boolean; suspended?: boolean } = {},
 ): SidebarQuotaBadges {
   if (!snapshot) return { fiveHour: null, overallWeekly: null };
-
-  const fiveHour = deriveActiveQuotaBadge(snapshot, deriveFiveHourBadgeFromGroups, options);
-
-  let overallWeekly: SidebarQuotaBadge | null = null;
-  const summary = weeklyQuotaSummaryPresentation(snapshot, now, options);
-  if (summary && summary.groups.length > 0) {
-    const primaryGroup = summary.groups.find((g) => g.key.includes("gemini")) ?? summary.groups[0];
-    const val = primaryGroup.remainingPercent;
-    overallWeekly = {
-      label: `周 ${formatBadgePercent(val)}`,
-      tone: val <= 5 ? "exhausted" : val <= 20 ? "low" : "ok",
-      ...(options.disconnected || !primaryGroup.usesLiveActive ? { cached: true } : {}),
-    };
-  }
-
-  return { fiveHour, overallWeekly };
+  return {
+    fiveHour: deriveActiveQuotaBadge(snapshot, deriveFiveHourBadgeFromGroups, options, "5h --", now),
+    overallWeekly: deriveActiveQuotaBadge(snapshot, deriveWeeklyBadgeFromGroups, options, "周 --", now),
+  };
 }

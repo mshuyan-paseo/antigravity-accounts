@@ -343,3 +343,81 @@ test("agy-bridge detects nested structured quota errors in error.data and error.
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("agy-bridge tolerates notice wording/duration variants and Google generic exhaustion text, keeping guards", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-notice-variants-"));
+  const quotaStops: BridgeQuotaStop[] = [];
+  const broker = new RuntimeBroker(dir, { onQuotaStop: (ev) => quotaStops.push(ev) });
+  await broker.start();
+
+  const bridgeScript = await ensureStableBridgeFile(dir);
+  const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
+    env: { ...process.env, AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-variants", TEST_RUNTIME_EMAIL: "variants@example.test" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const frames: Array<Record<string, unknown>> = [];
+  const rl = createInterface({ input: bridge.stdout! });
+  rl.on("line", (line) => { frames.push(JSON.parse(line)); });
+  const send = (msg: Record<string, unknown>) => bridge.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  const waitFrame = async (id: string | number) => {
+    await waitFor(() => frames.some((f) => f.id === id));
+    return frames.find((f) => f.id === id)!;
+  };
+
+  const promptWithNotice = async (id: number, text: string) => {
+    send({
+      id, method: "session/prompt",
+      params: {
+        sessionId: "native-v",
+        testFrames: [
+          { method: "session/update", params: { sessionId: "native-v", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } },
+          { id, result: { stopReason: "end_turn" } },
+        ],
+      },
+    });
+    await waitFrame(id);
+  };
+
+  try {
+    send({ id: 1, method: "initialize" });
+    await waitFrame(1);
+    send({ id: 2, method: "session/load", params: { sessionId: "native-v" } });
+    await waitFrame(2);
+    await waitFor(() => broker.snapshot().some((b) => b.agentId === "agent-variants" && b.ready));
+
+    const variants = [
+      "Done.\n\n⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h3m.",
+      "Done.\n\n⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h 3m 4s.",
+      "Done.\n\n⚠️ Individual quota reached. Resets in 45s.",
+      "Done.\n\nIndividual quota reached.",
+    ];
+    let expected = 0;
+    for (const [index, text] of variants.entries()) {
+      await promptWithNotice(10 + index, text);
+      expected++;
+      await waitFor(() => quotaStops.filter((q) => q.kind === "notice").length === expected);
+    }
+
+    // Google generic exhaustion text in an error frame is a quota error stop.
+    send({
+      id: 20, method: "session/prompt",
+      params: {
+        sessionId: "native-v",
+        testFrames: [{ id: 20, error: { code: 429, message: "Resource has been exhausted (e.g. check quota)." } }],
+      },
+    });
+    await waitFrame(20);
+    await waitFor(() => quotaStops.some((q) => q.kind === "error"));
+
+    // Guard: notice followed by another non-empty line is NOT a terminal notice.
+    const prior = quotaStops.length;
+    await promptWithNotice(21, "Done.\n\n⚠️ Individual quota reached. Resets in 45s.\nHere is more output after the notice.");
+    await sleep(100);
+    assert.equal(quotaStops.length, prior);
+  } finally {
+    rl.close();
+    if (bridge.exitCode === null) bridge.kill();
+    await broker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

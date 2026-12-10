@@ -23,7 +23,9 @@ const ERROR_INFO_REASONS = new Set([...SCOPED_QUOTA_CODES, 'QUOTA_EXCEEDED', 'QU
 const PASSIVE_UPDATES = new Set([
   'usage_update', 'config_option_update', 'available_commands_update', 'current_mode_update', 'session_info_update',
 ]);
-const NOTICE_RE = /^\u26a0\uFE0F? Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in (?:\d{1,4}h)?(?:\d{1,2}m)?\d{1,2}s\.$/u;
+// Tolerates wording/spacing variants and hour/minute-only reset durations (seconds optional).
+// The final-line, blank-preceding-line and code-fence guards in isQuotaNotice still apply.
+const NOTICE_RE = /^(?:\u26a0\uFE0F?\s*)?Individual quota reached\.?(?:\s+Please upgrade your subscription to increase your limits\.?)?(?:\s+Resets in (?:\d{1,4}\s*h(?:\s*\d{1,2}\s*m)?(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*m(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*s)\.?)?\s*$/iu;
 
 const keyOf = (id) => `${typeof id}:${String(id)}`;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -145,7 +147,10 @@ function isQuotaError(frame) {
       ? cand.message.trim().replace(/^(?:(?:429(?:\s+RESOURCE_EXHAUSTED)?|RESOURCE_EXHAUSTED)\s*:\s*)/i, '')
       : '';
     if (/^(?:Your (?:account|model) quota (?:has been |is )?(?:exhausted|exceeded)|You have exhausted your (?:account quota|model quota|quota on this model))\b/i.test(msg) ||
-        /^You have exhausted your capacity on this model\.\s+Your quota will (?:be )?reset (?:after|at|in)\s+\S/i.test(msg)) {
+        /^You have exhausted your capacity on this model\.\s+Your quota will (?:be )?reset (?:after|at|in)\s+\S/i.test(msg) ||
+        // Google's generic quota rejection, e.g. "Resource has been exhausted (e.g. check quota)."
+        (/^Resource has been exhausted\b/i.test(msg) && /\bquota\b/i.test(msg)) ||
+        /^Quota (?:exceeded|exhausted)\b/i.test(msg)) {
       return true;
     }
     if ([cand.status, cand.code].some((v) => upper(v) === 'RESOURCE_EXHAUSTED') && Array.isArray(cand.details)) {

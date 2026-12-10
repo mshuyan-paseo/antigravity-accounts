@@ -3,7 +3,7 @@ import { makeUnavailable, safeGoogleAccountUrl, type AccountUnavailability, type
 type Diagnosis = { health?: AccountUnavailability; noLock?: boolean; hostAuthentication?: boolean; rateLimited?: boolean };
 const codes: Record<AccountUnavailabilityKind, string> = {
   "validation-required": "VALIDATION_REQUIRED", "needs-auth": "AUTHORIZATION_REQUIRED", banned: "BANNED",
-  restricted: "RESTRICTED", "empty-quota": "EMPTY_QUOTA",
+  restricted: "RESTRICTED",
 };
 
 const bannedPattern = /\b(?:ACCOUNT_BANNED|ACCOUNT_SUSPENDED|PERMANENTLY_BANNED)\b|permanently banned|"banned"\s*:\s*true|^\s*"?BANNED"?\s*$/i;

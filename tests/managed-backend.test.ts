@@ -496,3 +496,58 @@ test("5.0.4 probe, clear and health errors stay scoped and redact bodies", async
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test("probe sandbox lockdown, 5xx and timeouts never attach an account lock; only explicit lock diagnoses do", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "managed-probe-invariant-"));
+  const port = 43119;
+  await seedManagedDeployment(dir, port);
+  const id = "probe-invariant";
+  let mode = "sandbox";
+  const backend = new ManagedBackend(dir, {
+    adoptExisting: true, autoProvision: false,
+    fetch: async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/accounts") {
+        return Response.json({ accounts: [{ id, email: "owner@example.test", name: null, disabled: false, quota: null }] });
+      }
+      assert.equal(path, "/api/proxy/test-model");
+      if (mode === "sandbox") {
+        return Response.json({ success: false, account_id: id, status: 403, error: "403 Sandbox Service Lockdown: diagnostic path restricted" });
+      }
+      if (mode === "server_error") {
+        return Response.json({ success: false, account_id: id, status: 503, error: "upstream unavailable" });
+      }
+      if (mode === "validation") {
+        return Response.json({
+          success: false, account_id: id, status: 403,
+          error: JSON.stringify({ error: { details: [{ reason: "VALIDATION_REQUIRED", metadata: { validation_url: "https://accounts.google.com/verify" } }] } }),
+        });
+      }
+      return Response.json({ success: true, account_id: id });
+    },
+    spawnProcess() { throw new Error("test fixture must not spawn"); },
+  });
+  try {
+    // Sandbox lockdown on the diagnostic path is inconclusive, never a lock.
+    assert.equal(await backend.probeAccount(id), undefined);
+    // 5xx surfaces as a temporary read failure without unavailability.
+    mode = "server_error";
+    await assert.rejects(backend.probeAccount(id), (e: BackendError) =>
+      e.temporary && e.unavailability === undefined);
+    // A timeout (aborted signal) is likewise lock-free.
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(backend.probeAccount(id, 15_000, controller.signal), (e: BackendError) =>
+      e.code === "TIMEOUT" && e.unavailability === undefined);
+    // Only an explicit real-lock diagnosis may mark the account.
+    mode = "validation";
+    const health = await backend.probeAccount(id);
+    assert.equal(health?.kind, "validation-required");
+    assert.equal(health?.actionUrl, "https://accounts.google.com/verify");
+    mode = "success";
+    assert.equal(await backend.probeAccount(id), undefined);
+  } finally {
+    await backend.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

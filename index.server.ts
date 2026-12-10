@@ -10,7 +10,7 @@ import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
 import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
 import { asCommandArray, isAntigravityProvider, isStandardAgyLaunchCommand, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
-import { ACTIVE_FRESH_MAX_AGE_MS, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
+import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
@@ -22,7 +22,15 @@ const TICK_NORMAL_MS = 30_000;
 const TICK_PRESSURE_MS = 15_000;
 // Event-driven sampling (turn end, quota errors/notifications, election, manual refresh) carries
 // the normal load; one hour-scale fallback round keeps caches from going arbitrarily stale.
+// When any account has a pending read failure or an unconfirmed quota notice, the safety net
+// tightens to 5 minutes so a failed observation can never blind automation for an hour.
 const FALLBACK_REFRESH_MS = 60 * 60_000;
+const DEGRADED_FALLBACK_REFRESH_MS = 5 * 60_000;
+
+/** Safety-net interval: degraded (read failure / unconfirmed notice) → 5min; healthy idle → 1h. */
+export function fallbackRefreshIntervalMs(degraded: boolean): number {
+  return degraded ? DEGRADED_FALLBACK_REFRESH_MS : FALLBACK_REFRESH_MS;
+}
 const ACTIVE_POLL_IDLE_SESSIONS_MS = 10 * 60_000;
 const ACTIVE_POLL_NO_SESSIONS_MS = 30 * 60_000;
 const LOW_PREFETCH_SAMPLE_COOLDOWN_MS = 3 * 60_000;
@@ -49,7 +57,7 @@ const QUOTA_ERROR_CODES = new Set([
 ]);
 const OVERLOAD_ERROR_CODES = new Set(["503", "529", "overloaded", "overloaded_error", "service_unavailable"]);
 
-function isExplicitQuotaFailure(error: { message: string; code?: string }): boolean {
+export function isExplicitQuotaFailure(error: { message: string; code?: string }): boolean {
   const code = error.code?.trim().toLowerCase().replace(/[\s-]+/g, "_") ?? "";
   const text = error.message.slice(0, 32_768);
   if (QUOTA_ERROR_CODES.has(code)) return true;
@@ -62,8 +70,21 @@ function isExplicitQuotaFailure(error: { message: string; code?: string }): bool
     /\b(?:quota|usage limit|usage quota|credit balance)\s+(?:(?:has|have|is|was|been|already)\s+){0,4}(?:exceeded|exhausted|depleted|used up|reached)\b/i,
     /\b(?:exceeded|exhausted|reached|hit|used up)\s+(?:(?:your|the|this|current|account|available|allowed|daily|weekly|monthly|API)\s+){0,6}(?:quota|usage limit|usage quota|credit balance)\b/i,
     /\byour quota (?:will reset|is scheduled to reset|is set to reset)\b/i,
+    // Google's generic quota rejection, e.g. "Resource has been exhausted (e.g. check quota)."
+    /\bresource\s+(?:has\s+been\s+)?exhausted\b/i,
     /(?:额度|配额)(?:已经|已|被|已经被)?(?:用尽|耗尽|用完|超限|不足)|(?:已达|已达到|超过)(?:用量|使用|额度|配额)上限/u,
   ].some((re) => re.test(text));
+}
+
+/** Quota-suspect failure texts that no pattern matched: logged (masked) to tune detection coverage. */
+export function isQuotaSuspectFailure(error: { message: string; code?: string }): boolean {
+  const code = error.code?.trim().toLowerCase() ?? "";
+  return /quota|exhausted|resource_exhausted|429|限额|额度|配额/i.test(error.message.slice(0, 4096)) ||
+    /quota|exhausted|429/.test(code);
+}
+
+function maskEmails(text: string): string {
+  return text.replace(/[^\s<>"',;]+@[^\s<>"',;]+\.[^\s<>"',;]+/g, "[email-redacted]");
 }
 
 function summarizeCurrentQuota(
@@ -536,6 +557,12 @@ export default function contribute(server: PluginServerContext) {
       if (disposed || !launchManaged() || !isAntigravityProvider(agent.provider) || !turnId) return;
       await engine.settleTurnOutcome(agent.id, turnId, outcome.kind);
       resetSoftSwitchCooldown();
+      if (outcome.kind === "failed" && !isExplicitQuotaFailure(outcome.error) && isQuotaSuspectFailure(outcome.error)) {
+        console.warn("[antigravity-accounts] quota-suspect turn failure unmatched " + JSON.stringify({
+          code: outcome.error.code?.slice(0, 64),
+          message: maskEmails(outcome.error.message.slice(0, 200)),
+        }));
+      }
       if (outcome.kind === "failed" && isExplicitQuotaFailure(outcome.error)) {
         const tail = await paseoClient.fetchTailTimeline(agent.id).catch(() => null);
         const seqEnd = tail?.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0) ?? 0;
@@ -711,8 +738,11 @@ export default function contribute(server: PluginServerContext) {
 
       if (!exclusive && !authorization && !engine.inFlight) {
         const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
-        // Hour-scale fallback only; per-account exponential backoff inside QuotaStore gates retries.
-        if (now - quotaStore.lastRefreshAllAt() >= FALLBACK_REFRESH_MS) {
+        // Safety net: pending read failures or unconfirmed notices tighten the fallback to 5min;
+        // fully healthy idle hosts keep the hour-scale round. Per-account backoff still gates retries.
+        const needsSafetyNet = quotaStore.accounts().some((a) => quotaStore.readFailure(a.id)) ||
+          stateStore.current.pendingResumes.some((r) => r.origin === "quota-notice" && !r.confirmed);
+        if (now - quotaStore.lastRefreshAllAt() >= fallbackRefreshIntervalMs(needsSafetyNet)) {
           scheduledRecoveryAt = 0;
           void quotaStore.refreshAll("scheduled", undefined, priorityId)?.then(notifySubscribers).catch(() => undefined);
         } else {
@@ -753,6 +783,9 @@ export default function contribute(server: PluginServerContext) {
           }
         }
 
+        // Gate on REAL account locks only. A transient quota-read failure (empty groups/timeout/5xx)
+        // never enters getUnavailability, so polling, notice confirmation, resumes and election keep
+        // running in degraded-confidence mode instead of blinding the whole automation pipeline.
         if (launchManaged() && activeAccount && !quotaStore.getUnavailability(activeAccount.id) && (shouldMonitorActive || forceActivePoll)) {
           const lowPressureRunning =
             lastDecision?.pressure === "low" &&
@@ -803,7 +836,7 @@ export default function contribute(server: PluginServerContext) {
               activePollRetryAt = 0;
             } else {
               activePollFailStreak = Math.min(6, activePollFailStreak + 1);
-              activePollRetryAt = Date.now() + Math.min(30 * 60_000, 30_000 * (2 ** (activePollFailStreak - 1)));
+              activePollRetryAt = Date.now() + activeReadRetryDelayMs(activePollFailStreak);
             }
           }
           if (activePollRequiredAfter <= pollRequiredAfter) {
@@ -1168,6 +1201,10 @@ export default function contribute(server: PluginServerContext) {
     const runningLiveSessions = activeLiveSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
     const demandLiveSessions = runningLiveSessions.length > 0 ? runningLiveSessions : activeLiveSessions;
     const liveModels = demandLiveSessions.filter((s) => s.modelId).map((s) => s.modelId!);
+    const activeQuotaGroups = [...new Set(liveModels.flatMap((model) => {
+      const resolved = resolveGroupForModel(model, quotaStore.getQuota(activeAccount?.id ?? "")?.groups ?? []);
+      return resolved ? [resolved] : [];
+    }))];
     const liveSessionsCount = activeLiveSessions.length;
     const hasPendingResumesForSnapshot = state.pendingResumes.some((r) => r.dispatchState !== "needs-user-check");
     const eligibleId = (id?: string) =>
@@ -1210,6 +1247,7 @@ export default function contribute(server: PluginServerContext) {
       message,
       accounts: quotaStore.toUiAccounts(),
       runtimeManaged,
+      activeQuotaGroups,
       ready: runtimeManaged && !hostProblem && !broker.isBlocked(),
       switchAllowed: runtimeManaged && !hostProblem && !authorization && !engine.inFlight,
       cancelAllowed: engine.canCancel,

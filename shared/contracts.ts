@@ -1,4 +1,4 @@
-import { accountUnavailabilityKinds, safeGoogleAccountUrl } from "./account-health.ts";
+import { accountUnavailabilityKinds, readFailureKinds, safeGoogleAccountUrl } from "./account-health.ts";
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
@@ -49,7 +49,7 @@ const unavailabilitySchema = z.object({
 const refreshReadingSchema = z.object({
   status: z.enum(["waiting", "checking", "updated", "failed", "skipped"]),
   fetchedAt: z.string().optional(),
-  reason: z.enum(["read-failed", "timeout", "rate-limited", "temporary-network", ...accountUnavailabilityKinds, "no-reading", "account-changed", "not-new"]).optional(),
+  reason: z.enum(["read-failed", "timeout", "rate-limited", "temporary-network", "empty-quota", ...accountUnavailabilityKinds, "no-reading", "account-changed", "not-new"]).optional(),
 });
 
 const quotaRefreshSchema = z.object({
@@ -58,8 +58,14 @@ const quotaRefreshSchema = z.object({
   finishedAt: z.number().optional(),
   message: z.string().optional(),
   accounts: z.array(refreshReadingSchema.extend({ accountId: z.string() })).optional(),
-  official: refreshReadingSchema.optional(),
   origin: z.enum(["manual", "scheduled"]).optional(),
+});
+
+const readFailureSchema = z.object({
+  kind: z.enum(readFailureKinds),
+  at: z.number(),
+  streak: z.number().int().nonnegative(),
+  nextRetryAt: z.number(),
 });
 
 export const accountSchema = z.object({
@@ -69,6 +75,7 @@ export const accountSchema = z.object({
   subscriptionTier: z.string().optional(),
   needsAuth: z.boolean().optional(),
   unavailability: unavailabilitySchema.optional(),
+  readFailure: readFailureSchema.optional(),
   quota: quotaSchema.optional(),
 });
 
@@ -96,6 +103,7 @@ export const snapshotSchema = z.object({
   cancelAllowed: z.boolean().optional(),
   skipRecoveryAllowed: z.boolean().optional(),
   runtimeManaged: z.boolean(),
+  activeQuotaGroups: z.array(z.string()).optional(),
   quotaMonitor: quotaMonitorSchema.optional(),
   quotaAutomation: quotaAutomationSchema.optional(),
   quotaRefresh: quotaRefreshSchema.optional(),

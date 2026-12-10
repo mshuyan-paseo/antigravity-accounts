@@ -6,9 +6,10 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { ActivityIndicator, AppState, Pressable, StyleSheet, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { control, getSnapshot, statusUpdates, type Account, type OperationInput, type Snapshot } from "../shared/contracts";
 import {
-  accountGridSlots, accountHealthPresentation, accountQuotaRefreshPresentation, activeQuotaPresentation, authorizationCompletion,
+  accountGridSlots, accountHealthPresentation, accountQuotaRefreshPresentation, accountReadFailurePresentation,
+  activeQuotaPresentation, authorizationCompletion,
   extractSafeControlError, formatConsumed, formatRelativeReset, formatRemaining,
-  groupAccountQuotaWindows, isGoogleAuthorizationUrl, officialQuotaRefreshFailure,
+  groupAccountQuotaWindows, isGoogleAuthorizationUrl,
   quotaAutomationPresentation, quotaRefreshPresentation, remainingPercent, selectNewestSnapshot,
   standbyAccountsForDisplay, weeklyQuotaSummaryPresentation,
   type AccountSortMode, type AuthorizationMode, type WeeklyQuotaSummary,
@@ -31,8 +32,10 @@ function phaseLabel(phase: string) {
 
 function timeLabel(value: string | null) {
   if (!value) return "未知";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "未知" : date.toLocaleString("zh-CN", {
+  const ms = Date.parse(value);
+  // Epoch 0 marks a stored reading with unknown observation time (never laundered into "now").
+  if (!Number.isFinite(ms) || ms <= 0) return "未知";
+  return new Date(ms).toLocaleString("zh-CN", {
     month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
   });
 }
@@ -561,7 +564,6 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
                     monitor={quotaMonitor}
                     automation={quotaAutomation}
                     activeRefresh={!connectionError && activeAccount ? accountQuotaRefreshPresentation(activeAccount, snapshot.quotaRefresh, now) : undefined}
-                    refreshFailure={!connectionError && quotaRefresh.feedback ? officialQuotaRefreshFailure(snapshot.quotaRefresh) : undefined}
                     canManage={canManage}
                     canSwitch={canSwitch}
                     hasVerifiedDrift={hasVerifiedDrift}
@@ -766,7 +768,7 @@ function AccountHealthNotice({
 }
 
 function ActiveHeroCard({
-  styles, theme, now, activeEmail, activeAccount, monitor, automation, activeRefresh, refreshFailure,
+  styles, theme, now, activeEmail, activeAccount, monitor, automation, activeRefresh,
   canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onToggleAuto, onAuthorize, onRecheck, recheckDisabled, onSwitch,
 }: {
   styles: Styles;
@@ -777,7 +779,6 @@ function ActiveHeroCard({
   monitor: ReturnType<typeof activeQuotaPresentation>;
   automation: ReturnType<typeof quotaAutomationPresentation>;
   activeRefresh?: ReturnType<typeof accountQuotaRefreshPresentation>;
-  refreshFailure?: string;
   canManage: boolean;
   canSwitch: boolean;
   hasVerifiedDrift: boolean;
@@ -789,6 +790,7 @@ function ActiveHeroCard({
   onSwitch(): void;
 }) {
   const health = accountHealthPresentation(activeAccount);
+  const readFailure = accountReadFailurePresentation(activeAccount);
   const liveReport = monitor?.state === "ready" && monitor.report.groups.length > 0 ? monitor.report : null;
   const prevReport = !liveReport && monitor?.state === "unavailable" && monitor.previous?.groups.length ? monitor.previous : null;
   const cachedQuota = !liveReport && !prevReport && activeAccount?.quota?.windows.length ? activeAccount.quota : null;
@@ -809,9 +811,8 @@ function ActiveHeroCard({
     : automation.status === "recommended" || automation.status === "switching" ? theme.colors.accent
     : theme.colors.statusSuccess;
 
-  const refreshText = refreshFailure
-    ?? (activeRefresh && activeRefresh.status !== "updated" ? activeRefresh.message : undefined);
-  const activeRefreshFailed = Boolean(refreshFailure || activeRefresh?.status === "failed");
+  const refreshText = activeRefresh && activeRefresh.status !== "updated" ? activeRefresh.message : undefined;
+  const activeRefreshFailed = activeRefresh?.status === "failed";
   const showingAnyQuota = Boolean(liveReport || prevReport || groupedFromAccount.length > 0);
 
   return (
@@ -869,6 +870,11 @@ function ActiveHeroCard({
 
       {health && <AccountHealthNotice styles={styles} theme={theme} now={now} health={health} canManage={canManage}
         recheckDisabled={recheckDisabled} onRecheck={onRecheck} onAuthorize={onAuthorize} />}
+      {readFailure && (
+        <Text style={[styles.muted, styles.lowQuota]}>
+          {readFailure.badge} · {readFailure.detail}（仍参与监控与切号）
+        </Text>
+      )}
       {refreshText && (
         <Text style={[styles.muted, activeRefreshFailed ? styles.lowQuota : null]}>
           {refreshText}{activeRefreshFailed && showingAnyQuota ? " · 保留上次额度" : ""}
@@ -1095,6 +1101,7 @@ function CompactAccountCard({
   recheckDisabled: boolean;
 }) {
   const health = accountHealthPresentation(account);
+  const readFailure = accountReadFailurePresentation(account);
   const cachedFailed = refresh?.status === "failed";
   const quota = health || !cachedFailed || refresh?.previousAt ? account.quota : undefined;
 
@@ -1146,6 +1153,11 @@ function CompactAccountCard({
       {health && <AccountHealthNotice styles={styles} theme={theme} now={now} health={health} canManage={canManage}
         recheckDisabled={recheckDisabled} onRecheck={onRecheck} onAuthorize={onAuthorize} />}
       {health && quota?.fetchedAt && <Text style={styles.muted}>上次有效读数 · {timeLabel(quota.fetchedAt)}</Text>}
+      {readFailure && (
+        <Text style={[styles.muted, styles.lowQuota]}>
+          {readFailure.badge} · {readFailure.detail}（仍参与监控与切号）
+        </Text>
+      )}
       {refresh && (
         <Text style={cachedFailed ? [styles.muted, styles.lowQuota] : styles.muted}>
           {refresh.message}

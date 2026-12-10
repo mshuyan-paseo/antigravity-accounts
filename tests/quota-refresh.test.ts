@@ -37,7 +37,7 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
       assert.equal(timeoutMs, 27_000);
       assert.ok(signal);
       signals.add(signal);
-      if (id === "empty") return { ...quota, groups: [] };
+      if (id === "empty") return { ...quota, groups: [] }; // EMPTY_QUOTA: transient read failure, retried in-round
       if (id === "limited") throw new BackendError("UNAVAILABLE", { temporary: true, httpStatus: 429 });
       if (id === "denied") throw new BackendError("AUTHENTICATION", { httpStatus: 403, detail: "dont-log@example.test private-token" });
       if (nth === 1) throw new BackendError("TIMEOUT", { temporary: true });
@@ -59,7 +59,7 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
   assert.equal(store.refreshView()?.status, "running");
   assert.equal(store.refreshView()?.accounts?.[0]?.accountId, "b");
   assert.equal(store.refreshView()?.accounts?.[0]?.status, "checking");
-  assert.equal(calls.get("empty"), 1);
+  assert.ok(calls.get("empty")! >= 1);
   assert.equal(calls.get("limited"), 1);
   assert.equal(calls.get("denied"), 1);
   assert.equal(calls.get("disabled"), undefined);
@@ -67,8 +67,9 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
   finishRecovery.resolve();
   await task;
   assert.equal(store.refreshView()?.status, "partial");
-  assert.deepEqual(store.lastTransientFailureIds(), ["limited"]);
-  assert.equal(store.getUnavailability("empty")?.kind, "empty-quota");
+  assert.deepEqual(store.lastTransientFailureIds(), ["empty", "limited"]);
+  assert.equal(store.getUnavailability("empty"), undefined);
+  assert.equal(store.readFailure("empty")?.kind, "empty-quota");
   assert.equal(store.getUnavailability("limited"), undefined);
   assert.equal(store.getQuota("empty")?.groups[0]?.w5h?.remaining, 0.65);
   assert.ok(progress.includes("checking") && progress.includes("waiting") && progress.includes("updated"));

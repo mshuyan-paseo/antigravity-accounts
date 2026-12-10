@@ -18,7 +18,10 @@ test("scheduled backoff covers 5xx/transport UNAVAILABLE, EMPTY_QUOTA, rate limi
   assert.equal(isScheduledBackoffFailure(new BackendError("UNAVAILABLE", { httpStatus: 500, temporary: true })), true);
   assert.equal(isScheduledBackoffFailure(new BackendError("UNAVAILABLE", { temporary: true, transportCode: "ECONNREFUSED" })), true);
   assert.equal(isScheduledBackoffFailure(new BackendError("UNAVAILABLE", { httpStatus: 429, temporary: true, failureKind: "RATE_LIMITED" })), true);
-  assert.equal(isScheduledBackoffFailure(new BackendError("INVALID_RESPONSE", { temporary: true, failureKind: "EMPTY_QUOTA" })), true);
+  // Production EMPTY_QUOTA shape thrown by QuotaStore.fetchAccountQuota (temporary + failureKind).
+  assert.equal(isScheduledBackoffFailure(new BackendError("INVALID_RESPONSE", { temporary: true, detail: "empty quota groups", failureKind: "EMPTY_QUOTA" })), true);
+  // Even if diagnostic context ever attaches unavailability, the read-failure kind wins (no dead branch).
+  assert.equal(isScheduledBackoffFailure(new BackendError("INVALID_RESPONSE", { temporary: true, failureKind: "EMPTY_QUOTA", unavailability: { kind: "restricted", reason: "x" } })), true);
   assert.equal(isScheduledBackoffFailure(new BackendError("TIMEOUT", { temporary: true })), true);
   assert.equal(isScheduledBackoffFailure(new BackendError("UNAVAILABLE", { httpStatus: 403 })), false);
   assert.equal(isScheduledBackoffFailure(new BackendError("AUTHENTICATION", { httpStatus: 401 })), false);

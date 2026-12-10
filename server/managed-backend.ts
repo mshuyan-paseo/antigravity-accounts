@@ -16,6 +16,8 @@ import {
 
 const VERSION = "5.0.4";
 const LOOPBACK = "127.0.0.1";
+/** Flash-tier diagnostic model accepted by managed-tools 5.0.4 test-model endpoint. */
+const PROBE_MODEL = "gemini-3.8-flash-low";
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const START_TIMEOUT_MS = 10_000;
 const RETRY_COOLDOWN_MS = 3_000;
@@ -545,12 +547,19 @@ export class ManagedBackend {
     return parseQuota(await this.#request(`/api/accounts/${accountId}/quota`, { method: "GET", timeoutMs, signal, accountScoped: true }));
   }
 
-  /** 5.0.4 returns HTTP 200 even where the targeted upstream diagnostic was a 403. */
-  async probeAccount(accountId: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<AccountUnavailability | undefined> {
+  /**
+   * 5.0.4 returns HTTP 200 even where the targeted upstream diagnostic was a 403.
+   * Hard invariant: a probe timeout, a 403 Sandbox Service Lockdown, or any 5xx is an observation
+   * failure and must NEVER attach an account lock; only an explicit real-lock diagnosis
+   * (banned / validation / needs-auth / restricted) may return unavailability.
+   * The diagnostic model stays pinned to the flash tier the managed server accepts; callers may
+   * override it once a newer verified catalog model is available.
+   */
+  async probeAccount(accountId: string, timeoutMs = 15_000, signal?: AbortSignal, model = PROBE_MODEL): Promise<AccountUnavailability | undefined> {
     if (!isAccountId(accountId)) throw new BackendError("INVALID_INPUT");
     const d = asRecord(await this.#request("/api/proxy/test-model", {
       method: "POST", timeoutMs: Math.min(timeoutMs, 15_000), signal, accountScoped: true,
-      body: { model: "gemini-3.8-flash-low", targetAccountId: accountId },
+      body: { model, targetAccountId: accountId },
     }));
     if (typeof d.success !== "boolean" || (d.account_id != null && d.account_id !== accountId)) {
       throw new BackendError("INVALID_RESPONSE");
@@ -558,6 +567,8 @@ export class ManagedBackend {
     if (d.success) return;
     const status = typeof d.status === "number" ? d.status : undefined;
     const text = [d.error, d.message].filter((v): v is string => typeof v === "string").join("\n");
+    // Sandbox lockdown is an environment restriction on the diagnostic path, not an account lock.
+    if (/sandbox(?:\s+service)?\s+lockdown/i.test(text)) return;
     const diagnostic = diagnoseBackendResponse(text.slice(0, MAX_DIAGNOSTIC_BYTES), status);
     if (diagnostic.health) return diagnostic.health;
     if (diagnostic.rateLimited) throw new BackendError("UNAVAILABLE", { httpStatus: status, temporary: true, failureKind: "RATE_LIMITED" });

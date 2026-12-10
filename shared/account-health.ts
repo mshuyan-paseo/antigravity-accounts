@@ -1,4 +1,9 @@
-export const accountUnavailabilityKinds = ["validation-required", "needs-auth", "banned", "restricted", "empty-quota"] as const;
+/**
+ * Real account locks only. A failed quota READ (empty groups, timeout, 5xx, rate limit) is an
+ * observation failure, NOT an account lock: it must never enter `unavailability`, never gate
+ * monitoring/election, and never remove the account from candidates on its own.
+ */
+export const accountUnavailabilityKinds = ["validation-required", "needs-auth", "banned", "restricted"] as const;
 export type AccountUnavailabilityKind = typeof accountUnavailabilityKinds[number];
 export type AccountUnavailability = {
   kind: AccountUnavailabilityKind;
@@ -11,22 +16,32 @@ export type AccountUnavailability = {
 
 export const accountHealthLabels: Record<AccountUnavailabilityKind, string> = {
   "validation-required": "需人工验证", "needs-auth": "需重新授权", banned: "已封禁",
-  restricted: "账号受限", "empty-quota": "额度异常",
+  restricted: "账号受限",
 };
 const reasons: Record<AccountUnavailabilityKind, string> = {
   "validation-required": "Google 要求人工验证此账号。",
   "needs-auth": "此账号登录授权失效或已被禁用。",
   banned: "Google 已封禁此账号。",
   restricted: "此账号或其额度读取受到限制。",
-  "empty-quota": "Google 未返回有效额度组，可能需要人工验证或账号受限。",
 };
 const guidance: Record<AccountUnavailabilityKind, string> = {
   "validation-required": "在 Google 完成人工验证后，重新检测此账号。",
   "needs-auth": "重新授权此账号后，再读取额度。",
   banned: "如可申诉，请先向 Google 申诉，再重新检测。",
   restricted: "可以重新检测，或者重新授权此账号。",
-  "empty-quota": "可以重新检测，或者重新授权此账号。",
 };
+
+/** Transient quota-read failures: tracked separately, auto-retried, account stays monitored. */
+export const readFailureKinds = ["empty-quota", "timeout", "rate-limited", "temporary-network", "read-failed"] as const;
+export type ReadFailureKind = typeof readFailureKinds[number];
+export const readFailureLabels: Record<ReadFailureKind, string> = {
+  "empty-quota": "读取返回空额度组",
+  timeout: "读取超时",
+  "rate-limited": "读取被限流",
+  "temporary-network": "账号服务暂时不可用",
+  "read-failed": "读取失败",
+};
+export const READ_FAILURE_GUIDANCE = "读取暂时失败，自动重试中；账号仍参与监控与切号。";
 
 /** Do not allow client/host parameters that directly contain credentials or control characters. */
 export function safeGoogleAccountUrl(raw: unknown): string | undefined {

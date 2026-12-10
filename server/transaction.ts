@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hasNewActivityAfterTurn, timelineHasMessageId, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
-import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota } from "./quota-store.ts";
+import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota, type WindowReading } from "./quota-store.ts";
 import type { BridgeSnapshot } from "./runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, type PendingResume, type StateStore, type SwitchTransaction } from "./state.ts";
 import { WinCredError } from "./wincred.ts";
@@ -736,42 +736,58 @@ export class SwitchEngine {
   }
 
   /**
-   * Confirms or discards unconfirmed `quota-notice` entries once live quota proves exhaustion,
-   * or drops them if the user has already moved on to a newer turn.
+   * Confirms or discards unconfirmed `quota-notice` entries once a fresh quota reading proves or
+   * disproves exhaustion. Notices are retained PER ACCOUNT: newer turns in a continuously running
+   * session no longer flush them (expiry is handled by the state-store TTL, archived/deleted
+   * agents and explicit disproof below). Turn-level resume dedup is unchanged.
+   * A stale cache must never veto live verification: when the cache cannot decide, a bounded
+   * live read runs; if that read fails the notice is kept for the next cycle.
    */
   async reconcileQuotaNotices(activeEmail: string | null): Promise<void> {
     const notices = this.#deps.state.current.pendingResumes.filter((r) => r.origin === "quota-notice" && !r.confirmed);
     if (!notices.length) return;
     for (const notice of notices) {
       const tail = await this.#deps.fetchTailTimeline(notice.agentId).catch(() => null);
-      if (!tail?.agent || tail.agent.archivedAt || hasNewActivityAfterTurn(tail, notice.turnId, notice.lastUserMessageAt)) {
+      if (!tail?.agent || tail.agent.archivedAt) {
         await this.#removePending(notice.agentId, notice.turnId, true);
         continue;
       }
       const sourceEmail = notice.failedEmail ?? activeEmail;
       const sourceAcct = this.#deps.getAccountByEmail(sourceEmail);
       if (!sourceAcct || sourceAcct.needsAuth) continue;
-      const quota = sameEmail(sourceEmail, activeEmail)
-        ? (this.#deps.getCachedQuota(sourceAcct.id) ?? await this.#deps.fetchFreshQuota(sourceAcct.id).catch(() => undefined))
-        : await this.#deps.fetchFreshQuota(sourceAcct.id).catch(() => undefined);
-      if (!quota) continue;
       const modelId = tail.agent.model ?? notice.modelId;
-      const groupId = resolveGroupForModel(modelId, quota.groups);
-      const grp = groupId ? quota.groups.find((g) => g.groupId === groupId) : undefined;
-      if (!grp) continue;
       const now = this.#now();
-      const confirmedZeroOrLow = [grp.w5h, grp.weekly].some((w) =>
-        isWindowUsable(w, now, ACTIVE_FRESH_MAX_AGE_MS) &&
-        w.observedAt >= notice.createdAt - 10_000 &&
-        w.remaining <= QUOTA_NOTICE_CONFIRM_THRESHOLD,
-      );
-      if (confirmedZeroOrLow) {
+      const cached = this.#deps.getCachedQuota(sourceAcct.id);
+      let verdict = cached ? this.#noticeVerdict(cached, modelId, notice.createdAt, now) : "unknown";
+      let quota = cached;
+      if (verdict === "unknown") {
+        const fresh = await this.#deps.fetchFreshQuota(sourceAcct.id).catch(() => undefined);
+        if (fresh) {
+          quota = fresh;
+          verdict = this.#noticeVerdict(fresh, modelId, notice.createdAt, now);
+        }
+      }
+      if (!quota || verdict === "unknown") continue;
+      if (verdict === "confirmed") {
         await this.#deps.state.update((draft) => {
           const item = draft.pendingResumes.find((r) => r.agentId === notice.agentId && r.turnId === notice.turnId);
           if (item) item.confirmed = true;
         });
+      } else {
+        // A fresh healthy reading observed after the notice disproves it.
+        await this.#removePending(notice.agentId, notice.turnId, true);
       }
     }
+  }
+
+  #noticeVerdict(quota: NormalizedAccountQuota, modelId: string | undefined, noticeCreatedAt: number, now: number): "confirmed" | "disproved" | "unknown" {
+    const groupId = resolveGroupForModel(modelId, quota.groups);
+    const grp = groupId ? quota.groups.find((g) => g.groupId === groupId) : undefined;
+    if (!grp) return "unknown";
+    const fresh = [grp.w5h, grp.weekly].filter((w): w is WindowReading & { remaining: number } =>
+      w !== null && isWindowUsable(w, now, ACTIVE_FRESH_MAX_AGE_MS) && w.observedAt >= noticeCreatedAt - 10_000);
+    if (!fresh.length) return "unknown";
+    return fresh.some((w) => w.remaining <= QUOTA_NOTICE_CONFIRM_THRESHOLD) ? "confirmed" : "disproved";
   }
 
   /**

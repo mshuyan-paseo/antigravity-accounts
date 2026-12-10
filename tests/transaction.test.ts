@@ -7,7 +7,7 @@ import type { AgentDetail, ManagedSessionSummary, TimelineEntry } from "../serve
 import type { NormalizedAccountQuota } from "../server/quota-store.ts";
 import type { BridgeSnapshot } from "../server/runtime-broker.ts";
 import { deterministicResumeMessageId, StateStore } from "../server/state.ts";
-import { classifyReloadError, SwitchEngine } from "../server/transaction.ts";
+import { classifyReloadError, SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
 import { WinCredError } from "../server/wincred.ts";
 
 interface SimAgent extends AgentDetail {
@@ -118,7 +118,7 @@ function makeHarness(dir: string) {
   };
 
   const state = new StateStore(dir, { now: () => now });
-  const createEngine = () =>
+  const createEngine = (overrides?: Partial<TransactionDeps>) =>
     new SwitchEngine({
       state,
       now: () => now,
@@ -292,6 +292,7 @@ function makeHarness(dir: string) {
         }
         return null;
       },
+      ...overrides,
     });
 
   return {
@@ -1276,7 +1277,7 @@ test("softSwitch aborts cleanly as canceled without interrupting, writing creden
   }
 });
 
-test("reconcileQuotaNotices confirms at <= 5% remaining and rejects healthy 50% readings", async () => {
+test("reconcileQuotaNotices confirms at <= 5% remaining and disproves with fresh healthy readings", async () => {
   const dir = await mkdtemp(join(tmpdir(), "tx-notice-reconcile-"));
   try {
     const h = makeHarness(dir);
@@ -1295,13 +1296,86 @@ test("reconcileQuotaNotices confirms at <= 5% remaining and rejects healthy 50% 
     });
     assert.equal(h.state.current.pendingResumes[0]?.confirmed, false);
 
-    // Healthy 50% reading must NOT confirm
+    // A fresh healthy 50% reading observed after the notice disproves it (removed, never confirmed).
     h.setQuota("acct-a", 0.50, 0.8);
     await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes.length, 0);
+
+    // Low 3% reading confirms immediately (<= 5% threshold).
+    await engine.recordQuotaStop({
+      agentId: "s1",
+      turnId: "turn-notice-2",
+      origin: "quota-notice",
+      nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test",
+      modelId: "gemini-4-neon",
+      timelineSeqEnd: 10,
+    });
+    h.setQuota("acct-a", 0.03, 0.8);
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcileQuotaNotices: stale cache forces a live verification; live failure keeps the notice; newer turns do not flush it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-notice-live-verify-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "turn-new");
+    let freshCalls = 0;
+    let liveQuota: NormalizedAccountQuota | undefined;
+    let liveFails = false;
+    const engine = h.createEngine({
+      getCachedQuota: () => staleCache,
+      fetchFreshQuota: async () => {
+        freshCalls++;
+        if (liveFails || !liveQuota) throw new Error("read failed");
+        return liveQuota;
+      },
+    });
+    await engine.initialize();
+
+    const noticeAt = h.now;
+    // Cache observed BEFORE the notice and older than 3 minutes: it can neither confirm nor veto.
+    const staleCache: NormalizedAccountQuota = {
+      fetchedAt: noticeAt - 10 * 60_000,
+      tier: "PRO", isPro: true, forbidden: false, restricted: false, modelNames: new Set(),
+      groups: [{
+        groupId: "gemini", name: "Gemini Models",
+        w5h: { remaining: 0.6, resetAt: noticeAt + 3_600_000, observedAt: noticeAt - 10 * 60_000 },
+        weekly: { remaining: 0.8, resetAt: noticeAt + 86_400_000, observedAt: noticeAt - 10 * 60_000 },
+      }],
+    };
+    await engine.recordQuotaStop({
+      agentId: "s1", turnId: "turn-notice-1", origin: "quota-notice", nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+    });
+
+    // 1) Stale cache must trigger a live read; a failing live read keeps the notice unconfirmed.
+    liveFails = true;
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(freshCalls, 1);
     assert.equal(h.state.current.pendingResumes[0]?.confirmed, false);
 
-    // Low 3% reading confirms immediately (<= 5% threshold)
-    h.setQuota("acct-a", 0.03, 0.8);
+    // 2) A newer turn in the same session must NOT flush the unconfirmed notice.
+    h.agents.get("s1")!.entries.push({ turnId: "turn-newer", seqEnd: 20, item: { type: "user_message" } });
+    liveFails = true;
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes.length, 1);
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, false);
+
+    // 3) Live fresh zero reading confirms without any manual refresh.
+    liveFails = false;
+    liveQuota = {
+      fetchedAt: h.now, tier: "PRO", isPro: true, forbidden: false, restricted: false, modelNames: new Set(),
+      groups: [{
+        groupId: "gemini", name: "Gemini Models",
+        w5h: { remaining: 0, resetAt: h.now + 3_600_000, observedAt: h.now },
+        weekly: { remaining: 0.4, resetAt: h.now + 86_400_000, observedAt: h.now },
+      }],
+    };
     await engine.reconcileQuotaNotices("acct-a@example.test");
     assert.equal(h.state.current.pendingResumes[0]?.confirmed, true);
   } finally {

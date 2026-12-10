@@ -18,7 +18,7 @@ const q: BackendQuota = {
 const list = (ids: string[]): BackendAccount[] => ids.map(id=>({ id, email:id+"@example.test", name:null, disabled:false, quota:q }));
 const empty = { ...q, groups: [], lastUpdated: now0 / 1000 };
 
-test("models-only responses have no quota timestamp and stay excluded without replacing verified readings", async () => {
+test("empty quota reads are transient read failures: no account lock, cache kept, candidates still participate", async () => {
   assert.equal(normalizeQuota({ ...empty, models:[{name:"gemini",percentage:100,resetTime:""}] }, now0).fetchedAt, 0);
   let probes = 0;
   let lists = 0;
@@ -32,12 +32,16 @@ test("models-only responses have no quota timestamp and stay excluded without re
   await store.syncAccounts();
   const cached = store.getQuota("bad")?.fetchedAt;
   await store.refreshAll("manual");
-  assert.equal(store.getUnavailability("bad")?.kind,"empty-quota");
+  // Read failure must NOT become an account lock; it is tracked separately and auto-retried.
+  assert.equal(store.getUnavailability("bad"),undefined);
+  assert.equal(store.readFailure("bad")?.kind,"empty-quota");
   assert.equal(store.getQuota("bad")?.fetchedAt,cached);
   assert.equal(store.refreshView()?.accounts?.find(x=>x.accountId==="bad")?.status,"failed");
+  assert.equal(store.refreshView()?.accounts?.find(x=>x.accountId==="bad")?.reason,"empty-quota");
   assert.equal(probes,1);
   assert.equal(lists,3);
-  assert.equal((await store.sampleCandidatesForElection("active")).find(x=>x.accountId==="bad")?.skipReason,"empty-quota");
+  // Election sampling no longer pre-skips the account: it retries live, then falls back to fresh cache.
+  assert.equal((await store.sampleCandidatesForElection("active")).find(x=>x.accountId==="bad")?.source,"cache");
   await store.refreshAll("manual");
   assert.equal(probes,1);
   now += 15 * 60_000;
@@ -48,6 +52,7 @@ test("models-only responses have no quota timestamp and stay excluded without re
   await store.refreshAll("manual");
   assert.equal(lists, listsBeforeHealthyRound, "healthy reads do not request extra diagnostics");
   assert.equal(store.getUnavailability("bad"),undefined);
+  assert.equal(store.readFailure("bad"),undefined);
   assert.equal(store.refreshView()?.accounts?.find(x=>x.accountId==="bad")?.status,"updated");
 });
 

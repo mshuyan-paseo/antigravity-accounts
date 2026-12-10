@@ -16,7 +16,14 @@ function badgeToneColor(tone: SidebarQuotaBadge["tone"], theme: PluginSidebarIte
     ? theme.colors.statusDanger
     : tone === "low"
       ? theme.colors.statusWarning
-      : theme.colors.statusSuccess;
+      : tone === "stale"
+        ? theme.colors.foregroundMuted
+        : theme.colors.statusSuccess;
+}
+
+function badgeSuffix(badge: SidebarQuotaBadge): string {
+  if (badge.tone === "stale") return `（${badge.staleReason ?? "读数过期或待核实"}）`;
+  return badge.cached ? "（缓存读数）" : "";
 }
 
 function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
@@ -33,7 +40,7 @@ function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemPro
         <View style={styles.badgeRow}>
           {fiveHour ? (
             <View
-              accessibilityLabel={`当前账号 5 小时剩余额度 ${fiveHour.label}${fiveHour.cached ? "（缓存）" : ""}`}
+              accessibilityLabel={`当前账号 5 小时剩余额度 ${fiveHour.label}${badgeSuffix(fiveHour)}`}
               style={[styles.badge, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }, fiveHour.cached && styles.badgeCached]}
             >
               <Text numberOfLines={1} style={[styles.badgeText, { color: badgeToneColor(fiveHour.tone, theme) }]}>{fiveHour.label}</Text>
@@ -41,7 +48,7 @@ function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemPro
           ) : null}
           {overallWeekly ? (
             <View
-              accessibilityLabel={`全账号周剩余额度 ${overallWeekly.label}${overallWeekly.cached ? "（缓存）" : ""}`}
+              accessibilityLabel={`当前账号周剩余额度 ${overallWeekly.label}${badgeSuffix(overallWeekly)}`}
               style={[styles.badge, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }, overallWeekly.cached && styles.badgeCached]}
             >
               <Text numberOfLines={1} style={[styles.badgeText, { color: badgeToneColor(overallWeekly.tone, theme) }]}>{overallWeekly.label}</Text>
