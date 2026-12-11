@@ -5,6 +5,7 @@ import {
   IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H, IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY,
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
+import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
 import { maskEmails, readErrorLogTail } from "./server/error-log.ts";
@@ -272,7 +273,18 @@ export default function contribute(server: PluginServerContext) {
   let lastBridgeFailureAt = -Infinity;
   let exclusive = false;
   let authorization: { id: string; claim: string; state: string; targetId?: string; expires: number; completing: boolean } | null = null;
-  let authorizationTimer: ReturnType<typeof setTimeout> | undefined;
+  // fix-r6 P4-5 (R3-05): single owner of the expiry cleanup timer. While a session exists a
+  // cleanup timer is always pending — a completion in flight at the deadline re-arms a recheck
+  // instead of dropping the timer (the old one-shot callback returned without rescheduling).
+  const authorizationExpiry = createAuthorizationExpiry({
+    getSession: () => authorization,
+    onExpire: (pending) => {
+      pending.completing = true;
+      void backend.cancelAuthorization().catch(() => undefined).finally(() => {
+        if (authorization === pending) clearAuthorization();
+      });
+    },
+  });
   let tickTimer: ReturnType<typeof setTimeout> | undefined;
   let tickRunning = false;
   let wakeRequested = false;
@@ -1421,8 +1433,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   function clearAuthorization() {
-    if (authorizationTimer) clearTimeout(authorizationTimer);
-    authorizationTimer = undefined;
+    authorizationExpiry.cancel();
     authorization = null;
   }
 
@@ -1658,14 +1669,7 @@ export default function contribute(server: PluginServerContext) {
         };
         authorizationUrl = auth.url;
         authorizationClaim = authorization.claim;
-        authorizationTimer = setTimeout(() => {
-          const pending = authorization;
-          if (!pending || pending.completing) return;
-          pending.completing = true;
-          void backend.cancelAuthorization().catch(() => undefined).finally(() => {
-            if (authorization === pending) clearAuthorization();
-          });
-        }, AUTH_LIFETIME_MS);
+        authorizationExpiry.schedule();
       } else if (input.action === "submit-authorization" || input.action === "complete-authorization") {
         const item = authorization;
         if (!item || item.id !== input.operationId || item.claim !== input.authorizationClaim || item.expires < Date.now() || item.completing) {
