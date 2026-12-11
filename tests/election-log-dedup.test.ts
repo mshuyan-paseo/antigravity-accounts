@@ -9,8 +9,10 @@ import type { ElectionSampleSummary } from "../server/quota-store.ts";
  * fix-r5 / F1（deep-audit-r5 G2-A）回归：v0.2.6 起低压稳态选举出口（prefetch-only / low keep /
  * 耗尽冷却跳过采样）每个 tick 无条件 console.warn(electionLogLine(...))，形成约 30s 一条的
  * stderr 日志风暴。收口方案：单一纯门控 createElectionLogGate——真实 live 采样与切号动作永远
- * 放行并复位稳态去重键；稳态无采样出口按 (accountId, pressure, action, reasonCode, sampling,
- * targetAccountId) 去重，仅键变化或距上次同键输出 >= 10 分钟心跳窗口时放行。
+ * 放行；其中仅切号动作（及显式 reset() / 键变化）复位稳态去重键，live 采样只放行不复位
+ * （R1-1：否则每 2–3 分钟的 prefetch/重采样 live 行会不断重启 10 分钟心跳）；稳态无采样出口按
+ * (accountId, pressure, action, reasonCode, sampling, targetAccountId) 去重，仅键变化或距上次
+ * 同键输出 >= 10 分钟心跳窗口时放行。
  * 旧代码无 server/election-log-gate.ts 导出 → 门控用例导入即失败（红）；接线用例断言当前
  * index.server.ts 仍存在绕过门控的 console.warn(electionLogLine(...)) → 断言失败（红）。
  */
@@ -119,7 +121,7 @@ test("reset() makes the next identical steady exit emit immediately", async () =
   assert.equal(call(), false, "dedup resumes after the post-reset first line");
 });
 
-test("live sampling is never suppressed and resets the steady dedup key", async () => {
+test("live sampling is never suppressed but does NOT reset the steady dedup key (R1-1)", async () => {
   const { createElectionLogGate } = await gateModule();
   const gate = createElectionLogGate({ now: () => 0 });
   const steady = () => gate.shouldEmit({ accountId: "acct-1", summary: steadySummary("fast-path"), reasonCode: "prefetch-only", decision: lowPrefetchOnly() });
@@ -129,7 +131,9 @@ test("live sampling is never suppressed and resets the steady dedup key", async 
   for (let i = 0; i < 10; i++) {
     assert.equal(live(), true, `live sampling round ${i + 1} must always emit`);
   }
-  assert.equal(steady(), true, "re-entering the same steady state after live sampling emits its first line immediately");
+  assert.equal(steady(), false, "live rounds must not reset the steady key: the unchanged steady state stays deduped");
+  gate.reset();
+  assert.equal(steady(), true, "only an explicit reset (or a switch action / key change) re-opens the steady state");
   assert.equal(steady(), false);
 });
 
@@ -145,6 +149,33 @@ test("switch action is never suppressed (even with a fast-path summary) and rese
   assert.equal(switchCall(), true, "even an identical repeated switch decision always emits");
   assert.equal(steady(), true, "the steady key was reset by the switch emission");
   assert.equal(steady(), false);
+});
+
+test("mixed cadence (R1-1): 3-minute live prefetch over one hour keeps the steady heartbeat at exactly 6 lines", async () => {
+  const { createElectionLogGate } = await gateModule();
+  let clock = 0;
+  const gate = createElectionLogGate({ now: () => clock });
+  let steadyEmitted = 0;
+  let liveEmitted = 0;
+  // One hour of the real low-pressure rhythm: a steady prefetch-only exit every 30s tick, plus a
+  // background live prefetch summary every 180s (LOW_PREFETCH_SAMPLE_COOLDOWN_MS). Every live line
+  // must emit WITHOUT restarting the 10-minute steady heartbeat.
+  for (let t = 0; t < 3_600_000; t += 30_000) {
+    clock = t;
+    if (t % 180_000 === 0) {
+      if (gate.shouldEmit({ accountId: "acct-1", summary: liveSummary(), reasonCode: "prefetch" })) liveEmitted++;
+    }
+    if (gate.shouldEmit({ accountId: "acct-1", summary: steadySummary("fast-path"), reasonCode: "prefetch-only", decision: lowPrefetchOnly() })) steadyEmitted++;
+  }
+  assert.equal(steadyEmitted, 6, "steady prefetch-only lines follow the 10-minute heartbeat (t=0,10,...,50min), not the live cadence");
+  assert.equal(liveEmitted, 20, "every live prefetch line still emits");
+  // A real switch decision emits immediately and resets the steady key.
+  clock = 3_600_000;
+  const switchDecision: GateDecision = { action: "switch", pressure: "low", reasonCode: "idle-soft-switch", targetAccountId: "t1" };
+  assert.equal(gate.shouldEmit({ accountId: "acct-1", summary: steadySummary("fast-path"), reasonCode: switchDecision.reasonCode, decision: switchDecision }), true);
+  assert.equal(gate.shouldEmit({ accountId: "acct-1", summary: steadySummary("fast-path"), reasonCode: "prefetch-only", decision: lowPrefetchOnly() }), true, "after the switch reset, re-entering the steady state emits immediately");
+  // A reasonCode change also emits immediately without any elapsed time.
+  assert.equal(gate.shouldEmit({ accountId: "acct-1", summary: steadySummary("fast-path"), reasonCode: "soft-switch-no-headroom", decision: lowPrefetchOnly({ reasonCode: "soft-switch-no-headroom" }) }), true);
 });
 
 /**

@@ -150,7 +150,8 @@ function formatElectionSummary(audit: ElectionAuditEntry | undefined, accounts: 
  * failure; this summary makes the final outcome (live/cache/skipped, retry successes, budget,
  * decision reasonCode, duration) reconstructable from the daemon log. Steady no-sampling exits are
  * deduped by createElectionLogGate (state-change + 10-minute heartbeat); live sampling rounds and
- * switch actions always emit, keeping their legacy line frequency and byte format.
+ * switch actions always emit, keeping their legacy line frequency and byte format. Live rounds do
+ * not reset the steady heartbeat (R1-1) — only switch actions and explicit resets do.
  */
 export function electionLogLine(summary: ElectionSampleSummary, reasonCode: string): string {
   return "[antigravity-accounts] election " + JSON.stringify({ ...summary, reasonCode });
@@ -276,11 +277,13 @@ export default function contribute(server: PluginServerContext) {
   let tickRunning = false;
   let wakeRequested = false;
 
-  // fix-r5 F1 (G2-A): single gate behind every election log line. Steady no-sampling exits (low
-  // prefetch-only / low keep / exhausted cooldown-skip) repeat an unchanged decision every tick;
-  // the gate dedups them by state key with a 10-minute heartbeat, while live sampling rounds and
-  // switch actions always emit. clearDecision and the ok/cooldown/unverified early return reset it
-  // so re-entering a steady state logs its first line immediately.
+  // fix-r5 F1 (G2-A) + R1-1: single gate behind every election log line. Steady no-sampling exits
+  // (low prefetch-only / low keep / exhausted cooldown-skip) repeat an unchanged decision every
+  // tick; the gate dedups them by state key with a 10-minute heartbeat. Live sampling rounds and
+  // switch actions always emit, but only switch actions reset the steady key — the 2-3 minute
+  // live prefetch/resample cadence must not restart the heartbeat. clearDecision and the
+  // ok/cooldown/unverified early return also reset it so re-entering a steady state logs its first
+  // line immediately.
   const electionLogGate = createElectionLogGate();
 
   /** Single funnel for election log lines: gate first, then the legacy byte-identical format. */

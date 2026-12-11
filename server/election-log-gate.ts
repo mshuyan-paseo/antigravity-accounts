@@ -27,11 +27,16 @@ export interface ElectionLogGate {
 
 /**
  * Single pure gate behind every election log line. Rules:
- * - Real live sampling (`summary.sampling === undefined`) or a switch action: ALWAYS emit, and
- *   reset the steady dedup key so re-entering the same steady state logs its first line immediately.
+ * - A switch action (a real account-switch decision): ALWAYS emit, and reset the steady dedup key
+ *   so re-entering the same steady state logs its first line immediately.
+ * - Real live sampling (`summary.sampling === undefined`): ALWAYS emit, but KEEP the steady dedup
+ *   key — the 2-3 minute background prefetch / exhausted resample cadence must not restart the
+ *   10-minute steady heartbeat (R1-1).
  * - Steady no-sampling exits (sampling marker present and action !== "switch"): dedup by
  *   (accountId, pressure, action, reasonCode, sampling, targetAccountId ?? ""); emit only when the
  *   key changes or >= heartbeatMs elapsed since the last same-key emission.
+ * Besides a switch emission, the steady key is reset only by reset() (wired to clearDecision and
+ * the ok/cooldown/current-state-unverified early return in index.server.ts).
  * `heartbeatMs` / `now` are injectable for deterministic tests; production uses the defaults.
  * The gate never alters the log line itself — electionLogLine keeps its legacy byte format.
  */
@@ -46,8 +51,15 @@ export function createElectionLogGate(options: { heartbeatMs?: number; now?: () 
   };
   return {
     shouldEmit({ accountId, summary, reasonCode, decision }) {
-      if (summary.sampling === undefined || decision?.action === "switch") {
+      // A real switch action is a state transition: always emit and re-open the steady state.
+      if (decision?.action === "switch") {
         forgetSteadyKey();
+        return true;
+      }
+      // Pure live sampling (background prefetch / exhausted resample) always emits, but must NOT
+      // reset the steady key: its 2-3 minute cadence would otherwise restart the 10-minute steady
+      // heartbeat forever (R1-1).
+      if (summary.sampling === undefined) {
         return true;
       }
       const key = JSON.stringify([
