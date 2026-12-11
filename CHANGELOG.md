@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.2.5
+
+### 性能与可观测性改进（用户可见变化）
+
+- 优化-高：切号选主（选举）采样新增 35 秒总预算（`ELECTION_TOTAL_BUDGET_MS`，与后台刷新 40 秒预算同量级）与可选取消信号。此前每账号仅有每尝试超时（调用点 25 秒、重试 1 次），4 账号上游抖动时最坏可阻塞 tick 约 102 秒，延迟限额核实与续跑分发，插件卸载也无法取消在飞采样。现在预算耗尽或外部取消时：在飞读取经 AbortSignal 立即中止、重试等待间隙不再发起下一次尝试、排队账号不再启动；每尝试超时同时受剩余预算约束；未完成账号仍按既有临时失败规则回退 ≤15 分钟有效缓存，无缓存则落 `skipped`（`budget-exceeded` 或 `timeout`），绝不写入账号不可用锁，`isTargetFreshForSwitch` 切号前活体核验安全链不变。三个选举调用点（后台预热、回退选号、自动切换评估）接入实例级 AbortController，插件卸载立即中止在飞采样并清理定时器与监听。
+- 优化-中：选举候选 `skipReason` 改用与 refresh 视图、读失败退避一致的统一词汇（`readFailureKindOf`）：`EMPTY_QUOTA` 不再退化为 `invalid_response`，而是 `empty-quota`；429/500 等分别为 `rate-limited`/`temporary-network`。每次选举采样与决策完成输出一条结构化脱敏单行日志 `[antigravity-accounts] election {"candidates":N,"live":…,"cache":…,"skipped":…,"retriedSucceeded":…,"budgetExceeded":…,"durationMs":…,"reasonCode":"…"}`（后台预热路径 reasonCode 为 `prefetch`），不含任何邮箱、token 或账号标识；`retriedSucceeded` 直接呈现「首试失败、重试成功」，消除 attempt 级失败行被误读为选号失败的排障误导。选举路径低频（每 tick 至多一次采样加冷却门控），天然节流。
+
+### 测试
+
+- 新增选举总预算回归（先红后绿）：慢 backend + 4 候选 + 150ms 注入预算，断言采样在预算尺度内结束、新鲜缓存兜底、无缓存落 `budget-exceeded`、排队账号不再启动、无账号锁；每尝试超时受剩余预算约束；重试等待间隙被取消时不再发起 attempt 2；外部 AbortSignal 立即中止在飞采样且采样创建的定时器全部清理。
+- 新增选举可观测性回归（先红后绿）：首试失败次试成功驱动真实采样 + 决策，断言摘要含正确 `live`/`retriedSucceeded`/`reasonCode` 且不含邮箱；`EMPTY_QUOTA`/超时/429/500 的 `skipReason` 与 `readFailure.kind` 共用统一词汇；预算耗尽在摘要中可见且缓存兜底计数正确；日志行格式单一权威纯函数测试。
+
 ## v0.2.4
 
 ### 诊断与可观测性改进（用户可见变化）
