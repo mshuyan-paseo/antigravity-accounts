@@ -165,6 +165,10 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
       if (!alive.current) return;
       applySnapshot(reply.snapshot, startEpoch);
       setConnectionError(false);
+      if (input.action === "complete-authorization" || input.action === "submit-authorization") {
+        // Only a confirmed success consumes the typed callback link / authorization code.
+        setCode("");
+      }
       if (input.action === "set-auto-switch") {
         toast.show(input.enabled ? "已开启自动切号" : "已关闭自动切号", { variant: "info" });
       } else if (input.action === "cancel") {
@@ -184,6 +188,11 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
           latest.current.phase === "authorizing") {
         const url = reply.authorizationUrl;
         setAuthorizationMode(native || compact ? "code" : "callback");
+        // A new authorization session starts clean: no stale code, completion lock or opened-page flag.
+        completion.current = null;
+        setCompletionKey(null);
+        setOpenedAuthorizationKey(null);
+        setCode("");
         setAuthorization({
           epoch: reply.snapshot.epoch, operationId: reply.snapshot.operationId,
           url: url && isGoogleAuthorizationUrl(url) ? url : undefined,
@@ -194,6 +203,13 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     } catch (error) {
       if (alive.current) {
         const isAuthorizationCompletion = input.action === "complete-authorization" || input.action === "submit-authorization";
+        if (isAuthorizationCompletion) {
+          // The server keeps the authorization session alive on retryable failures (keepForRetry),
+          // so release the completion lock immediately: the refreshed snapshot decides whether the
+          // user can submit again (still authorizing) or returns to idle (authorization cleared).
+          completion.current = null;
+          setCompletionKey(null);
+        }
         const message = extractSafeControlError(error, isAuthorizationCompletion);
         setActionError(message);
         toast.error(message);
@@ -212,7 +228,8 @@ function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
     if (!input) return;
     completion.current = authorizationKey;
     setCompletionKey(authorizationKey);
-    setCode("");
+    // Keep `code` until the submission resolves (or the session is cancelled / replaced),
+    // so a retryable failure can be re-submitted without re-typing the callback link / code.
     void run(input);
   }
 
