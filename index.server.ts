@@ -5,6 +5,7 @@ import {
   IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H, IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY,
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
+import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
 import { maskEmails, readErrorLogTail } from "./server/error-log.ts";
 import { hostHealthLogLine } from "./server/host-health.ts";
@@ -147,8 +148,9 @@ function formatElectionSummary(audit: ElectionAuditEntry | undefined, accounts: 
  * One structured, account-free daemon log line per election sampling + decision. Attempt-level
  * failure lines alone used to misreport "first attempt failed, retry succeeded" as an election
  * failure; this summary makes the final outcome (live/cache/skipped, retry successes, budget,
- * decision reasonCode, duration) reconstructable from the daemon log. Election paths are
- * low-frequency (at most one sampling per tick plus cooldown gates), so no extra throttle is needed.
+ * decision reasonCode, duration) reconstructable from the daemon log. Steady no-sampling exits are
+ * deduped by createElectionLogGate (state-change + 10-minute heartbeat); live sampling rounds and
+ * switch actions always emit, keeping their legacy line frequency and byte format.
  */
 export function electionLogLine(summary: ElectionSampleSummary, reasonCode: string): string {
   return "[antigravity-accounts] election " + JSON.stringify({ ...summary, reasonCode });
@@ -274,9 +276,29 @@ export default function contribute(server: PluginServerContext) {
   let tickRunning = false;
   let wakeRequested = false;
 
+  // fix-r5 F1 (G2-A): single gate behind every election log line. Steady no-sampling exits (low
+  // prefetch-only / low keep / exhausted cooldown-skip) repeat an unchanged decision every tick;
+  // the gate dedups them by state key with a 10-minute heartbeat, while live sampling rounds and
+  // switch actions always emit. clearDecision and the ok/cooldown/unverified early return reset it
+  // so re-entering a steady state logs its first line immediately.
+  const electionLogGate = createElectionLogGate();
+
+  /** Single funnel for election log lines: gate first, then the legacy byte-identical format. */
+  function emitElectionLog(
+    accountId: string,
+    summary: ElectionSampleSummary,
+    reasonCode: string,
+    decision?: Pick<ElectionDecision, "action" | "pressure" | "targetAccountId">,
+  ): void {
+    if (electionLogGate.shouldEmit({ accountId, summary, reasonCode, decision })) {
+      console.warn(electionLogLine(summary, reasonCode));
+    }
+  }
+
   const clearDecision = (resetSampleAt = false) => {
     lastDecision = null;
     lastDecisionAccountId = null;
+    electionLogGate.reset();
     if (resetSampleAt) lastCandidateSampleAt = 0;
   };
 
@@ -401,7 +423,7 @@ export default function contribute(server: PluginServerContext) {
     lastCandidateSampleAt = Date.now();
     const task = quotaStore.sampleCandidatesForElection(excludeAccountId, undefined, undefined, {
       signal: electionSamplingAbort.signal,
-      onSummary: (summary) => console.warn(electionLogLine(summary, "prefetch")),
+      onSummary: (summary) => emitElectionLog(excludeAccountId, summary, "prefetch"),
     })
       .then(() => undefined)
       .catch(() => undefined)
@@ -564,9 +586,10 @@ export default function contribute(server: PluginServerContext) {
           forceZeroSwitch: true,
         });
       }
-      // Exactly one structured line per decision: the live sampling summary, or a synthesized
-      // fast-path summary when the 5min cache fast path skipped sampling (previously silent).
-      console.warn(electionLogLine(sampleSummary ?? electionExitSummary(cachedCandidates, "fast-path"), decision.reasonCode));
+      // One structured line per decision (steady duplicates suppressed by the gate): the live
+      // sampling summary, or a synthesized fast-path summary when the 5min cache fast path skipped
+      // sampling. A confirmed fast-path switch always emits.
+      emitElectionLog(excludeBaseId, sampleSummary ?? electionExitSummary(cachedCandidates, "fast-path"), decision.reasonCode, decision);
 
       await recordElectionAudit(decision, excludeBaseId, priorAuditQuota, "target-fallback", excludedAccountIds);
       if (decision.action !== "switch" || !decision.targetAccountId) return null;
@@ -1120,6 +1143,8 @@ export default function contribute(server: PluginServerContext) {
       idleSoftSwitchEligible,
     });
     if (preCheck.pressure === "ok" || preCheck.reasonCode === "cooldown" || preCheck.reasonCode === "current-state-unverified") {
+      // Back to a healthy/unverified state: end any steady episode so the next steady exit logs immediately.
+      electionLogGate.reset();
       return preCheck;
     }
 
@@ -1139,7 +1164,7 @@ export default function contribute(server: PluginServerContext) {
       });
       if (cachedDecision.action === "switch") {
         if (canUseFastPathSwitch(cachedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
-          console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), cachedDecision.reasonCode));
+          emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), cachedDecision.reasonCode, cachedDecision);
           // S2: unify with the exhausted fast path — a low-pressure fast-path switch is audited too.
           await recordElectionAudit(cachedDecision, currentAccountId, currentQuota, triggerSource);
           return cachedDecision;
@@ -1156,15 +1181,17 @@ export default function contribute(server: PluginServerContext) {
           reasonCode: "prefetch-only",
           reasonText: "正在后台刷新备用账号额度，待就绪后静默预切换。",
         };
-        // S2: previously-silent low-pressure prefetch-only exit — exactly one sanitized summary line.
-        console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), prefetchDecision.reasonCode));
+        // S2/F1: previously-silent low-pressure prefetch-only exit — one sanitized summary line;
+        // the gate suppresses repeats of the unchanged steady state (10-minute heartbeat).
+        emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), prefetchDecision.reasonCode, prefetchDecision);
         return prefetchDecision;
       }
       if (now - lastCandidateSampleAt >= LOW_PREFETCH_SAMPLE_COOLDOWN_MS) {
         startBackgroundStandbyPrefetch(currentAccountId);
       }
-      // S2: previously-silent low-pressure keep exit — exactly one sanitized summary line.
-      console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), cachedDecision.reasonCode));
+      // S2/F1: previously-silent low-pressure keep exit — one sanitized summary line; steady
+      // duplicates are gated (state-change + 10-minute heartbeat).
+      emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), cachedDecision.reasonCode, cachedDecision);
       return cachedDecision;
     }
 
@@ -1179,7 +1206,7 @@ export default function contribute(server: PluginServerContext) {
       forceZeroSwitch: confirmedQuotaStops.length > 0,
     });
     if (canUseFastPathSwitch(fastExhaustedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
-      console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), fastExhaustedDecision.reasonCode));
+      emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), fastExhaustedDecision.reasonCode, fastExhaustedDecision);
       await recordElectionAudit(fastExhaustedDecision, currentAccountId, currentQuota, triggerSource);
       return fastExhaustedDecision;
     }
@@ -1215,9 +1242,9 @@ export default function contribute(server: PluginServerContext) {
       forceZeroSwitch: confirmedQuotaStops.length > 0,
     });
 
-    // Exactly one structured line per decision: the live sampling summary, or a synthesized cooldown
-    // summary when live sampling was skipped (skipLiveSampleForWait) — previously a silent exit.
-    console.warn(electionLogLine(sampleSummary ?? electionExitSummary(candidates, "cooldown"), decision.reasonCode));
+    // One structured line per decision (steady duplicates suppressed by the gate): the live sampling
+    // summary, or a synthesized cooldown summary when live sampling was skipped (skipLiveSampleForWait).
+    emitElectionLog(currentAccountId, sampleSummary ?? electionExitSummary(candidates, "cooldown"), decision.reasonCode, decision);
     await recordElectionAudit(decision, currentAccountId, latestCurrentQuota, triggerSource);
     return decision;
   }
