@@ -63,7 +63,10 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
   assert.equal(calls.get("limited"), 1);
   assert.equal(calls.get("denied"), 1);
   assert.equal(calls.get("disabled"), undefined);
-  assert.equal(signals.size, 1);
+  // Redesign (design/antigravity-accounts.md §8): each shared read owns its INTERNAL lifecycle
+  // signal, so reads no longer share one refresh signal. The preserved intent: a successful
+  // refresh (deadline never fired) aborts none of the underlying reads.
+  assert.ok(signals.size >= 1 && [...signals].every((s) => !s.aborted), "a successful refresh aborts no underlying read");
   finishRecovery.resolve();
   await task;
   assert.equal(store.refreshView()?.status, "partial");
@@ -85,13 +88,15 @@ test("refresh deadline cancels owned quota I/O and stops waiting for an existing
   const independent = deferred<BackendQuota>();
   const ownedStarted = deferred<void>();
   let ownedAborted = false;
+  let independentSignal: AbortSignal | undefined;
   const requests: Array<{ id: string; timeoutMs?: number }> = [];
   const store = new QuotaStore({
     async listAccounts() { return list(["independent", "owned"]); },
     async fetchQuota(id, timeoutMs, signal) {
       requests.push({ id, timeoutMs });
       if (id === "independent") {
-        assert.equal(signal, undefined);
+        // Redesign (§8): the backend receives the store's INTERNAL lifecycle signal (not undefined).
+        independentSignal = signal;
         return independent.promise;
       }
       assert.ok(signal);
@@ -106,6 +111,10 @@ test("refresh deadline cancels owned quota I/O and stops waiting for an existing
   await ownedStarted.promise;
   await run;
   assert.equal(ownedAborted, true);
+  // The independent read is still waited on by `existing`, so the refresh deadline only stops
+  // refresh's own wait — it must NOT abort the independent underlying read (I2/I3).
+  assert.ok(independentSignal, "independent read receives the internal lifecycle signal");
+  assert.equal(independentSignal!.aborted, false, "refresh deadline must not abort a read another caller still waits on");
   assert.deepEqual(store.refreshView()?.accounts?.map((r) => [r.status, r.reason]), [
     ["failed", "timeout"], ["failed", "timeout"],
   ]);

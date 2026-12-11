@@ -53,6 +53,12 @@ export interface ElectionSampleSummary {
   retriedSucceeded: number;
   budgetExceeded: boolean;
   durationMs: number;
+  /**
+   * Decision-exit source marker for the cache fast-path / cooldown-skip exits, which perform no
+   * live sampling. Absent for live sampling rounds so their structured log line keeps its legacy
+   * byte shape (the marker is only synthesized for the previously-silent decision exits).
+   */
+  sampling?: "fast-path" | "cooldown";
 }
 
 const PROBE_COOLDOWN_MS = 15 * 60_000;
@@ -238,6 +244,50 @@ export interface BackendLike {
   clearAccountForbidden?(accountId: string, timeoutMs?: number, signal?: AbortSignal): Promise<void>;
 }
 
+/** Options for a single quota read. The first caller of a shared flight configures the underlying read. */
+export interface QuotaReadOptions {
+  retries?: number;
+  retryDelaysMs?: readonly number[];
+  source?: QuotaReadEvent["source"];
+  pass?: QuotaReadEvent["pass"];
+  signal?: AbortSignal;
+  deferHealthConfirmation?: boolean;
+  /**
+   * Respect the shared per-account read-failure backoff (readFailure.nextRetryAt) instead
+   * of issuing a fresh read. Used by live verification reads (quota-notice reconciliation
+   * and resume processing) so a failure period cannot amplify into per-tick retry bursts;
+   * callers keep their cached verdict / pending notice while backed off.
+   */
+  respectReadBackoff?: boolean;
+  /** Per-attempt instrumentation (same event as onRead); used by election sampling stats. */
+  onAttempt?: (event: QuotaReadEvent) => void;
+}
+
+/** One registered caller waiting on a shared read. Cancelling a waiter never cancels the underlying read. */
+interface SharedReadWaiter {
+  onAttempt?: (event: QuotaReadEvent) => void;
+}
+
+/**
+ * Per-account single-flight shared read (state model: design/antigravity-accounts.md).
+ * The underlying read owns an INTERNAL AbortController; callers only cancel their own wait.
+ * The read is aborted only when the last waiter leaves or the store/account is disposed.
+ * Accounting settles exactly once (`settled`); late results after cancellation are discarded.
+ */
+interface SharedRead {
+  controller: AbortController;
+  task: Promise<NormalizedAccountQuota>;
+  waiters: Set<SharedReadWaiter>;
+  /** Buffered attempt events, replayed to late joiners so retriedSucceeded matches the owner. */
+  attemptEvents: QuotaReadEvent[];
+  settled: boolean;
+  cancelled: boolean;
+  /** dispose / account-removal: suppress ALL accounting so nothing is written for a gone account. */
+  suppressAccounting: boolean;
+  /** Most recent REAL upstream failure (never a synthetic cancellation timeout, never a lock). */
+  lastRealError: BackendError | undefined;
+}
+
 /**
  * Single source of truth for account metadata & quota across UI, Monitor, Election, and Recovery.
  */
@@ -255,7 +305,8 @@ export class QuotaStore {
   #readFailures = new Map<string, AccountReadFailure>();
   #lastProbeAt = new Map<string, number>();
   #scheduledBackoff = new Map<string, { streak: number; nextAllowedAt: number }>();
-  #inFlight = new Map<string, Promise<NormalizedAccountQuota>>();
+  #inFlight = new Map<string, SharedRead>();
+  #disposed = false;
   #refreshView: QuotaRefreshView | undefined;
   #refreshPromise: Promise<void> | undefined;
   #lastRefreshAllAt = 0;
@@ -362,12 +413,43 @@ export class QuotaStore {
     });
   }
 
-  invalidateAccount(accountId: string): void {
+  /**
+   * Unified "remove account" teardown (I10): abort any in-flight read (suppressing accounting so
+   * nothing is written for a gone account) and clear EVERY per-account indexed structure. Adding a
+   * new per-account Map only requires listing it here, so removal can never silently leak state.
+   */
+  #forgetAccount(accountId: string): void {
+    const shared = this.#inFlight.get(accountId);
+    if (shared) {
+      this.#cancelSharedRead(shared, "removed");
+      this.#inFlight.delete(accountId);
+    }
     this.#liveQuotas.delete(accountId);
     this.#observedHealth.delete(accountId);
     this.#readFailures.delete(accountId);
     this.#lastProbeAt.delete(accountId);
     this.#scheduledBackoff.delete(accountId);
+  }
+
+  invalidateAccount(accountId: string): void {
+    this.#forgetAccount(accountId);
+  }
+
+  /**
+   * Store teardown: abort every in-flight shared read (internal cancellation, no failure/backoff
+   * accounting) so nothing keeps running after plugin unload. New reads after dispose fail fast.
+   */
+  dispose(): void {
+    this.#disposed = true;
+    for (const shared of this.#inFlight.values()) this.#cancelSharedRead(shared, "dispose");
+  }
+
+  /** Abort a shared read's internal controller. Only the last waiter leaving / dispose / removal calls this. */
+  #cancelSharedRead(shared: SharedRead, reason: "last-waiter" | "dispose" | "removed"): void {
+    if (shared.settled || shared.cancelled) return;
+    shared.cancelled = true;
+    if (reason !== "last-waiter") shared.suppressAccounting = true;
+    shared.controller.abort();
   }
 
   /** Unix ms until which scheduled (background) reads of this account are backed off; 0 = none. */
@@ -405,8 +487,18 @@ export class QuotaStore {
       this.#accounts = list;
       this.#lastSyncError = "";
       const validIds = new Set(list.map((a) => a.id));
-      for (const id of new Set([...this.#liveQuotas.keys(), ...this.#observedHealth.keys(), ...this.#lastProbeAt.keys()])) {
-        if (!validIds.has(id)) this.invalidateAccount(id);
+      // Union of EVERY per-account indexed structure (plus in-flight reads) so a failure-only
+      // account (no liveQuota/observedHealth/lastProbeAt) is still torn down on removal (I10).
+      const trackedIds = new Set([
+        ...this.#liveQuotas.keys(),
+        ...this.#observedHealth.keys(),
+        ...this.#lastProbeAt.keys(),
+        ...this.#readFailures.keys(),
+        ...this.#scheduledBackoff.keys(),
+        ...this.#inFlight.keys(),
+      ]);
+      for (const id of trackedIds) {
+        if (!validIds.has(id)) this.#forgetAccount(id);
       }
       for (const acct of list) {
         if (!acct.quota || backendAccountUnavailability(acct)) continue;
@@ -436,62 +528,116 @@ export class QuotaStore {
   async fetchAccountQuota(
     accountId: string,
     timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
-    options: {
-      retries?: number;
-      retryDelaysMs?: readonly number[];
-      source?: QuotaReadEvent["source"];
-      pass?: QuotaReadEvent["pass"];
-      signal?: AbortSignal;
-      deferHealthConfirmation?: boolean;
-      /**
-       * Respect the shared per-account read-failure backoff (readFailure.nextRetryAt) instead
-       * of issuing a fresh read. Used by live verification reads (quota-notice reconciliation
-       * and resume processing) so a failure period cannot amplify into per-tick retry bursts;
-       * callers keep their cached verdict / pending notice while backed off.
-       */
-      respectReadBackoff?: boolean;
-      /** Per-attempt instrumentation (same event as onRead); used by election sampling stats. */
-      onAttempt?: (event: QuotaReadEvent) => void;
-    } = {},
+    options: QuotaReadOptions = {},
   ): Promise<NormalizedAccountQuota> {
-    const active = this.#inFlight.get(accountId);
     const deadlineError = new BackendError("TIMEOUT", { temporary: true });
-    if (options.signal?.aborted) throw deadlineError;
-    if (active) return awaitWithAbort(active, options.signal, deadlineError);
-    if (options.respectReadBackoff) {
-      const failure = this.#readFailures.get(accountId);
-      if (failure && this.#now() < failure.nextRetryAt) {
-        // No observation happened: do not record a failure, do not extend the backoff.
-        throw new BackendError("UNAVAILABLE", { temporary: true, detail: "read backoff" });
+    // A caller whose own signal already fired (or a disposed store) gets "cancelled" immediately.
+    if (this.#disposed || options.signal?.aborted) throw deadlineError;
+    let shared = this.#inFlight.get(accountId);
+    if (!shared) {
+      if (options.respectReadBackoff) {
+        const failure = this.#readFailures.get(accountId);
+        if (failure && this.#now() < failure.nextRetryAt) {
+          // No observation happened: do not record a failure, do not extend the backoff.
+          throw new BackendError("UNAVAILABLE", { temporary: true, detail: "read backoff" });
+        }
       }
+      shared = this.#startSharedRead(accountId, timeoutMs, options);
+      this.#inFlight.set(accountId, shared);
     }
+    // Every caller (owner or joiner) is a waiter. Its signal/budget only cancels ITS OWN wait
+    // via awaitWithAbort; the underlying read keeps running for the remaining waiters (I1/I2/I3).
+    const waiter: SharedReadWaiter = { onAttempt: options.onAttempt };
+    shared.waiters.add(waiter);
+    // Replay buffered attempt events so a late joiner sees earlier failures (I7: retriedSucceeded
+    // matches the owner). The owner also relies on this when attempt 1 failed synchronously.
+    if (options.onAttempt) {
+      for (const event of shared.attemptEvents) options.onAttempt(event);
+    }
+    try {
+      return await awaitWithAbort(shared.task, options.signal, deadlineError);
+    } finally {
+      shared.waiters.delete(waiter);
+      // Only the LAST waiter leaving aborts the underlying read; a settled read is left alone.
+      if (shared.waiters.size === 0 && !shared.settled) this.#cancelSharedRead(shared, "last-waiter");
+    }
+  }
 
+  /**
+   * Start the store-owned underlying shared read. Its INTERNAL controller (never a caller's signal)
+   * is the only signal passed to backend.fetchQuota and the retry backoff. Accounting settles exactly
+   * once: real success -> success accounting; real failure -> readFailure once; internal cancellation
+   * -> the last REAL failure once (if any), never a synthetic timeout, never backoff/host penalty.
+   */
+  #startSharedRead(accountId: string, timeoutMs: number, options: QuotaReadOptions): SharedRead {
+    const controller = new AbortController();
+    const deadlineError = new BackendError("TIMEOUT", { temporary: true });
+    const shared: SharedRead = {
+      controller,
+      task: undefined!,
+      waiters: new Set(),
+      attemptEvents: [],
+      settled: false,
+      cancelled: false,
+      suppressAccounting: false,
+      lastRealError: undefined,
+    };
+    const account = maskedAccount(this.getAccount(accountId)?.email);
     const maxRetries = options.retries ?? 2;
     const delays = options.retryDelaysMs ?? RETRY_BACKOFF_MS;
+    // One attempt event -> #onRead exactly once, buffered for replay, broadcast to every waiter.
+    const emit = (result: QuotaReadEvent["result"], attemptNo: number, started: number, error?: unknown) => {
+      const backendError = error instanceof BackendError ? error : undefined;
+      const event: QuotaReadEvent = {
+        account,
+        source: options.source ?? "direct",
+        attempt: attemptNo,
+        pass: options.pass,
+        durationMs: Math.round(performance.now() - started),
+        result,
+        reason: result === "failed" ? backendError?.failureKind ?? backendError?.unavailability?.kind ?? backendError?.code ?? "UNEXPECTED" : undefined,
+        httpStatus: backendError?.httpStatus,
+        transportCode: backendError?.transportCode,
+      };
+      this.#onRead?.(event);
+      shared.attemptEvents.push(event);
+      for (const waiter of shared.waiters) waiter.onAttempt?.(event);
+    };
+    const settleSuccess = (normalized: NormalizedAccountQuota) => {
+      if (shared.settled) return;
+      shared.settled = true;
+      this.#liveQuotas.set(accountId, normalized);
+      this.#readFailures.delete(accountId);
+      // Any successful read recovers the host-level degraded state immediately.
+      this.#hostHealth.recordSuccess();
+      if (!options.deferHealthConfirmation) {
+        this.#observedHealth.delete(accountId);
+        this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
+        this.#clearStaleRefreshFailure(accountId, normalized.fetchedAt);
+      }
+    };
+    const settleFailure = (error: unknown) => {
+      if (shared.settled) return;
+      shared.settled = true;
+      // One read-failure record per failed call (not per internal retry attempt); locks are not failures.
+      if (error instanceof BackendError && !error.unavailability) this.#recordReadFailure(accountId, error);
+    };
+    const settleCancelled = () => {
+      if (shared.settled) return;
+      shared.settled = true;
+      // Internal cancellation never records a synthetic timeout. A REAL failure that already happened
+      // before the cancellation is still settled once (truthful "one record per failed call"); dispose
+      // and account-removal suppress even that so nothing is written for a gone account/store.
+      if (!shared.suppressAccounting && shared.lastRealError) this.#recordReadFailure(accountId, shared.lastRealError);
+    };
     const task = (async () => {
       let attempt = 0;
       let normalized: NormalizedAccountQuota;
-      const account = maskedAccount(this.getAccount(accountId)?.email);
       while (true) {
         const started = performance.now();
-        const emit = (result: QuotaReadEvent["result"], error?: unknown) => {
-          const backendError = error instanceof BackendError ? error : undefined;
-          const event: QuotaReadEvent = {
-            account,
-            source: options.source ?? "direct",
-            attempt: attempt + 1,
-            pass: options.pass,
-            durationMs: Math.round(performance.now() - started),
-            result,
-            reason: result === "failed" ? backendError?.failureKind ?? backendError?.unavailability?.kind ?? backendError?.code ?? "UNEXPECTED" : undefined,
-            httpStatus: backendError?.httpStatus,
-            transportCode: backendError?.transportCode,
-          };
-          this.#onRead?.(event);
-          options.onAttempt?.(event);
-        };
+        const attemptNo = attempt + 1;
         try {
-          const raw = await awaitWithAbort(this.#backend.fetchQuota(accountId, timeoutMs, options.signal), options.signal, deadlineError);
+          const raw = await awaitWithAbort(this.#backend.fetchQuota(accountId, timeoutMs, controller.signal), controller.signal, deadlineError);
           const now = this.#now();
           normalized = normalizeQuota(raw, now);
           if (normalized.forbidden || normalized.restricted) {
@@ -524,46 +670,49 @@ export class QuotaStore {
             }
             if (bumped) normalized.fetchedAt = now;
           }
-          emit(normalized.forbidden ? "forbidden" : normalized.restricted ? "restricted" : hasQuotaReadings(normalized) ? "ok" : "empty");
+          emit(normalized.forbidden ? "forbidden" : normalized.restricted ? "restricted" : hasQuotaReadings(normalized) ? "ok" : "empty", attemptNo, started);
           break;
         } catch (error) {
-          emit("failed", error);
+          // Internal cancellation (last waiter left / dispose / removal): discard, settle once.
+          // A late real result arriving after the abort is discarded too (I8/C3).
+          if (shared.cancelled || controller.signal.aborted) {
+            settleCancelled();
+            throw deadlineError;
+          }
+          emit("failed", attemptNo, started, error);
           if (error instanceof BackendError && error.unavailability) this.#rememberHealth(accountId, error.unavailability);
+          if (error instanceof BackendError && !error.unavailability) shared.lastRealError = error;
           const retryable = error instanceof BackendError && !error.unavailability &&
             (error.code === "TIMEOUT" || error.code === "BUSY" || error.temporary);
-          if (!retryable || attempt >= maxRetries || options.signal?.aborted) {
-            // One read-failure record per failed call (not per internal retry attempt).
-            if (error instanceof BackendError && !error.unavailability) this.#recordReadFailure(accountId, error);
+          if (!retryable || attempt >= maxRetries) {
+            settleFailure(error);
             throw error;
           }
           const delayMs = delays[Math.min(attempt, delays.length - 1)] ?? 1_500;
           attempt++;
           try {
-            await awaitWithAbort(this.#sleep(delayMs), options.signal, deadlineError);
+            await awaitWithAbort(this.#sleep(delayMs), controller.signal, deadlineError);
           } catch (waitError) {
-            if (!options.signal?.aborted) throw waitError;
-            // Cancelled during the retry backoff: no further attempt is issued; the original
-            // failure stays the truthful record (one record per failed call).
-            if (error instanceof BackendError && !error.unavailability) this.#recordReadFailure(accountId, error);
-            throw error;
+            if (shared.cancelled || controller.signal.aborted) {
+              // Cancelled during the retry backoff: no further attempt; the original REAL failure
+              // stays the truthful record (one record per failed call), settled once.
+              settleCancelled();
+              throw deadlineError;
+            }
+            throw waitError;
           }
         }
       }
-      this.#liveQuotas.set(accountId, normalized);
-      this.#readFailures.delete(accountId);
-      // Any successful read recovers the host-level degraded state immediately.
-      this.#hostHealth.recordSuccess();
-      if (!options.deferHealthConfirmation) {
-        this.#observedHealth.delete(accountId);
-        this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
-        this.#clearStaleRefreshFailure(accountId, normalized.fetchedAt);
-      }
+      settleSuccess(normalized);
       return normalized;
     })().finally(() => {
-      if (this.#inFlight.get(accountId) === task) this.#inFlight.delete(accountId);
+      if (this.#inFlight.get(accountId) === shared) this.#inFlight.delete(accountId);
     });
-    this.#inFlight.set(accountId, task);
-    return task;
+    shared.task = task;
+    // Safety net: the shared task always has a handler, so a cancellation/late rejection can never
+    // surface as an unhandled rejection even after every waiter has departed.
+    void task.catch(() => undefined);
+    return shared;
   }
 
   #clearStaleRefreshFailure(accountId: string, fetchedAt: number): void {
@@ -754,7 +903,10 @@ export class QuotaStore {
           updateRow(index, { status: "updated", fetchedAt: new Date(quota.fetchedAt).toISOString() });
           cycleOutcome.set(index, "success");
         } catch (error) {
-          if (origin === "scheduled" && isScheduledBackoffFailure(error)) this.#bumpScheduledBackoff(acct.id);
+          // I6: only a REAL upstream failure paces future scheduled reads. When this refresh's own
+          // budget/dispose cancelled the wait (signal.aborted), the timeout is an internal cancellation
+          // and must not bump the backoff (C2: cancellation never penalizes the account).
+          if (origin === "scheduled" && !signal.aborted && isScheduledBackoffFailure(error)) this.#bumpScheduledBackoff(acct.id);
           const reason = mapFailureReason(error);
           const transient = error instanceof BackendError && !error.unavailability && (error.temporary || error.code === "BUSY");
           if (pass === "initial" && transient && reason !== "rate-limited" && !signal.aborted && !reducedProbing) {
