@@ -399,13 +399,14 @@ test("QuotaStore limits refresh concurrency to 7 with priority, auto-recovers tr
         await new Promise((r) => setTimeout(r, 15));
         if (id === "a1") {
           attemptsForA1++;
-          // Fails once per pass and recovers on the next independent read.
-          if (attemptsForA1 <= 2) throw new BackendError("TIMEOUT", { temporary: true });
+          // Fails the whole initial read AND the in-round recovery read (3 store-owned attempts each),
+          // then recovers on the next independent read.
+          if (attemptsForA1 <= 6) throw new BackendError("TIMEOUT", { temporary: true });
         }
         if (id === "a2") {
           attemptsForA2++;
-          // First attempt fails, deferred recovery succeeds.
-          if (attemptsForA2 === 1) throw new BackendError("UNAVAILABLE", { temporary: true });
+          // Fails the whole initial read (3 store-owned attempts); the in-round recovery pass succeeds.
+          if (attemptsForA2 <= 3) throw new BackendError("UNAVAILABLE", { temporary: true });
         }
         return mkBackendQuota(0.8);
       } finally {
@@ -418,8 +419,8 @@ test("QuotaStore limits refresh concurrency to 7 with priority, auto-recovers tr
   await store.refreshAll("manual", undefined, "a4");
   assert.equal(startOrder[0], "a4");
   assert.equal(maxConcurrent, 7);
-  assert.equal(attemptsForA1, 2);
-  assert.equal(attemptsForA2, 2);
+  assert.equal(attemptsForA1, 6);
+  assert.equal(attemptsForA2, 4);
   assert.equal(store.refreshView()?.status, "partial");
   assert.equal(store.refreshView()?.accounts?.find((r) => r.accountId === "a2")?.status, "updated");
   assert.equal(store.refreshView()?.accounts?.find((r) => r.accountId === "a1")?.status, "failed");

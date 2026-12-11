@@ -71,15 +71,19 @@ test("election sampling ends within the total budget; unfinished candidates fall
 });
 
 /**
- * F4 条目 1 回归：每尝试超时必须受剩余总预算约束——预算只剩 150ms 时不得再发起 25s/30s 的读。
- * 修复前：忽略预算选项，backend 收到默认 30_000ms。
+ * fix-r4 review B1（取代旧「每尝试超时受剩余总预算约束」契约）：每次尝试超时归 store 所有，绝不取自
+ * 选举的剩余预算；选举只用总预算约束「自己的等待」。预算到点 → 选举离开 → 作为最后等待者中止底层读，
+ * 内部取消绝不记 readFailure / scheduledBackoff。旧契约（backend 收到 ≤150ms）正是 B1 阻断的同类缺陷：
+ * 加入者会继承被截断的超时并误判为真实上游失败。
  */
-test("per-attempt timeout is capped by the remaining total budget", { timeout: 8_000 }, async () => {
+test("per-attempt timeout is store-owned; the election's own wait is bounded by its total budget", { timeout: 8_000 }, async () => {
   const timeouts: number[] = [];
+  const signals: AbortSignal[] = [];
   const store = new QuotaStore({
     async listAccounts() { return accounts(["active", "a"]); },
     async fetchQuota(_id, timeoutMs, signal) {
       timeouts.push(timeoutMs ?? Infinity);
+      if (signal) signals.push(signal);
       return new Promise<BackendQuota>((resolve, reject) => {
         const timer = setTimeout(() => resolve(quota(now0)), 400);
         signal?.addEventListener("abort", () => {
@@ -90,11 +94,18 @@ test("per-attempt timeout is capped by the remaining total budget", { timeout: 8
     },
   }, { now: () => now0 });
   await store.syncAccounts();
-  const samples = await store.sampleCandidatesForElection("active", 25_000, undefined, { totalBudgetMs: 150 });
+  const started = performance.now();
+  const samples = await store.sampleCandidatesForElection("active", undefined, undefined, { totalBudgetMs: 150 });
+  const elapsed = performance.now() - started;
   assert.equal(timeouts.length, 1);
-  assert.ok(timeouts[0]! > 0 && timeouts[0]! <= 150, `per-attempt timeout must fit the budget, got ${timeouts[0]}`);
+  assert.equal(timeouts[0], 30_000, "per-attempt timeout is the store-owned constant, not the remaining budget");
+  assert.ok(elapsed < 500, `the election's own wait must end near its 150ms budget, took ${Math.round(elapsed)}ms`);
   assert.equal(samples[0]?.source, "skipped");
   assert.equal(samples[0]?.skipReason, "budget-exceeded");
+  assert.ok(signals[0]?.aborted, "the election leaving as the last waiter aborts the underlying read");
+  assert.equal(store.readFailure("a"), undefined, "internal cancellation records no readFailure");
+  assert.equal(store.scheduledBackoffUntil("a"), 0);
+  assert.equal(store.getUnavailability("a"), undefined);
 });
 
 /**

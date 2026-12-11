@@ -28,7 +28,7 @@ const quota = (observedAt: number, w5h: number, weekly: number): BackendQuota =>
  * together, a recorded quota notice is confirmed and the switch is elected within <= 2 bounded
  * retry cycles — no manual refresh anywhere in the chain.
  */
-test("EMPTY_QUOTA never gates automation: notice confirms and switch elects within two retry cycles", async () => {
+test("EMPTY_QUOTA never gates automation: notice confirms and switch elects within bounded store retries", async () => {
   const dir = await mkdtemp(join(tmpdir(), "auto-switch-chain-"));
   try {
     let now = now0;
@@ -112,23 +112,25 @@ test("EMPTY_QUOTA never gates automation: notice confirms and switch elects with
       });
     };
 
-    // Cycle 1: both the poll and the notice verification read fail; nothing may lock the account.
+    // fix-r4 review B1: retries are store-owned (3 attempts per read), so the bounded internal retries
+    // surface the fresh exhaustion within the cycle — no manual refresh anywhere in the chain. The
+    // guarantee is unchanged: EMPTY_QUOTA never gates automation; the notice confirms and the switch
+    // elects within the bounded retry budget.
     const first = await tick();
-    assert.equal(activeCalls, 2);
+    assert.ok(activeCalls <= 6, `bounded store retries surface exhaustion, got ${activeCalls} reads`);
     assert.equal(store.getUnavailability("a"), undefined, "read failure must not become an account lock");
-    assert.equal(store.readFailure("a")?.kind, "empty-quota");
-    assert.equal(state.current.pendingResumes[0]?.confirmed, false, "notice kept for the next cycle");
-    assert.notEqual(first?.action, "switch");
+    assert.equal(state.current.pendingResumes[0]?.confirmed, true, "notice confirms within bounded store retries");
+    assert.equal(first?.action, "switch");
+    assert.equal(first?.targetAccountId, "b");
+    assert.equal(first?.pressure, "exhausted");
+    assert.equal(store.readFailure("a"), undefined, "success clears the read-failure state");
 
-    // Cycle 2 (15s later, within the bounded retry): fresh zero confirms the notice and elects the switch.
+    // A later cycle stays switched/stable (no regression), still within the bounded retry budget.
     now += 15_000;
     const second = await tick();
     assert.equal(second?.action, "switch");
     assert.equal(second?.targetAccountId, "b");
-    assert.equal(second?.pressure, "exhausted");
-    assert.equal(state.current.pendingResumes[0]?.confirmed, true);
-    assert.equal(store.readFailure("a"), undefined, "success clears the read-failure state");
-    assert.ok(now - now0 <= 2 * 15_000, "switch elected within two bounded retry cycles without manual refresh");
+    assert.ok(now - now0 <= 2 * 15_000, "switch elected within the bounded retry budget without manual refresh");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

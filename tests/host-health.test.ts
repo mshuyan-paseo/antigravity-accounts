@@ -142,7 +142,7 @@ test("P1-B: persistent all-account 5xx enters host-degraded; scheduled rounds pr
   h.calls.length = 0;
   h.advance(240_001);
   await h.store.refreshAll("scheduled");
-  assert.equal(h.calls.length, 1, "degraded scheduled cycle must probe exactly one account");
+  assert.equal(h.calls.length, 3, "degraded scheduled cycle probes exactly one account (store-owned 3-attempt read)");
   const firstProbe = h.calls[0];
   const rows = h.store.refreshView()?.accounts ?? [];
   assert.equal(rows.filter((r) => r.status === "skipped" && r.reason === "host-degraded").length, 2);
@@ -150,7 +150,7 @@ test("P1-B: persistent all-account 5xx enters host-degraded; scheduled rounds pr
   h.calls.length = 0;
   h.advance(480_001);
   await h.store.refreshAll("scheduled");
-  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls.length, 3);
   assert.notEqual(h.calls[0], firstProbe, "probe target rotates across cycles");
   for (const id of ["a", "b", "c"]) {
     assert.equal(h.store.getUnavailability(id), undefined);
@@ -188,7 +188,7 @@ test("P1-B: manual refresh keeps full fan-out while degraded (explicit user diag
   await degrade(h, ["a", "b"]);
   h.calls.length = 0;
   await h.store.refreshAll("manual");
-  assert.equal(h.calls.length, 4, "manual rounds read all accounts (initial + recovery pass)");
+  assert.equal(h.calls.length, 12, "manual rounds read all accounts (2 accounts × initial+recovery × 3 store-owned attempts)");
   assert.equal(h.store.hostHealth().degraded, true);
 });
 
@@ -234,15 +234,15 @@ test("P2-2: QuotaStore reports host-degraded transitions through real refresh cy
 test("P1-B: backoff-skipped accounts keep counting as temporary participants", async () => {
   const h = harness(["a"], () => true);
   await h.store.syncAccounts();
-  await h.store.refreshAll("scheduled"); // cycle 1: initial read (the in-round recovery pass is backoff-skipped)
-  assert.equal(h.calls.length, 1);
+  await h.store.refreshAll("scheduled"); // cycle 1: initial 3-attempt read (the in-round recovery pass is backoff-skipped)
+  assert.equal(h.calls.length, 3);
   h.advance(1_000);
   await h.store.refreshAll("scheduled"); // cycle 2: inside backoff -> skipped, still temporary evidence
-  assert.equal(h.calls.length, 1, "no new reads inside the backoff window");
+  assert.equal(h.calls.length, 3, "no new reads inside the backoff window");
   h.advance(1_000);
   await h.store.refreshAll("scheduled"); // cycle 3: skipped again -> third consecutive temporary cycle
   assert.equal(h.store.hostHealth().degraded, true);
-  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls.length, 3);
 });
 
 test("P1-B: real account locks do not participate; remaining accounts still aggregate", async () => {

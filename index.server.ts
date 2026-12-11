@@ -399,7 +399,7 @@ export default function contribute(server: PluginServerContext) {
   function startBackgroundStandbyPrefetch(excludeAccountId: string): void {
     if (disposed || standbyPrefetchPromise) return;
     lastCandidateSampleAt = Date.now();
-    const task = quotaStore.sampleCandidatesForElection(excludeAccountId, 25_000, undefined, {
+    const task = quotaStore.sampleCandidatesForElection(excludeAccountId, undefined, undefined, {
       signal: electionSamplingAbort.signal,
       onSummary: (summary) => console.warn(electionLogLine(summary, "prefetch")),
     })
@@ -545,7 +545,7 @@ export default function contribute(server: PluginServerContext) {
       let decision = cachedDecision;
       let sampleSummary: ElectionSampleSummary | undefined;
       if (!canUseFastPathSwitch(cachedDecision, cachedCandidates, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
-        const candidates = await quotaStore.sampleCandidatesForElection(excludeBaseId, 25_000, skipSet, {
+        const candidates = await quotaStore.sampleCandidatesForElection(excludeBaseId, undefined, skipSet, {
           signal: electionSamplingAbort.signal,
           onSummary: (s) => { sampleSummary = s; },
         });
@@ -1140,12 +1140,14 @@ export default function contribute(server: PluginServerContext) {
       if (cachedDecision.action === "switch") {
         if (canUseFastPathSwitch(cachedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
           console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), cachedDecision.reasonCode));
+          // S2: unify with the exhausted fast path — a low-pressure fast-path switch is audited too.
+          await recordElectionAudit(cachedDecision, currentAccountId, currentQuota, triggerSource);
           return cachedDecision;
         }
         if (now - lastCandidateSampleAt >= LOW_PREFETCH_SAMPLE_COOLDOWN_MS) {
           startBackgroundStandbyPrefetch(currentAccountId);
         }
-        return {
+        const prefetchDecision: ElectionDecision = {
           ...cachedDecision,
           action: "keep",
           switchMode: undefined,
@@ -1154,10 +1156,15 @@ export default function contribute(server: PluginServerContext) {
           reasonCode: "prefetch-only",
           reasonText: "正在后台刷新备用账号额度，待就绪后静默预切换。",
         };
+        // S2: previously-silent low-pressure prefetch-only exit — exactly one sanitized summary line.
+        console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), prefetchDecision.reasonCode));
+        return prefetchDecision;
       }
       if (now - lastCandidateSampleAt >= LOW_PREFETCH_SAMPLE_COOLDOWN_MS) {
         startBackgroundStandbyPrefetch(currentAccountId);
       }
+      // S2: previously-silent low-pressure keep exit — exactly one sanitized summary line.
+      console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), cachedDecision.reasonCode));
       return cachedDecision;
     }
 
@@ -1189,7 +1196,7 @@ export default function contribute(server: PluginServerContext) {
     if (skipLiveSampleForWait) {
       candidates = cached;
     } else {
-      candidates = await quotaStore.sampleCandidatesForElection(currentAccountId, 25_000, undefined, {
+      candidates = await quotaStore.sampleCandidatesForElection(currentAccountId, undefined, undefined, {
         signal: electionSamplingAbort.signal,
         onSummary: (s) => { sampleSummary = s; },
       });

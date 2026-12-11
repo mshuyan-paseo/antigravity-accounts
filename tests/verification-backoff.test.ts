@@ -36,8 +36,10 @@ test("P2-A: respectReadBackoff skips verification reads inside the shared failur
   }, { now: () => now, sleep: async () => {} });
   await store.syncAccounts();
 
+  // fix-r4 review B1: retries are store-owned (SHARED_READ_RETRIES=2 → 3 attempts per failing read).
+  // The caller's `retries: 0` now only sizes its own wait cap, not the shared read's retry count.
   await assert.rejects(store.fetchAccountQuota("a", 5_000, { retries: 0 }));
-  assert.equal(calls, 1);
+  assert.equal(calls, 3);
   assert.equal(store.readFailure("a")?.nextRetryAt, now + 15_000);
 
   // Inside the window: a verification read must not hit the backend, must not extend the
@@ -47,7 +49,7 @@ test("P2-A: respectReadBackoff skips verification reads inside the shared failur
     store.fetchAccountQuota("a", 5_000, { retries: 2, respectReadBackoff: true }),
     (e: BackendError) => e.code === "UNAVAILABLE" && e.temporary && e.unavailability === undefined,
   );
-  assert.equal(calls, 1, "no backend read inside the backoff window");
+  assert.equal(calls, 3, "no backend read inside the backoff window");
   assert.equal(store.readFailure("a")?.streak, 1, "a skipped verification is not a new observation");
   assert.equal(store.readFailure("a")?.nextRetryAt, 1_015_000);
 
@@ -55,7 +57,7 @@ test("P2-A: respectReadBackoff skips verification reads inside the shared failur
   now += 10_001;
   failing = false;
   await store.fetchAccountQuota("a", 5_000, { retries: 0, respectReadBackoff: true });
-  assert.equal(calls, 2);
+  assert.equal(calls, 4);
   assert.equal(store.readFailure("a"), undefined);
 });
 

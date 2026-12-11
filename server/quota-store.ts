@@ -69,12 +69,31 @@ const REFRESH_CONCURRENCY = 7;
 const ELECTION_CONCURRENCY = 2;
 const REFRESH_STAGGER_MS = 250;
 const DEFAULT_FETCH_TIMEOUT_MS = 45_000;
-const REFRESH_FETCH_TIMEOUT_MS = 27_000;
 const REFRESH_BUDGET_MS = 40_000;
 export const REFRESH_ACCOUNT_SYNC_TIMEOUT_MS = 3_000;
+/**
+ * Retained for signature compatibility only. Since fix-r4 review B1 the election's per-attempt timeout
+ * is store-owned (SHARED_READ_ATTEMPT_TIMEOUT_MS) and the election's own wait is bounded by its total
+ * budget signal, so this parameter no longer configures the shared read.
+ */
 const ELECTION_FETCH_TIMEOUT_MS = 30_000;
 /** Total wall-clock budget for one election sampling round (same scale as the 40s refresh budget). */
 export const ELECTION_TOTAL_BUDGET_MS = 35_000;
+/**
+ * Store-owned per-attempt timeout for the shared read (fix-r4 review B1 / C2). It must NEVER be taken
+ * from a caller's remaining budget: a truncated initiator budget would otherwise be inherited by every
+ * joiner and mistaken for a real upstream timeout (readFailure + scheduledBackoff). 30s is >= the largest
+ * nominal per-attempt cap of the budgeted callers (refresh 27s, election 25s) and matches the historical
+ * election default, so a read can still complete inside those callers' own budgets. Callers without a
+ * signal bound THEIR OWN wait separately in fetchAccountQuota, preserving their historical worst case.
+ */
+const SHARED_READ_ATTEMPT_TIMEOUT_MS = 30_000;
+/**
+ * Store-owned retry policy for the shared read: the upper bound across callers (max retries 2 with the
+ * default backoff ladder). Callers no longer configure retries/backoff — they only decide how long they
+ * themselves wait; the underlying read's retry lifecycle belongs to the store alone.
+ */
+const SHARED_READ_RETRIES = 2;
 const RETRY_BACKOFF_MS = [1_500, 3_500, 5_000] as const;
 const SECOND_PASS_DELAY_MS = 1_500;
 const LOW_THRESHOLD = 0.10;
@@ -244,9 +263,18 @@ export interface BackendLike {
   clearAccountForbidden?(accountId: string, timeoutMs?: number, signal?: AbortSignal): Promise<void>;
 }
 
-/** Options for a single quota read. The first caller of a shared flight configures the underlying read. */
+/**
+ * Options for a single quota read. Since fix-r4 review B1 the underlying shared read is configured by
+ * the STORE alone (SHARED_READ_ATTEMPT_TIMEOUT_MS / SHARED_READ_RETRIES / RETRY_BACKOFF_MS); no caller
+ * parameter decides its lifecycle. `source`/`pass`/`deferHealthConfirmation` of the first caller still
+ * label the shared flight (legacy attribution, harmless). `retries`/`retryDelaysMs` no longer configure
+ * the shared read: for a caller WITHOUT a signal they only size that caller's OWN wait cap
+ * (timeoutMs × (retries+1) + backoff sum), preserving its historical worst-case wait.
+ */
 export interface QuotaReadOptions {
+  /** Legacy retry shape; only sizes a no-signal caller's own wait cap, never the shared read's retries. */
   retries?: number;
+  /** Legacy backoff ladder; only sizes a no-signal caller's own wait cap, never the shared read. */
   retryDelaysMs?: readonly number[];
   source?: QuotaReadEvent["source"];
   pass?: QuotaReadEvent["pass"];
@@ -458,6 +486,9 @@ export class QuotaStore {
   }
 
   #bumpScheduledBackoff(accountId: string): void {
+    // S1 (C4): a refresh failure settling after the account was removed must not write the gone account
+    // back into scheduledBackoff. Account presence is the authoritative signal (C5).
+    if (!this.getAccount(accountId)) return;
     const streak = (this.#scheduledBackoff.get(accountId)?.streak ?? 0) + 1;
     this.#scheduledBackoff.set(accountId, {
       streak,
@@ -542,7 +573,7 @@ export class QuotaStore {
           throw new BackendError("UNAVAILABLE", { temporary: true, detail: "read backoff" });
         }
       }
-      shared = this.#startSharedRead(accountId, timeoutMs, options);
+      shared = this.#startSharedRead(accountId, options);
       this.#inFlight.set(accountId, shared);
     }
     // Every caller (owner or joiner) is a waiter. Its signal/budget only cancels ITS OWN wait
@@ -554,9 +585,26 @@ export class QuotaStore {
     if (options.onAttempt) {
       for (const event of shared.attemptEvents) options.onAttempt(event);
     }
+    // A caller WITHOUT its own signal bounds ITS OWN wait by its historical worst-case read duration
+    // (timeoutMs × (retries+1) + backoff sum) using its OWN timer + awaitWithAbort. This cancels only
+    // this caller's wait, never the shared read (whose lifetime is store-owned). Callers WITH a signal
+    // (refreshAll / election) are already bounded by it and need no self cap. (fix-r4 review B1 / I11)
+    let ownTimer: ReturnType<typeof setTimeout> | undefined;
+    let waitSignal = options.signal;
+    if (!waitSignal) {
+      const retries = options.retries ?? SHARED_READ_RETRIES;
+      const delays = options.retryDelaysMs ?? RETRY_BACKOFF_MS;
+      let backoffSum = 0;
+      for (let i = 0; i < retries; i++) backoffSum += delays[Math.min(i, delays.length - 1)] ?? 1_500;
+      const waitCapMs = timeoutMs * (retries + 1) + backoffSum;
+      const ownController = new AbortController();
+      ownTimer = setTimeout(() => ownController.abort(), waitCapMs);
+      waitSignal = ownController.signal;
+    }
     try {
-      return await awaitWithAbort(shared.task, options.signal, deadlineError);
+      return await awaitWithAbort(shared.task, waitSignal, deadlineError);
     } finally {
+      if (ownTimer !== undefined) clearTimeout(ownTimer);
       shared.waiters.delete(waiter);
       // Only the LAST waiter leaving aborts the underlying read; a settled read is left alone.
       if (shared.waiters.size === 0 && !shared.settled) this.#cancelSharedRead(shared, "last-waiter");
@@ -569,7 +617,7 @@ export class QuotaStore {
    * once: real success -> success accounting; real failure -> readFailure once; internal cancellation
    * -> the last REAL failure once (if any), never a synthetic timeout, never backoff/host penalty.
    */
-  #startSharedRead(accountId: string, timeoutMs: number, options: QuotaReadOptions): SharedRead {
+  #startSharedRead(accountId: string, options: QuotaReadOptions): SharedRead {
     const controller = new AbortController();
     const deadlineError = new BackendError("TIMEOUT", { temporary: true });
     const shared: SharedRead = {
@@ -583,8 +631,10 @@ export class QuotaStore {
       lastRealError: undefined,
     };
     const account = maskedAccount(this.getAccount(accountId)?.email);
-    const maxRetries = options.retries ?? 2;
-    const delays = options.retryDelaysMs ?? RETRY_BACKOFF_MS;
+    // Store-owned retry policy and per-attempt timeout (fix-r4 review B1): no caller parameter decides
+    // the underlying read's lifecycle. Waiters only bound their own wait.
+    const maxRetries = SHARED_READ_RETRIES;
+    const delays = RETRY_BACKOFF_MS;
     // One attempt event -> #onRead exactly once, buffered for replay, broadcast to every waiter.
     const emit = (result: QuotaReadEvent["result"], attemptNo: number, started: number, error?: unknown) => {
       const backendError = error instanceof BackendError ? error : undefined;
@@ -606,6 +656,10 @@ export class QuotaStore {
     const settleSuccess = (normalized: NormalizedAccountQuota) => {
       if (shared.settled) return;
       shared.settled = true;
+      // S1 (C3/C4): a real success racing account removal / dispose in the same microtask batch must
+      // not write state for a gone account/store. The waiter still receives the real result; only the
+      // accounting is suppressed (the abort cannot undo a race the success side already won).
+      if (shared.cancelled && shared.suppressAccounting) return;
       this.#liveQuotas.set(accountId, normalized);
       this.#readFailures.delete(accountId);
       // Any successful read recovers the host-level degraded state immediately.
@@ -637,7 +691,7 @@ export class QuotaStore {
         const started = performance.now();
         const attemptNo = attempt + 1;
         try {
-          const raw = await awaitWithAbort(this.#backend.fetchQuota(accountId, timeoutMs, controller.signal), controller.signal, deadlineError);
+          const raw = await awaitWithAbort(this.#backend.fetchQuota(accountId, SHARED_READ_ATTEMPT_TIMEOUT_MS, controller.signal), controller.signal, deadlineError);
           const now = this.#now();
           normalized = normalizeQuota(raw, now);
           if (normalized.forbidden || normalized.restricted) {
@@ -680,7 +734,8 @@ export class QuotaStore {
             throw deadlineError;
           }
           emit("failed", attemptNo, started, error);
-          if (error instanceof BackendError && error.unavailability) this.#rememberHealth(accountId, error.unavailability);
+          // S1: never write health for an account/store already torn down (same-batch removal race).
+          if (error instanceof BackendError && error.unavailability && !(shared.cancelled && shared.suppressAccounting)) this.#rememberHealth(accountId, error.unavailability);
           if (error instanceof BackendError && !error.unavailability) shared.lastRealError = error;
           const retryable = error instanceof BackendError && !error.unavailability &&
             (error.code === "TIMEOUT" || error.code === "BUSY" || error.temporary);
@@ -890,8 +945,8 @@ export class QuotaStore {
         }
         updateRow(index, { status: "checking" });
         try {
-          const quota = await this.fetchAccountQuota(acct.id, Math.min(REFRESH_FETCH_TIMEOUT_MS, remainingMs()), {
-            retries: 0, source: origin, pass, signal, deferHealthConfirmation: recheck,
+          const quota = await this.fetchAccountQuota(acct.id, undefined, {
+            source: origin, pass, signal, deferHealthConfirmation: recheck,
           });
           if (recheck) {
             await this.syncAccounts(Math.min(remainingMs(), REFRESH_ACCOUNT_SYNC_TIMEOUT_MS), signal);
@@ -1050,11 +1105,16 @@ export class QuotaStore {
    * on transient network/timeout errors so a single flaky fetch doesn't drop an earlier-reset candidate.
    *
    * The whole round is bounded by a total wall-clock budget (default ELECTION_TOTAL_BUDGET_MS) and an
-   * optional external AbortSignal (plugin dispose). When the budget fires or the caller cancels,
-   * in-flight reads are aborted, queued accounts are never started, and every unfinished account
-   * still gets the existing ≤15min valid-cache fallback or a `budget-exceeded` / `timeout` skip.
+   * optional external AbortSignal (plugin dispose). When the budget fires or the caller cancels, the
+   * election stops waiting (its OWN wait is cancelled); queued accounts are never started, and every
+   * unfinished account still gets the existing ≤15min valid-cache fallback or a `budget-exceeded` /
+   * `timeout` skip. The underlying shared read is aborted only when its LAST waiter leaves (or the
+   * store/account is disposed), never by the election's budget alone (fix-r4 review B1 / C2).
    * Cancellation never writes an account unavailability lock, so the live-verification safety chain
    * before a destructive switch (isTargetFreshForSwitch) is unchanged.
+   *
+   * `timeoutMs` is retained for signature compatibility only and no longer configures the shared read:
+   * the per-attempt timeout is store-owned (SHARED_READ_ATTEMPT_TIMEOUT_MS).
    */
   async sampleCandidatesForElection(
     excludeAccountId: string,
@@ -1110,8 +1170,8 @@ export class QuotaStore {
         }
         let attemptFailures = 0;
         try {
-          const quota = await this.fetchAccountQuota(acct.id, Math.min(timeoutMs, remainingMs), {
-            retries: 1, retryDelaysMs: [1_000], source: "election", signal: controller.signal,
+          const quota = await this.fetchAccountQuota(acct.id, undefined, {
+            source: "election", signal: controller.signal,
             onAttempt: (event) => { if (event.result === "failed") attemptFailures++; },
           });
           const unavailable = this.getUnavailability(acct.id);

@@ -34,13 +34,16 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
     async fetchQuota(id, timeoutMs, signal) {
       const nth = (calls.get(id) ?? 0) + 1;
       calls.set(id, nth);
-      assert.equal(timeoutMs, 27_000);
+      // fix-r4 review B1: the per-attempt timeout is store-owned (SHARED_READ_ATTEMPT_TIMEOUT_MS),
+      // identical across the initial and recovery passes — no longer the caller's remaining budget.
+      assert.equal(timeoutMs, 30_000);
       assert.ok(signal);
       signals.add(signal);
       if (id === "empty") return { ...quota, groups: [] }; // EMPTY_QUOTA: transient read failure, retried in-round
       if (id === "limited") throw new BackendError("UNAVAILABLE", { temporary: true, httpStatus: 429 });
       if (id === "denied") throw new BackendError("AUTHENTICATION", { httpStatus: 403, detail: "dont-log@example.test private-token" });
-      if (nth === 1) throw new BackendError("TIMEOUT", { temporary: true });
+      // Fail the whole initial shared read (3 store-owned attempts) so recovery happens in pass 2.
+      if (nth <= 3) throw new BackendError("TIMEOUT", { temporary: true });
       retrying.push(id);
       if (retrying.length === 2) recoveryStarted.resolve();
       await finishRecovery.promise;
@@ -60,7 +63,7 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
   assert.equal(store.refreshView()?.accounts?.[0]?.accountId, "b");
   assert.equal(store.refreshView()?.accounts?.[0]?.status, "checking");
   assert.ok(calls.get("empty")! >= 1);
-  assert.equal(calls.get("limited"), 1);
+  assert.equal(calls.get("limited"), 3);
   assert.equal(calls.get("denied"), 1);
   assert.equal(calls.get("disabled"), undefined);
   // Redesign (design/antigravity-accounts.md §8): each shared read owns its INTERNAL lifecycle
@@ -119,7 +122,9 @@ test("refresh deadline cancels owned quota I/O and stops waiting for an existing
     ["failed", "timeout"], ["failed", "timeout"],
   ]);
   assert.equal(requests.length, 2);
-  assert.ok(requests[1]!.timeoutMs! > 0 && requests[1]!.timeoutMs! <= 100);
+  // fix-r4 review B1: the owned read's per-attempt timeout is store-owned (30s), NOT the refresh's
+  // remaining budget. The refresh's OWN wait is still bounded by its 100ms budget (ownedAborted above).
+  assert.equal(requests[1]!.timeoutMs, 30_000);
   assert.deepEqual(store.lastTransientFailureIds(), ["independent", "owned"]);
   independent.resolve(quota);
   assert.equal((await existing).groups[0]?.w5h?.remaining, 0.65);
