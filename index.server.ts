@@ -154,6 +154,30 @@ export function electionLogLine(summary: ElectionSampleSummary, reasonCode: stri
   return "[antigravity-accounts] election " + JSON.stringify({ ...summary, reasonCode });
 }
 
+/**
+ * Synthesize an account-free election summary for a decision exit that performs NO live sampling
+ * (the 5min cache fast path or the cooldown-skip of live sampling). Counts come from the cached
+ * candidates actually considered; `sampling` marks the exit source so the daemon log can reconstruct
+ * every election decision (previously these exits were silent). Live sampling rounds keep their own
+ * real summary and never carry this marker, preserving their legacy log byte shape.
+ */
+export function electionExitSummary(
+  candidates: readonly StandbySample[],
+  sampling: "fast-path" | "cooldown",
+  durationMs = 0,
+): ElectionSampleSummary {
+  return {
+    candidates: candidates.length,
+    live: 0,
+    cache: candidates.filter((c) => c.source === "cache").length,
+    skipped: candidates.filter((c) => c.source === "skipped").length,
+    retriedSucceeded: 0,
+    budgetExceeded: false,
+    durationMs,
+    sampling,
+  };
+}
+
 function recoveryOutcomeDetail(outcome: { reason?: string; skipped?: boolean }): string {
   if (outcome.skipped &&
       outcome.reason !== "workspace-missing" && outcome.reason !== "session-missing" && outcome.reason !== "skipped-by-user") {
@@ -519,8 +543,8 @@ export default function contribute(server: PluginServerContext) {
       });
 
       let decision = cachedDecision;
+      let sampleSummary: ElectionSampleSummary | undefined;
       if (!canUseFastPathSwitch(cachedDecision, cachedCandidates, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
-        let sampleSummary: ElectionSampleSummary | undefined;
         const candidates = await quotaStore.sampleCandidatesForElection(excludeBaseId, 25_000, skipSet, {
           signal: electionSamplingAbort.signal,
           onSummary: (s) => { sampleSummary = s; },
@@ -539,8 +563,10 @@ export default function contribute(server: PluginServerContext) {
           excludedAccountIds,
           forceZeroSwitch: true,
         });
-        if (sampleSummary) console.warn(electionLogLine(sampleSummary, decision.reasonCode));
       }
+      // Exactly one structured line per decision: the live sampling summary, or a synthesized
+      // fast-path summary when the 5min cache fast path skipped sampling (previously silent).
+      console.warn(electionLogLine(sampleSummary ?? electionExitSummary(cachedCandidates, "fast-path"), decision.reasonCode));
 
       await recordElectionAudit(decision, excludeBaseId, priorAuditQuota, "target-fallback", excludedAccountIds);
       if (decision.action !== "switch" || !decision.targetAccountId) return null;
@@ -1113,6 +1139,7 @@ export default function contribute(server: PluginServerContext) {
       });
       if (cachedDecision.action === "switch") {
         if (canUseFastPathSwitch(cachedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
+          console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), cachedDecision.reasonCode));
           return cachedDecision;
         }
         if (now - lastCandidateSampleAt >= LOW_PREFETCH_SAMPLE_COOLDOWN_MS) {
@@ -1145,6 +1172,7 @@ export default function contribute(server: PluginServerContext) {
       forceZeroSwitch: confirmedQuotaStops.length > 0,
     });
     if (canUseFastPathSwitch(fastExhaustedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
+      console.warn(electionLogLine(electionExitSummary(cached, "fast-path"), fastExhaustedDecision.reasonCode));
       await recordElectionAudit(fastExhaustedDecision, currentAccountId, currentQuota, triggerSource);
       return fastExhaustedDecision;
     }
@@ -1180,7 +1208,9 @@ export default function contribute(server: PluginServerContext) {
       forceZeroSwitch: confirmedQuotaStops.length > 0,
     });
 
-    if (sampleSummary) console.warn(electionLogLine(sampleSummary, decision.reasonCode));
+    // Exactly one structured line per decision: the live sampling summary, or a synthesized cooldown
+    // summary when live sampling was skipped (skipLiveSampleForWait) — previously a silent exit.
+    console.warn(electionLogLine(sampleSummary ?? electionExitSummary(candidates, "cooldown"), decision.reasonCode));
     await recordElectionAudit(decision, currentAccountId, latestCurrentQuota, triggerSource);
     return decision;
   }
@@ -1664,6 +1694,9 @@ export default function contribute(server: PluginServerContext) {
     // Abort in-flight election sampling first; each round clears its budget timer and removes
     // its listener on this signal in finally, so nothing keeps running after unload.
     electionSamplingAbort.abort();
+    // Abort the store-owned underlying shared reads (internal cancellation: no failure/backoff
+    // accounting) so a long upstream read cannot keep the tick blocked after unload.
+    quotaStore.dispose();
     if (tickTimer) clearTimeout(tickTimer);
     if (notifyScheduled) clearTimeout(notifyScheduled);
     clearAuthorization();
