@@ -126,7 +126,7 @@ test("B1: election owner with a small remaining budget must not truncate the sha
   assert.equal(store.scheduledBackoffUntil("a"), 0, "B1: a truncated initiator budget must not schedule backoff");
   assert.equal(store.getUnavailability("a"), undefined);
   // 每次尝试超时不得取自发起者剩余预算（旧代码会收到 ≈400ms）。
-  assert.ok(calls.every((c) => (c.timeoutMs ?? 0) >= 27_000), `per-attempt timeout must be store-owned, got ${JSON.stringify(calls.map((c) => c.timeoutMs))}`);
+  assert.ok(calls.every((c) => c.timeoutMs === 30_000), `per-attempt timeout must be exactly the store-owned 30s, got ${JSON.stringify(calls.map((c) => c.timeoutMs))}`);
 });
 
 /**
@@ -149,7 +149,80 @@ test("B1: refresh owner with a small remaining budget must not truncate the shar
   assert.equal(samples[0]?.source, "live", "election joiner gets the real upstream success");
   assert.equal(store.readFailure("a"), undefined, "B1 reverse: no readFailure from a truncated initiator budget");
   assert.equal(store.scheduledBackoffUntil("a"), 0);
-  assert.ok(calls.every((c) => (c.timeoutMs ?? 0) >= 27_000), `per-attempt timeout must be store-owned, got ${JSON.stringify(calls.map((c) => c.timeoutMs))}`);
+  assert.ok(calls.every((c) => c.timeoutMs === 30_000), `per-attempt timeout must be exactly the store-owned 30s, got ${JSON.stringify(calls.map((c) => c.timeoutMs))}`);
+});
+
+/**
+ * B1/R3（M1 敏感）：小超时的无 signal 调用方（切号前核验式：12s、1 次重试、退避 1s，自建上限 25s）做发起方，
+ * refresh 做加入方；上游 20s 应答（落在「发起方名义单次 12s < 20s < store 单次 30s」区间）。
+ * 用假时钟确定性建模该区间（不赌真实计时、不给并行套件加压）：backend 严格执行 timeoutMs，到点拒绝。
+ * 真实代码：backend 恒收 store 级 30_000ms，20s 成功，refresh 拿到真实结果。
+ * 最小变异 M1（仅把 backend 超时换回调用方 timeoutMs=12s）下：backend 收 12_000ms → 值断言立即变红。
+ */
+test("B1/R3: a small-timeout no-signal initiator must not truncate the shared read for the refresh joiner (M1-sensitive)", { timeout: 8_000 }, async () => {
+  let clock = 0;
+  let nextId = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const fakeSet = (fn: () => void, ms: number) => { const id = nextId++; timers.set(id, { at: clock + ms, fn }); return id; };
+  const fakeClear = (id: number) => { timers.delete(id); };
+  const advance = (ms: number) => {
+    const target = clock + ms;
+    for (;;) {
+      let due: { id: number; at: number; fn: () => void } | undefined;
+      for (const [id, t] of timers) if (t.at <= target && (!due || t.at < due.at)) due = { id, ...t };
+      if (!due) break;
+      clock = due.at;
+      timers.delete(due.id);
+      due.fn();
+    }
+    clock = target;
+  };
+
+  const calls: Array<{ id: string; timeoutMs?: number }> = [];
+  const backend: BackendLike = {
+    async listAccounts() { return accounts(["active", "a"]); },
+    fetchQuota(id, timeoutMs, signal) {
+      calls.push({ id, timeoutMs });
+      return new Promise<BackendQuota>((resolve, reject) => {
+        let settled = false;
+        let timeoutTimer: number | undefined;
+        let upstreamTimer: number | undefined;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          if (timeoutTimer !== undefined) fakeClear(timeoutTimer);
+          if (upstreamTimer !== undefined) fakeClear(upstreamTimer);
+          signal?.removeEventListener("abort", onAbort);
+          fn();
+        };
+        const onAbort = () => finish(() => reject(new BackendError("TIMEOUT", { temporary: true })));
+        timeoutTimer = fakeSet(() => finish(() => reject(new BackendError("TIMEOUT", { temporary: true }))), timeoutMs ?? 30_000);
+        upstreamTimer = fakeSet(() => finish(() => resolve(quota(now0))), 20_000); // 上游 20s 应答
+        if (signal?.aborted) { onAbort(); return; }
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+  };
+  const store = new QuotaStore(backend, { now: () => now0, sleep: async () => {} });
+  await store.syncAccounts();
+
+  const verification = store.fetchAccountQuota("a", 12_000, { retries: 1, retryDelaysMs: [1_000] }); // 无 signal 发起方
+  await flush();
+  const refresh = store.refreshAll("scheduled", "a"); // joiner，预算 40s
+  await flush();
+  assert.ok(calls.length >= 1, "the initiator started the shared read");
+
+  advance(20_000); // 上游应答：> 发起方名义 12s，< store 单次 30s
+  await flush();
+  // M1 最小变异（backend 超时换回调用方 12s）在此立即变红；真实代码恒为 store 级 30s。
+  assert.ok(calls.every((c) => c.timeoutMs === 30_000), `backend must receive the store-owned 30s (M1 kills this), got ${JSON.stringify(calls.map((c) => c.timeoutMs))}`);
+
+  const result = await verification; // 20s < 25s 自建上限 → 真实成功
+  assert.ok(result.groups.length > 0);
+  await refresh;
+  assert.equal(store.refreshView()?.accounts?.[0]?.status, "updated", "refresh joiner gets the real 20s upstream success");
+  assert.equal(store.readFailure("a"), undefined);
+  assert.equal(store.scheduledBackoffUntil("a"), 0);
 });
 
 /**

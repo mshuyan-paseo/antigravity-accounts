@@ -297,6 +297,13 @@ interface SharedReadWaiter {
 }
 
 /**
+ * A read error carries the real upstream failure the shared read had already observed when the caller's
+ * OWN wait was cancelled (fix-r4 rework2 R1). A budget-truncated scheduled refresh paces backoff on this
+ * real failure, never on the internal cancellation itself (I5/I6).
+ */
+type QuotaReadError = BackendError & { observedRealError?: BackendError };
+
+/**
  * Per-account single-flight shared read (state model: design/antigravity-accounts.md).
  * The underlying read owns an INTERNAL AbortController; callers only cancel their own wait.
  * The read is aborted only when the last waiter leaves or the store/account is disposed.
@@ -314,6 +321,8 @@ interface SharedRead {
   suppressAccounting: boolean;
   /** Most recent REAL upstream failure (never a synthetic cancellation timeout, never a lock). */
   lastRealError: BackendError | undefined;
+  /** Settle-once cancellation accounting; invoked synchronously by #cancelSharedRead (R1) and idempotently by the task catch. */
+  settleCancelled: () => void;
 }
 
 /**
@@ -425,12 +434,16 @@ export class QuotaStore {
   }
 
   #rememberHealth(accountId: string, next: AccountUnavailability): void {
+    // R2 (C4/C5/I10): never write health for a removed account or a disposed store.
+    if (this.#disposed || !this.getAccount(accountId)) return;
     const old = this.#observedHealth.get(accountId);
     if (old && ["validation-required", "needs-auth", "banned"].includes(old.kind) && next.kind === "restricted") return;
     this.#observedHealth.set(accountId, old?.kind === next.kind ? { ...old, ...next } : next);
   }
 
   #recordReadFailure(accountId: string, error: BackendError): void {
+    // R2 (C4/C5/I10): never record a failure for a removed account or a disposed store.
+    if (this.#disposed || !this.getAccount(accountId)) return;
     const streak = (this.#readFailures.get(accountId)?.streak ?? 0) + 1;
     const at = this.#now();
     this.#readFailures.set(accountId, {
@@ -457,6 +470,8 @@ export class QuotaStore {
     this.#readFailures.delete(accountId);
     this.#lastProbeAt.delete(accountId);
     this.#scheduledBackoff.delete(accountId);
+    // R2: lastTransientFailureIds is an array (not a per-account Map); drop the removed id too (I10).
+    this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
   }
 
   invalidateAccount(accountId: string): void {
@@ -478,6 +493,11 @@ export class QuotaStore {
     shared.cancelled = true;
     if (reason !== "last-waiter") shared.suppressAccounting = true;
     shared.controller.abort();
+    // R1: settle synchronously (settle-once guarded) so a real failure observed before the cancellation
+    // is recorded at the moment the last waiter leaves / dispose / removal — not in a later microtask.
+    // This eliminates the race where a refresh reads readFailure before it lands. The task catch calls
+    // settleCancelled again idempotently (no-op once settled).
+    shared.settleCancelled();
   }
 
   /** Unix ms until which scheduled (background) reads of this account are backed off; 0 = none. */
@@ -486,9 +506,9 @@ export class QuotaStore {
   }
 
   #bumpScheduledBackoff(accountId: string): void {
-    // S1 (C4): a refresh failure settling after the account was removed must not write the gone account
-    // back into scheduledBackoff. Account presence is the authoritative signal (C5).
-    if (!this.getAccount(accountId)) return;
+    // S1/R2 (C4/C5): a refresh failure settling after the account was removed or the store disposed must
+    // not write the gone account back into scheduledBackoff. Account presence is the authoritative signal.
+    if (this.#disposed || !this.getAccount(accountId)) return;
     const streak = (this.#scheduledBackoff.get(accountId)?.streak ?? 0) + 1;
     this.#scheduledBackoff.set(accountId, {
       streak,
@@ -561,6 +581,20 @@ export class QuotaStore {
     timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
     options: QuotaReadOptions = {},
   ): Promise<NormalizedAccountQuota> {
+    return this.#fetchAccountQuotaCore(accountId, timeoutMs, options);
+  }
+
+  /**
+   * Private core of fetchAccountQuota (fix-r4 rework2 R1); public signature/behavior unchanged. When the
+   * caller's OWN wait is cancelled, it passes the real upstream failure this shared read had already
+   * observed (accounting not suppressed) to the caller via `observedRealError` on the thrown error, so a
+   * budget-truncated scheduled refresh can pace backoff on the real failure, never on the cancellation.
+   */
+  async #fetchAccountQuotaCore(
+    accountId: string,
+    timeoutMs: number,
+    options: QuotaReadOptions,
+  ): Promise<NormalizedAccountQuota> {
     const deadlineError = new BackendError("TIMEOUT", { temporary: true });
     // A caller whose own signal already fired (or a disposed store) gets "cancelled" immediately.
     if (this.#disposed || options.signal?.aborted) throw deadlineError;
@@ -603,6 +637,14 @@ export class QuotaStore {
     }
     try {
       return await awaitWithAbort(shared.task, waitSignal, deadlineError);
+    } catch (error) {
+      // R1: pass the real upstream failure THIS shared read already observed (when accounting is not
+      // suppressed) to the caller before re-throwing. A budget-truncated scheduled refresh paces backoff
+      // on this real failure, never on the internal cancellation itself (I5/I6).
+      if (error instanceof BackendError && !shared.suppressAccounting && shared.lastRealError) {
+        (error as QuotaReadError).observedRealError = shared.lastRealError;
+      }
+      throw error;
     } finally {
       if (ownTimer !== undefined) clearTimeout(ownTimer);
       shared.waiters.delete(waiter);
@@ -629,6 +671,7 @@ export class QuotaStore {
       cancelled: false,
       suppressAccounting: false,
       lastRealError: undefined,
+      settleCancelled: undefined!,
     };
     const account = maskedAccount(this.getAccount(accountId)?.email);
     // Store-owned retry policy and per-attempt timeout (fix-r4 review B1): no caller parameter decides
@@ -660,8 +703,14 @@ export class QuotaStore {
       // not write state for a gone account/store. The waiter still receives the real result; only the
       // accounting is suppressed (the abort cannot undo a race the success side already won).
       if (shared.cancelled && shared.suppressAccounting) return;
+      // R2 (C4/C5/I10): never write state for a removed account or a disposed store.
+      if (this.#disposed || !this.getAccount(accountId)) return;
       this.#liveQuotas.set(accountId, normalized);
       this.#readFailures.delete(accountId);
+      // R1: any real success clears the scheduled backoff synchronously, so a refresh that left early
+      // (budget) and paced backoff on a real failure cannot leave a stale backoff after another waiter's
+      // later attempt succeeds.
+      this.#scheduledBackoff.delete(accountId);
       // Any successful read recovers the host-level degraded state immediately.
       this.#hostHealth.recordSuccess();
       if (!options.deferHealthConfirmation) {
@@ -684,6 +733,8 @@ export class QuotaStore {
       // and account-removal suppress even that so nothing is written for a gone account/store.
       if (!shared.suppressAccounting && shared.lastRealError) this.#recordReadFailure(accountId, shared.lastRealError);
     };
+    // R1: expose the settle-once cancellation accounting so #cancelSharedRead can settle synchronously.
+    shared.settleCancelled = settleCancelled;
     const task = (async () => {
       let attempt = 0;
       let normalized: NormalizedAccountQuota;
@@ -892,6 +943,9 @@ export class QuotaStore {
       const diagnose = new Map<number, { id: string; reason: RefreshReadingView["reason"]; probe: boolean }>();
       const remainingMs = () => Math.max(0, Math.floor(deadline - performance.now()));
       const tryAccount = async (acct: BackendAccount, index: number, pass: "initial" | "recovery") => {
+        // R2 (C4/C5/I10): a removed account or disposed store must not be read, queued for recovery,
+        // written as updated, or paced. Guards the recovery pass re-reading an account removed mid-read.
+        if (this.#disposed || !this.getAccount(acct.id)) return;
         const remaining = remainingMs();
         if (!remaining || signal.aborted) {
           updateRow(index, { status: "failed", reason: "timeout" });
@@ -954,14 +1008,23 @@ export class QuotaStore {
             if (remainingLock) throw new BackendError("INVALID_RESPONSE", { unavailability: remainingLock });
             this.#observedHealth.delete(acct.id);
           }
+          // R2: the account may have been removed/disposed during the read (or the recheck sync).
+          if (this.#disposed || !this.getAccount(acct.id)) return;
           if (origin === "scheduled") this.#scheduledBackoff.delete(acct.id);
           updateRow(index, { status: "updated", fetchedAt: new Date(quota.fetchedAt).toISOString() });
           cycleOutcome.set(index, "success");
         } catch (error) {
-          // I6: only a REAL upstream failure paces future scheduled reads. When this refresh's own
-          // budget/dispose cancelled the wait (signal.aborted), the timeout is an internal cancellation
-          // and must not bump the backoff (C2: cancellation never penalizes the account).
-          if (origin === "scheduled" && !signal.aborted && isScheduledBackoffFailure(error)) this.#bumpScheduledBackoff(acct.id);
+          // R2: a removed/disposed account must not be paced, queued for recovery, or written.
+          if (this.#disposed || !this.getAccount(acct.id)) return;
+          // I6/R1: only a REAL upstream failure paces future scheduled reads. When this refresh's own
+          // budget/dispose cancelled the wait (signal.aborted), pace backoff ONLY if the shared read had
+          // already observed a real upstream failure before the truncation (observedRealError). A pure
+          // internal cancellation with no real failure never penalizes the account (I5).
+          const observedRealError = (error as QuotaReadError).observedRealError;
+          if (origin === "scheduled" && (
+            (!signal.aborted && isScheduledBackoffFailure(error)) ||
+            (signal.aborted && observedRealError !== undefined && isScheduledBackoffFailure(observedRealError))
+          )) this.#bumpScheduledBackoff(acct.id);
           const reason = mapFailureReason(error);
           const transient = error instanceof BackendError && !error.unavailability && (error.temporary || error.code === "BUSY");
           if (pass === "initial" && transient && reason !== "rate-limited" && !signal.aborted && !reducedProbing) {
