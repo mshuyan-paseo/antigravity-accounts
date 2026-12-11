@@ -40,6 +40,21 @@ export interface StandbySample {
   quota?: NormalizedAccountQuota;
 }
 
+/**
+ * Account-free summary of one election sampling round, for a single structured daemon log line.
+ * `retriedSucceeded` counts accounts whose attempt failed but a later retry succeeded — the exact
+ * shape that attempt-level failure lines alone used to misreport as "election failed".
+ */
+export interface ElectionSampleSummary {
+  candidates: number;
+  live: number;
+  cache: number;
+  skipped: number;
+  retriedSucceeded: number;
+  budgetExceeded: boolean;
+  durationMs: number;
+}
+
 const PROBE_COOLDOWN_MS = 15 * 60_000;
 const PROBE_TIMEOUT_MS = 15_000;
 export const STANDBY_CACHE_MAX_AGE_MS = 15 * 60_000;
@@ -52,6 +67,8 @@ const REFRESH_FETCH_TIMEOUT_MS = 27_000;
 const REFRESH_BUDGET_MS = 40_000;
 export const REFRESH_ACCOUNT_SYNC_TIMEOUT_MS = 3_000;
 const ELECTION_FETCH_TIMEOUT_MS = 30_000;
+/** Total wall-clock budget for one election sampling round (same scale as the 40s refresh budget). */
+export const ELECTION_TOTAL_BUDGET_MS = 35_000;
 const RETRY_BACKOFF_MS = [1_500, 3_500, 5_000] as const;
 const SECOND_PASS_DELAY_MS = 1_500;
 const LOW_THRESHOLD = 0.10;
@@ -433,6 +450,8 @@ export class QuotaStore {
        * callers keep their cached verdict / pending notice while backed off.
        */
       respectReadBackoff?: boolean;
+      /** Per-attempt instrumentation (same event as onRead); used by election sampling stats. */
+      onAttempt?: (event: QuotaReadEvent) => void;
     } = {},
   ): Promise<NormalizedAccountQuota> {
     const active = this.#inFlight.get(accountId);
@@ -457,7 +476,7 @@ export class QuotaStore {
         const started = performance.now();
         const emit = (result: QuotaReadEvent["result"], error?: unknown) => {
           const backendError = error instanceof BackendError ? error : undefined;
-          this.#onRead?.({
+          const event: QuotaReadEvent = {
             account,
             source: options.source ?? "direct",
             attempt: attempt + 1,
@@ -467,7 +486,9 @@ export class QuotaStore {
             reason: result === "failed" ? backendError?.failureKind ?? backendError?.unavailability?.kind ?? backendError?.code ?? "UNEXPECTED" : undefined,
             httpStatus: backendError?.httpStatus,
             transportCode: backendError?.transportCode,
-          });
+          };
+          this.#onRead?.(event);
+          options.onAttempt?.(event);
         };
         try {
           const raw = await awaitWithAbort(this.#backend.fetchQuota(accountId, timeoutMs, options.signal), options.signal, deadlineError);
@@ -510,14 +531,22 @@ export class QuotaStore {
           if (error instanceof BackendError && error.unavailability) this.#rememberHealth(accountId, error.unavailability);
           const retryable = error instanceof BackendError && !error.unavailability &&
             (error.code === "TIMEOUT" || error.code === "BUSY" || error.temporary);
-          if (!retryable || attempt >= maxRetries) {
+          if (!retryable || attempt >= maxRetries || options.signal?.aborted) {
             // One read-failure record per failed call (not per internal retry attempt).
             if (error instanceof BackendError && !error.unavailability) this.#recordReadFailure(accountId, error);
             throw error;
           }
           const delayMs = delays[Math.min(attempt, delays.length - 1)] ?? 1_500;
           attempt++;
-          await this.#sleep(delayMs);
+          try {
+            await awaitWithAbort(this.#sleep(delayMs), options.signal, deadlineError);
+          } catch (waitError) {
+            if (!options.signal?.aborted) throw waitError;
+            // Cancelled during the retry backoff: no further attempt is issued; the original
+            // failure stays the truthful record (one record per failed call).
+            if (error instanceof BackendError && !error.unavailability) this.#recordReadFailure(accountId, error);
+            throw error;
+          }
         }
       }
       this.#liveQuotas.set(accountId, normalized);
@@ -867,50 +896,113 @@ export class QuotaStore {
   /**
    * Refreshes standby accounts with bounded concurrency (2) for election; falls back to recent valid cache
    * on transient network/timeout errors so a single flaky fetch doesn't drop an earlier-reset candidate.
+   *
+   * The whole round is bounded by a total wall-clock budget (default ELECTION_TOTAL_BUDGET_MS) and an
+   * optional external AbortSignal (plugin dispose). When the budget fires or the caller cancels,
+   * in-flight reads are aborted, queued accounts are never started, and every unfinished account
+   * still gets the existing ≤15min valid-cache fallback or a `budget-exceeded` / `timeout` skip.
+   * Cancellation never writes an account unavailability lock, so the live-verification safety chain
+   * before a destructive switch (isTargetFreshForSwitch) is unchanged.
    */
   async sampleCandidatesForElection(
     excludeAccountId: string,
     timeoutMs = ELECTION_FETCH_TIMEOUT_MS,
     skipAccountIds?: ReadonlySet<string>,
+    options: {
+      totalBudgetMs?: number;
+      signal?: AbortSignal;
+      onSummary?: (summary: ElectionSampleSummary) => void;
+    } = {},
   ): Promise<StandbySample[]> {
     const now = this.#now();
     const candidates = this.#accounts.filter((a) => a.id !== excludeAccountId);
     const samples: StandbySample[] = new Array(candidates.length);
-    await this.#runConcurrent(candidates, ELECTION_CONCURRENCY, async (acct, index) => {
-      if (skipAccountIds?.has(acct.id)) {
-        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "excluded-target-failed" };
-        return;
+    const totalBudgetMs = options.totalBudgetMs ?? ELECTION_TOTAL_BUDGET_MS;
+    const started = performance.now();
+    const deadline = started + totalBudgetMs;
+    const controller = new AbortController();
+    let budgetExceeded = false;
+    let retriedSucceeded = 0;
+    const cancel = () => controller.abort();
+    if (options.signal?.aborted) cancel();
+    else options.signal?.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(() => {
+      budgetExceeded = true;
+      controller.abort();
+    }, Math.max(0, totalBudgetMs));
+    const cacheOrSkip = (acct: BackendAccount, index: number, reason: string) => {
+      const cached = this.getQuota(acct.id);
+      if (cached && !cached.forbidden && !cached.restricted && now - cached.fetchedAt <= STANDBY_CACHE_MAX_AGE_MS) {
+        samples[index] = { accountId: acct.id, email: acct.email, source: "cache", quota: cached };
+      } else {
+        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: reason };
       }
-      const excluded = this.getUnavailability(acct.id);
-      if (excluded) {
-        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: excluded.kind, unavailability: excluded };
-        return;
-      }
-      try {
-        const quota = await this.fetchAccountQuota(acct.id, timeoutMs, { retries: 1, retryDelaysMs: [1_000], source: "election" });
-        const unavailable = this.getUnavailability(acct.id);
-        if (unavailable || quota.forbidden || quota.restricted) {
-          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: unavailable?.kind ?? "restricted", unavailability: unavailable };
+    };
+    try {
+      await this.#runConcurrent(candidates, ELECTION_CONCURRENCY, async (acct, index) => {
+        if (skipAccountIds?.has(acct.id)) {
+          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "excluded-target-failed" };
           return;
         }
-        samples[index] = { accountId: acct.id, email: acct.email, source: "live", quota };
-      } catch (error) {
-        const code = error instanceof BackendError ? error.code : undefined;
-        const transient = error instanceof BackendError ? (code === "TIMEOUT" || error.temporary) : false;
-        const unavailable = this.getUnavailability(acct.id);
-        if (unavailable) {
-          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: unavailable.kind, unavailability: unavailable };
+        const excluded = this.getUnavailability(acct.id);
+        if (excluded) {
+          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: excluded.kind, unavailability: excluded };
           return;
         }
-        const cached = transient ? this.getQuota(acct.id) : undefined;
-        if (cached && !cached.forbidden && !cached.restricted && now - cached.fetchedAt <= STANDBY_CACHE_MAX_AGE_MS) {
-          samples[index] = { accountId: acct.id, email: acct.email, source: "cache", quota: cached };
+        const remainingMs = Math.max(0, deadline - performance.now());
+        if (controller.signal.aborted || remainingMs <= 0) {
+          // Cancelled before this account started: no observation happens, so no read failure is
+          // recorded; the existing cache fallback still applies.
+          cacheOrSkip(acct, index, budgetExceeded ? "budget-exceeded" : "timeout");
           return;
         }
-        samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: code?.toLowerCase() ?? "read-failed" };
-      }
-    }, REFRESH_STAGGER_MS);
-    return samples;
+        let attemptFailures = 0;
+        try {
+          const quota = await this.fetchAccountQuota(acct.id, Math.min(timeoutMs, remainingMs), {
+            retries: 1, retryDelaysMs: [1_000], source: "election", signal: controller.signal,
+            onAttempt: (event) => { if (event.result === "failed") attemptFailures++; },
+          });
+          const unavailable = this.getUnavailability(acct.id);
+          if (unavailable || quota.forbidden || quota.restricted) {
+            samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: unavailable?.kind ?? "restricted", unavailability: unavailable };
+            return;
+          }
+          if (attemptFailures > 0) retriedSucceeded++;
+          samples[index] = { accountId: acct.id, email: acct.email, source: "live", quota };
+        } catch (error) {
+          const transient = error instanceof BackendError && (error.code === "TIMEOUT" || error.temporary);
+          const unavailable = this.getUnavailability(acct.id);
+          if (unavailable) {
+            samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: unavailable.kind, unavailability: unavailable };
+            return;
+          }
+          const cached = transient ? this.getQuota(acct.id) : undefined;
+          if (cached && !cached.forbidden && !cached.restricted && now - cached.fetchedAt <= STANDBY_CACHE_MAX_AGE_MS) {
+            samples[index] = { accountId: acct.id, email: acct.email, source: "cache", quota: cached };
+            return;
+          }
+          // One shared failure vocabulary with the refresh view and readFailure tracking;
+          // abort-induced cutoffs name their source instead of a backend error code.
+          const skipReason = controller.signal.aborted
+            ? (budgetExceeded ? "budget-exceeded" : "timeout")
+            : error instanceof BackendError ? readFailureKindOf(error) : "read-failed";
+          samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason };
+        }
+      }, REFRESH_STAGGER_MS, controller.signal);
+      options.onSummary?.({
+        candidates: candidates.length,
+        live: samples.filter((s) => s.source === "live").length,
+        cache: samples.filter((s) => s.source === "cache").length,
+        skipped: samples.filter((s) => s.source === "skipped").length,
+        retriedSucceeded,
+        budgetExceeded,
+        durationMs: Math.round(performance.now() - started),
+      });
+      return samples;
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", cancel);
+    }
   }
 
   toUiAccounts(): Account[] {

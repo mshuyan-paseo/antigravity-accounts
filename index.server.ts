@@ -12,7 +12,7 @@ import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
 import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
 import { asCommandArray, isAntigravityProvider, isStandardAgyLaunchCommand, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
-import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
+import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type ElectionSampleSummary, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
@@ -143,6 +143,17 @@ function formatElectionSummary(audit: ElectionAuditEntry | undefined, accounts: 
   return top ? `${prefix}${chosen}；候选：${top}` : `${prefix}${chosen}`;
 }
 
+/**
+ * One structured, account-free daemon log line per election sampling + decision. Attempt-level
+ * failure lines alone used to misreport "first attempt failed, retry succeeded" as an election
+ * failure; this summary makes the final outcome (live/cache/skipped, retry successes, budget,
+ * decision reasonCode, duration) reconstructable from the daemon log. Election paths are
+ * low-frequency (at most one sampling per tick plus cooldown gates), so no extra throttle is needed.
+ */
+export function electionLogLine(summary: ElectionSampleSummary, reasonCode: string): string {
+  return "[antigravity-accounts] election " + JSON.stringify({ ...summary, reasonCode });
+}
+
 function recoveryOutcomeDetail(outcome: { reason?: string; skipped?: boolean }): string {
   if (outcome.skipped &&
       outcome.reason !== "workspace-missing" && outcome.reason !== "session-missing" && outcome.reason !== "skipped-by-user") {
@@ -196,6 +207,9 @@ export default function contribute(server: PluginServerContext) {
   });
   const stateStore = new StateStore(dataDir);
   const epoch = randomUUID();
+  // Instance-level cancellation for election sampling: dispose aborts in-flight rounds immediately
+  // instead of waiting for the backend subprocess teardown to fail the pending requests.
+  const electionSamplingAbort = new AbortController();
 
   let revision = 0;
   // Launch management: the official wrap is primary; a legacy config override that has not been
@@ -361,7 +375,10 @@ export default function contribute(server: PluginServerContext) {
   function startBackgroundStandbyPrefetch(excludeAccountId: string): void {
     if (disposed || standbyPrefetchPromise) return;
     lastCandidateSampleAt = Date.now();
-    const task = quotaStore.sampleCandidatesForElection(excludeAccountId, 25_000)
+    const task = quotaStore.sampleCandidatesForElection(excludeAccountId, 25_000, undefined, {
+      signal: electionSamplingAbort.signal,
+      onSummary: (summary) => console.warn(electionLogLine(summary, "prefetch")),
+    })
       .then(() => undefined)
       .catch(() => undefined)
       .finally(() => {
@@ -503,7 +520,11 @@ export default function contribute(server: PluginServerContext) {
 
       let decision = cachedDecision;
       if (!canUseFastPathSwitch(cachedDecision, cachedCandidates, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
-        const candidates = await quotaStore.sampleCandidatesForElection(excludeBaseId, 25_000, skipSet);
+        let sampleSummary: ElectionSampleSummary | undefined;
+        const candidates = await quotaStore.sampleCandidatesForElection(excludeBaseId, 25_000, skipSet, {
+          signal: electionSamplingAbort.signal,
+          onSummary: (s) => { sampleSummary = s; },
+        });
         const sampleNow = Date.now();
         lastCandidateSampleAt = sampleNow;
         decision = electAccount({
@@ -518,6 +539,7 @@ export default function contribute(server: PluginServerContext) {
           excludedAccountIds,
           forceZeroSwitch: true,
         });
+        if (sampleSummary) console.warn(electionLogLine(sampleSummary, decision.reasonCode));
       }
 
       await recordElectionAudit(decision, excludeBaseId, priorAuditQuota, "target-fallback", excludedAccountIds);
@@ -1135,10 +1157,14 @@ export default function contribute(server: PluginServerContext) {
       now - lastCandidateSampleAt < WAIT_RESAMPLE_COOLDOWN_MS;
 
     let candidates: StandbySample[];
+    let sampleSummary: ElectionSampleSummary | undefined;
     if (skipLiveSampleForWait) {
       candidates = cached;
     } else {
-      candidates = await quotaStore.sampleCandidatesForElection(currentAccountId, 25_000);
+      candidates = await quotaStore.sampleCandidatesForElection(currentAccountId, 25_000, undefined, {
+        signal: electionSamplingAbort.signal,
+        onSummary: (s) => { sampleSummary = s; },
+      });
       lastCandidateSampleAt = Date.now();
     }
 
@@ -1154,6 +1180,7 @@ export default function contribute(server: PluginServerContext) {
       forceZeroSwitch: confirmedQuotaStops.length > 0,
     });
 
+    if (sampleSummary) console.warn(electionLogLine(sampleSummary, decision.reasonCode));
     await recordElectionAudit(decision, currentAccountId, latestCurrentQuota, triggerSource);
     return decision;
   }
@@ -1634,6 +1661,9 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     disposed = true;
+    // Abort in-flight election sampling first; each round clears its budget timer and removes
+    // its listener on this signal in finally, so nothing keeps running after unload.
+    electionSamplingAbort.abort();
     if (tickTimer) clearTimeout(tickTimer);
     if (notifyScheduled) clearTimeout(notifyScheduled);
     clearAuthorization();
