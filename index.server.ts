@@ -5,6 +5,7 @@ import {
   IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H, IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY,
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
+import { AccountProvider } from "./server/account-provider.ts";
 import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
@@ -346,6 +347,10 @@ export default function contribute(server: PluginServerContext) {
         if (quota.forbidden || quota.restricted) return { accountId: a.id, email: a.email, source: "skipped", skipReason: "account-not-ready" };
         return { accountId: a.id, email: a.email, source: "cache", quota };
       });
+
+  // account-provider v1 (P11): independent read-only endpoint + discovery file for local
+  // authenticated callers (e.g. agent-evolver). Auxiliary: its failure never degrades the plugin.
+  const accountProvider = new AccountProvider({ dataDir, backend });
 
   const broker = new RuntimeBroker(dataDir, {
     onChanged: notifySubscribers,
@@ -759,6 +764,9 @@ export default function contribute(server: PluginServerContext) {
         return;
       }
       await broker.start();
+      await accountProvider.start().catch((error) => {
+        console.warn("[antigravity-accounts] account-provider start failed: " + (error instanceof Error ? error.message : String(error)));
+      });
       await engine.initialize();
       await reconcileLaunchMode();
     } catch (error) {
@@ -1743,6 +1751,7 @@ export default function contribute(server: PluginServerContext) {
     clearAuthorization();
     engine.dispose();
     await Promise.all([
+      accountProvider.dispose(),
       broker.dispose(),
       backend.dispose(),
       paseoClient.dispose(),

@@ -91,6 +91,10 @@ export interface BackendAccount {
   id: string;
   email: string;
   name: string | null;
+  /** account-provider v1 (P11): backend ordering priority; absent on older responses. */
+  priority?: number;
+  /** account-provider v1 (P11): backend is_current flag; absent on older responses. */
+  isCurrent?: boolean;
   disabled: boolean;
   disabledReason?: string;
   disabledAt?: number;
@@ -221,6 +225,8 @@ function parseAccount(value: unknown): BackendAccount {
     id,
     email,
     name: asOptStr(d.name),
+    ...(typeof d.priority === "number" && Number.isFinite(d.priority) ? { priority: d.priority } : {}),
+    ...(d.is_current === true ? { isCurrent: true } : {}),
     disabled: d.disabled === true,
     disabledReason: safeBackendReason(d.disabled_reason, "needs-auth"),
     disabledAt: normalizedEpoch(d.disabled_at),
@@ -537,9 +543,17 @@ export class ManagedBackend {
   }
 
   async listAccounts(timeoutMs = 15_000, signal?: AbortSignal): Promise<BackendAccount[]> {
+    return (await this.listAccountsWithCurrent(timeoutMs, signal)).accounts;
+  }
+
+  /** account-provider v1 (P11): same read-only GET, also exposing the backend's current account. */
+  async listAccountsWithCurrent(timeoutMs = 15_000, signal?: AbortSignal): Promise<{ accounts: BackendAccount[]; currentAccountId: string | null }> {
     const data = asRecord(await this.#request("/api/accounts", { method: "GET", timeoutMs, signal }));
     if (!Array.isArray(data.accounts)) throw new BackendError("INVALID_RESPONSE");
-    return data.accounts.map(parseAccount);
+    const currentAccountId = typeof data.current_account_id === "string" && isAccountId(data.current_account_id)
+      ? data.current_account_id
+      : null;
+    return { accounts: data.accounts.map(parseAccount), currentAccountId };
   }
 
   async fetchQuota(accountId: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<BackendQuota> {

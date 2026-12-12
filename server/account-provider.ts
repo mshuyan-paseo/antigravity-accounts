@@ -1,0 +1,369 @@
+/**
+ * account-provider v1 (P11, ACCOUNT-PROVIDER-V1.md §2): a general, read-only, authenticated,
+ * versioned local endpoint answering two questions only — which accounts exist with their
+ * status/quota, and handing the agy login credential of one account to an authenticated local
+ * caller. It knows nothing about evolution/print-mode/marks; it never switches the global
+ * account, writes accounts, or touches any credential store.
+ *
+ * Independent endpoint + independent discovery file (`account-provider.json`); the frame shape
+ * mirrors RuntimeBroker (one JSON line per frame) but the protocol is NOT shared with agy-bridge.
+ * Discovery path for external callers: `<PASEO_HOME || ~/.paseo>/plugin-data/antigravity-accounts/`
+ * (same derivation as server/paseo-client.ts:253-254).
+ *
+ * Security: credentials exist only in memory and in the single response; the audit log records
+ * op / email / result code / time and NEVER any token material.
+ */
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { join } from "node:path";
+import { formatAgyTokenFile, type AgyTokenFile } from "./agy-token-format.ts";
+import type { BackendAccount, BackendQuota } from "./managed-backend.ts";
+
+export const ACCOUNT_PROVIDER_CONTRACT_VERSION = 1;
+const MAX_FRAME = 64 * 1024;
+const DEFAULT_PER_ACCOUNT_BUDGET_MS = 8_000;
+const DEFAULT_TOTAL_BUDGET_MS = 20_000;
+// Backend account ids are lowercase UUIDs (WinCredHelper.cs UuidPattern:23-26).
+const ACCOUNT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Audit integrity: only these op names may ever reach the audit log. Caller-supplied op strings
+// can be arbitrarily long or contain newlines (audit-line forgery), so anything else is "unknown".
+const AUDITED_OPS = new Set(["listAccounts", "refreshQuota", "issueAgyCredential"]);
+
+export type AccountProviderErrorCode =
+  | "UNAUTHORIZED" | "VERSION_MISMATCH" | "NOT_FOUND"
+  | "BACKEND_UNAVAILABLE" | "INVALID_REQUEST" | "INTERNAL";
+
+export interface AccountProviderBackend {
+  listAccountsWithCurrent(timeoutMs?: number): Promise<{ accounts: BackendAccount[]; currentAccountId: string | null }>;
+  fetchQuota(accountId: string, timeoutMs?: number): Promise<BackendQuota>;
+  accountJsonPath(accountId: string): string;
+}
+
+export interface AccountProviderOptions {
+  dataDir: string;
+  backend: AccountProviderBackend;
+  /** Audit sink; defaults to console.warn. Never receives token material. */
+  log?: (line: string) => void;
+  perAccountBudgetMs?: number;
+  totalBudgetMs?: number;
+}
+
+interface ProviderQuotaWindow { window: string; remainingFraction: number; resetTime: string }
+interface ProviderQuota {
+  lastUpdated: string | null;
+  groups: { name: string; windows: ProviderQuotaWindow[] }[];
+  stale?: true;
+}
+interface ProviderAccount {
+  id: string;
+  email: string;
+  priority: number;
+  isCurrent: boolean;
+  status: { disabled: boolean; banned: boolean; validationBlocked: boolean; forbidden: boolean };
+  quota: ProviderQuota | null;
+}
+
+function quotaView(quota: BackendQuota | null | undefined): ProviderQuota | null {
+  if (!quota) return null;
+  return {
+    lastUpdated: quota.lastUpdated == null ? null : new Date(quota.lastUpdated * 1000).toISOString(),
+    groups: quota.groups.map((group) => ({
+      name: group.name,
+      windows: group.buckets.map((bucket) => ({
+        window: bucket.window,
+        remainingFraction: bucket.remainingFraction,
+        resetTime: bucket.resetTime,
+      })),
+    })),
+  };
+}
+
+function accountView(account: BackendAccount, currentAccountId: string | null): ProviderAccount {
+  return {
+    id: account.id,
+    email: account.email,
+    priority: account.priority ?? 0,
+    isCurrent: account.isCurrent ?? account.id === currentAccountId,
+    status: {
+      disabled: account.disabled,
+      banned: account.banned === true,
+      validationBlocked: account.validationBlocked === true,
+      forbidden: account.quota?.forbidden === true,
+    },
+    quota: quotaView(account.quota),
+  };
+}
+
+function errorBody(code: AccountProviderErrorCode, message: string) {
+  return { error: { code, message } };
+}
+
+function pidExists(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("budget exceeded")), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
+export class AccountProvider {
+  readonly dataDir: string;
+  readonly token = randomBytes(32).toString("hex");
+  readonly address: string;
+  readonly transport: "unix" | "pipe";
+  readonly #backend: AccountProviderBackend;
+  readonly #log: (line: string) => void;
+  readonly #perAccountBudgetMs: number;
+  readonly #totalBudgetMs: number;
+  readonly #endpointFile: string;
+  readonly #sockets = new Set<Socket>();
+  #server: Server | null = null;
+  #disposed = false;
+
+  constructor(options: AccountProviderOptions) {
+    this.dataDir = options.dataDir;
+    this.#backend = options.backend;
+    this.#log = options.log ?? ((line) => console.warn(line));
+    this.#perAccountBudgetMs = options.perAccountBudgetMs ?? DEFAULT_PER_ACCOUNT_BUDGET_MS;
+    this.#totalBudgetMs = options.totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS;
+    const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
+    if (process.platform === "win32") {
+      this.transport = "pipe";
+      this.address = `\\\\.\\pipe\\paseo-agy-provider-${suffix}`;
+    } else {
+      this.transport = "unix";
+      this.address = join(this.dataDir, `provider-${suffix}.sock`);
+    }
+    this.#endpointFile = join(this.dataDir, "account-provider.json");
+  }
+
+  async start(): Promise<void> {
+    if (this.#server) throw new Error("account provider already started");
+    this.#disposed = false;
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    await this.#clearStaleEndpoint();
+    const server = createServer((socket) => this.#accept(socket));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.address, () => { server.off("error", reject); resolve(); });
+    });
+    this.#server = server;
+    if (this.transport === "unix") {
+      const { chmod } = await import("node:fs/promises");
+      await chmod(this.address, 0o600).catch(() => undefined);
+    }
+    await this.#writeEndpoint();
+  }
+
+  async dispose(): Promise<void> {
+    this.#disposed = true;
+    const server = this.#server;
+    this.#server = null;
+    for (const socket of this.#sockets) socket.destroy();
+    this.#sockets.clear();
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (this.transport === "unix") await unlink(this.address).catch(() => undefined);
+    try {
+      const raw = JSON.parse(await readFile(this.#endpointFile, "utf8")) as Record<string, unknown>;
+      if (raw.token === this.token) await unlink(this.#endpointFile);
+    } catch {
+      // Already removed or replaced by a newer instance.
+    }
+  }
+
+  /** Crash/reload recovery: a previous live instance gets a brief grace, then we overwrite. */
+  async #clearStaleEndpoint(): Promise<void> {
+    try {
+      const current = JSON.parse(await readFile(this.#endpointFile, "utf8")) as Record<string, unknown>;
+      const previousPid = typeof current.pid === "number" ? current.pid : null;
+      if (previousPid && previousPid !== process.pid && pidExists(previousPid)) {
+        for (let i = 0; i < 20; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          try { await readFile(this.#endpointFile, "utf8"); } catch { return; }
+        }
+      }
+    } catch {
+      // Missing or corrupt discovery file: overwrite below.
+    }
+    await unlink(this.#endpointFile).catch(() => undefined);
+  }
+
+  async #writeEndpoint(): Promise<void> {
+    const payload = JSON.stringify({
+      contractVersion: ACCOUNT_PROVIDER_CONTRACT_VERSION,
+      transport: this.transport,
+      address: this.address,
+      token: this.token,
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+    });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const handle = await open(this.#endpointFile, "wx", 0o600);
+        try { await handle.writeFile(payload); } finally { await handle.close(); }
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST" && attempt === 0) {
+          await unlink(this.#endpointFile).catch(() => undefined);
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
+  #audit(op: string, email: string | null, result: string): void {
+    // Never log frames, tokens, or credential material — op / email / result / time only.
+    this.#log(`[antigravity-accounts] account-provider op=${op} email=${email ?? "-"} result=${result} at=${new Date().toISOString()}`);
+  }
+
+  #accept(socket: Socket): void {
+    this.#sockets.add(socket);
+    socket.setEncoding("utf8");
+    let buffer = "";
+    let authenticated = false;
+    socket.on("error", () => {});
+    socket.once("close", () => this.#sockets.delete(socket));
+    const send = (value: unknown) => { if (!socket.destroyed) socket.write(`${JSON.stringify(value)}\n`); };
+    const fail = (code: AccountProviderErrorCode, message: string, op = "hello") => {
+      this.#audit(op, null, code);
+      send(errorBody(code, message));
+      socket.destroy();
+    };
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      for (;;) {
+        const nl = buffer.indexOf("\n");
+        if (nl === -1) break;
+        if (nl > MAX_FRAME) { socket.destroy(); return; }
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        if (!line.trim()) continue;
+        let frame: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(line) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { socket.destroy(); return; }
+          frame = parsed as Record<string, unknown>;
+        } catch {
+          socket.destroy();
+          return;
+        }
+        if (!authenticated) {
+          const supplied = typeof frame.token === "string" ? Buffer.from(frame.token, "utf8") : null;
+          const expected = Buffer.from(this.token, "utf8");
+          if (frame.op !== "hello" || !supplied || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+            fail("UNAUTHORIZED", "鉴权失败");
+            return;
+          }
+          if (frame.contractVersion !== ACCOUNT_PROVIDER_CONTRACT_VERSION) {
+            fail("VERSION_MISMATCH", "契约主版本不符");
+            return;
+          }
+          authenticated = true;
+          this.#audit("hello", null, "ok");
+          send({ ok: true, contractVersion: ACCOUNT_PROVIDER_CONTRACT_VERSION });
+          continue;
+        }
+        void this.#handle(socket, frame, send);
+      }
+      if (buffer.length > MAX_FRAME) socket.destroy();
+    });
+  }
+
+  async #handle(socket: Socket, frame: Record<string, unknown>, send: (value: unknown) => void): Promise<void> {
+    const op = typeof frame.op === "string" ? frame.op : "";
+    let email: string | null = null;
+    let result: AccountProviderErrorCode | "ok" = "ok";
+    try {
+      if (op === "listAccounts") {
+        const { accounts, currentAccountId } = await this.#backend.listAccountsWithCurrent();
+        send({ currentAccountId, accounts: accounts.map((account) => accountView(account, currentAccountId)) });
+      } else if (op === "refreshQuota") {
+        const ids = frame.ids;
+        if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !ACCOUNT_ID_RE.test(id))) {
+          result = "INVALID_REQUEST";
+          send(errorBody("INVALID_REQUEST", "ids 必须为账号 UUID 数组"));
+          return;
+        }
+        const { accounts, currentAccountId } = await this.#backend.listAccountsWithCurrent();
+        const byId = new Map(accounts.map((account) => [account.id, account]));
+        const unknown = (ids as string[]).find((id) => !byId.has(id));
+        if (unknown) {
+          result = "NOT_FOUND";
+          send(errorBody("NOT_FOUND", "账号不存在"));
+          return;
+        }
+        const deadline = Date.now() + this.#totalBudgetMs;
+        const refreshed: ProviderAccount[] = [];
+        for (const id of ids as string[]) {
+          const account = byId.get(id)!;
+          let quota = account.quota ?? null;
+          let stale = false;
+          const budget = Math.min(this.#perAccountBudgetMs, deadline - Date.now());
+          if (budget <= 0) {
+            stale = true;
+          } else {
+            try {
+              quota = await withTimeout(this.#backend.fetchQuota(id, budget), budget);
+            } catch {
+              stale = true;
+            }
+          }
+          const view = accountView(account, currentAccountId);
+          const quotaViewValue = quotaView(quota);
+          refreshed.push({
+            ...view,
+            quota: quotaViewValue && stale ? { ...quotaViewValue, stale: true } : quotaViewValue,
+          });
+        }
+        send({ currentAccountId, accounts: refreshed });
+      } else if (op === "issueAgyCredential") {
+        const id = frame.id;
+        if (typeof id !== "string" || !ACCOUNT_ID_RE.test(id)) {
+          result = "INVALID_REQUEST";
+          send(errorBody("INVALID_REQUEST", "id 必须为账号 UUID"));
+          return;
+        }
+        let raw: string;
+        try {
+          raw = await readFile(this.#backend.accountJsonPath(id), "utf8");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            result = "NOT_FOUND";
+            send(errorBody("NOT_FOUND", "账号不存在"));
+            return;
+          }
+          throw error;
+        }
+        const payload: AgyTokenFile | null = formatAgyTokenFile(raw, id);
+        if (!payload) {
+          result = "NOT_FOUND";
+          send(errorBody("NOT_FOUND", "账号不存在或当前不可颁发凭据"));
+          return;
+        }
+        email = payload.id_token_email;
+        send({ id, email, agyTokenFile: payload });
+      } else {
+        result = "INVALID_REQUEST";
+        send(errorBody("INVALID_REQUEST", "未知操作"));
+      }
+    } catch (error) {
+      // Backend transport/availability failures map to BACKEND_UNAVAILABLE; anything else is
+      // INTERNAL. Messages never include credential material or raw backend bodies.
+      const isBackend = op === "listAccounts" || op === "refreshQuota";
+      result = isBackend ? "BACKEND_UNAVAILABLE" : "INTERNAL";
+      send(errorBody(result, isBackend ? "账号后台不可用" : "内部错误"));
+    } finally {
+      this.#audit(AUDITED_OPS.has(op) ? op : "unknown", email, result);
+    }
+  }
+}
