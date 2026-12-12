@@ -1,7 +1,7 @@
 {
   "name": "antigravity-accounts",
   "private": true,
-  "version": "0.2.7",
+  "version": "0.3.0",
   "type": "module",
   "files": [
     "paseo-plugin.json",
