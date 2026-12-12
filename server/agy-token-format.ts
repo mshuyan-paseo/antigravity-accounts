@@ -83,7 +83,14 @@ export function formatAgyTokenFile(rawJson: string, expectedId: string): AgyToke
   let seconds = tryAsLong(token, "expiry_timestamp");
   if (seconds === null) return null;
   if (seconds > 10000000000) seconds = Math.floor(seconds / 1000);
-  if (seconds <= 0) return null;
+  // O4 (R1 review): year-9999 upper bound applied AFTER the millisecond heuristic,
+  // mirroring WinCredHelper.cs (DateTimeOffset.FromUnixTimeSeconds throws beyond
+  // 253402300799 = 9999-12-31T23:59:59Z, caught -> null) and linux-cred-helper.py
+  // (datetime.fromtimestamp OverflowError/OSError/ValueError -> None on Linux).
+  // Without it, Date would emit "+010000-..." / "+011476-..." expiries both helpers
+  // reject. On Windows the python CRT rejects even earlier (~year 3001); this port
+  // follows the C# semantics there (see the platform note in the parity tests).
+  if (seconds <= 0 || seconds > 253402300799) return null;
   let expiry: string;
   try {
     // C# "yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'" / python "%Y-%m-%dT%H:%M:%S.%fZ":

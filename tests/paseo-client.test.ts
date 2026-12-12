@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve, sep } from "node:path";
 import test from "node:test";
-import { asCommandArray, isAgyExecutablePath, isAntigravityProvider, isStandardAgyLaunchCommand, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultNodeExecutable, type HostApi } from "../server/paseo-client.ts";
+import { asCommandArray, isAgyExecutablePath, isAntigravityProvider, isStandardAgyLaunchCommand, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultNodeExecutable, resolvePaseoHome, type HostApi } from "../server/paseo-client.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 import { AGY_BRIDGE } from "../server/runtime-assets.generated.ts";
 
@@ -287,4 +287,55 @@ test("daemon.listen selects the first valid loopback and never a remote or inval
   assert.equal(selectLoopbackDaemonAddress("127.0.0.1:0, 127.0.0.1:65536, 127.0.0.1:1"), "127.0.0.1:1");
   assert.equal(selectLoopbackDaemonAddress("0.0.0.0:6767, 192.0.2.1:6768, localhost.invalid:6769"), undefined);
   assert.equal(selectLoopbackDaemonAddress("https://127.0.0.1:6767, [::1]:0"), undefined);
+});
+
+// ---- S6: PASEO_HOME normalization parity with the agent-evolver client ----
+
+// Read-only mirror of the authoritative client formula in agent-evolver
+// src/evolve/account-provider.ts (expandTildeHome + providerDiscoveryPath). Kept
+// byte-for-byte so this test proves cross-repo agreement without importing from
+// (or writing to) the external repository.
+function clientExpandTildeHome(value: string): string {
+  if (value === "~") return homedir();
+  if (value.startsWith("~/") || value.startsWith("~\\")) return join(homedir(), value.slice(2));
+  return value;
+}
+function clientProviderDiscoveryPath(env: NodeJS.ProcessEnv): string {
+  const override = typeof env.PASEO_HOME === "string" ? env.PASEO_HOME.trim() : "";
+  const home = override ? resolve(clientExpandTildeHome(override)) : join(homedir(), ".paseo");
+  return join(home, "plugin-data", "antigravity-accounts", "account-provider.json");
+}
+
+test("S6: resolvePaseoHome matches the agent-evolver discovery formula byte-for-byte (4 scenarios)", () => {
+  const spacedAbsolute = join(tmpdir(), "spaced paseo home");
+  const scenarios: { name: string; value: string | undefined }[] = [
+    { name: "tilde-prefixed", value: "~/custom-paseo" },
+    { name: "whitespace-padded absolute path with spaces", value: `  ${spacedAbsolute}  ` },
+    { name: "relative path", value: "rel-paseo" },
+    { name: "whitespace-only", value: "   " },
+    { name: "unset", value: undefined },
+  ];
+  for (const scenario of scenarios) {
+    const env: NodeJS.ProcessEnv = scenario.value === undefined ? {} : { PASEO_HOME: scenario.value };
+    const home = resolvePaseoHome(env);
+    // Byte-identical discovery path against the client formula (no paseoDir override:
+    // the plugin server has no sandbox-aware paseoDir, same as the client default).
+    assert.equal(
+      join(home, "plugin-data", "antigravity-accounts", "account-provider.json"),
+      clientProviderDiscoveryPath(env),
+      scenario.name,
+    );
+    // The constructor honors options.env injection (not just process.env).
+    const client = new PaseoLocalClient({ env });
+    assert.equal(client.home, home, scenario.name);
+    assert.equal(client.dataDir, join(home, "plugin-data", "antigravity-accounts"), scenario.name);
+  }
+  // Explicit expectations for the dispatch scenarios (platform-compatible absolute path).
+  assert.equal(resolvePaseoHome({ PASEO_HOME: "~/custom-paseo" }), join(homedir(), "custom-paseo"));
+  assert.equal(resolvePaseoHome({ PASEO_HOME: `  ${spacedAbsolute}  ` }), spacedAbsolute);
+  assert.equal(resolvePaseoHome({ PASEO_HOME: "rel-paseo" }), resolve("rel-paseo"));
+  assert.equal(resolvePaseoHome({ PASEO_HOME: "   " }), join(homedir(), ".paseo"));
+  assert.equal(resolvePaseoHome({}), join(homedir(), ".paseo"));
+  assert.equal(resolvePaseoHome({ PASEO_HOME: "~" }), homedir());
+  assert.equal(resolvePaseoHome({ PASEO_HOME: "~\\custom-paseo" }), join(homedir(), "custom-paseo"));
 });

@@ -341,6 +341,54 @@ test("frames: unknown op is INVALID_REQUEST; oversized frame destroys the connec
   await closed(socket);
 });
 
+// ---- O5: strict per-connection serialization (coalesced frames keep request order) ----
+
+test("O5: coalesced slow refreshQuota + fast listAccounts in one write answer strictly in order", async (t) => {
+  const { provider, backend, logs } = await startProvider(t, { perAccountBudgetMs: 2000, totalBudgetMs: 5000 });
+  const freshQuota = { lastUpdated: 1700000100, subscriptionTier: "PRO", forbidden: false, groups: [{ name: "Gemini Models", buckets: [{ id: "b1", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-13T00:00:00Z" }] }], models: [] };
+  backend.state.quotaImpl = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return freshQuota;
+  };
+  const socket = await dial(provider.address);
+  const r = reader(socket);
+  await hello(socket, r, provider.token);
+  // Both frames travel in ONE socket.write, i.e. one coalesced data chunk server-side.
+  socket.write(JSON.stringify({ op: "refreshQuota", ids: [ID] }) + "\n" + JSON.stringify({ op: "listAccounts" }) + "\n");
+  const first = await r.next();
+  const second = await r.next();
+  // Frame 1 must be the SLOW refreshQuota result (refreshed fraction 0.5, not stale)...
+  assert.equal(first.accounts.length, 1);
+  assert.equal(first.accounts[0].quota.groups[0].windows[0].remainingFraction, 0.5);
+  assert.equal(first.accounts[0].quota.stale, undefined);
+  // ...frame 2 the FAST listAccounts result (original cached fraction 0.9).
+  assert.equal(second.accounts.length, 1);
+  assert.equal(second.accounts[0].quota.groups[0].windows[0].remainingFraction, 0.9);
+  const refreshAudit = logs.findIndex((line) => line.includes("op=refreshQuota"));
+  const listAudit = logs.findIndex((line) => line.includes("op=listAccounts"));
+  assert.ok(refreshAudit !== -1 && listAudit !== -1 && refreshAudit < listAudit, "audit order must match request order");
+  socket.destroy();
+});
+
+test("O5: error frames never stall the serial chain for later frames", async (t) => {
+  const { provider, backend } = await startProvider(t);
+  backend.state.failList = true;
+  const socket = await dial(provider.address);
+  const r = reader(socket);
+  await hello(socket, r, provider.token);
+  // One coalesced write: a thrown backend failure followed by an invalid-request frame.
+  socket.write(JSON.stringify({ op: "listAccounts" }) + "\n" + JSON.stringify({ op: "refreshQuota", ids: ["not-a-uuid"] }) + "\n");
+  const first = await r.next();
+  const second = await r.next();
+  assert.equal(first.error.code, "BACKEND_UNAVAILABLE");
+  assert.equal(second.error.code, "INVALID_REQUEST");
+  // The chain survives: a later successful request still gets its response.
+  backend.state.failList = false;
+  const third = await call(socket, r, { op: "listAccounts" });
+  assert.equal(third.currentAccountId, ID);
+  socket.destroy();
+});
+
 // ---- conversion parity: TS port vs the two existing helpers ----
 
 const PARITY_VECTORS: { name: string; raw: string; id: string }[] = [
@@ -359,7 +407,27 @@ const PARITY_VECTORS: { name: string; raw: string; id: string }[] = [
   { name: "string-expiry", raw: accountFileFixture({ token: { access_token: ACCESS, refresh_token: REFRESH, expiry_timestamp: "1700000000" } }), id: ID },
   { name: "missing-refresh", raw: accountFileFixture({ token: { access_token: ACCESS, expiry_timestamp: 1700000000 } }), id: ID },
   { name: "bom-prefixed", raw: "\uFEFF" + accountFileFixture(), id: ID },
+  // O4: millisecond-heuristic pins. These large "seconds-looking" raw values exceed
+  // 10000000000, so ALL THREE implementations treat them as milliseconds (÷1000) and
+  // accept them (1978/1979 dates). Pinning them prevents a future raw-value upper bound
+  // from breaking the heuristic (and the existing millisecond-expiry vector).
+  { name: "ms-heuristic-253402300799", raw: accountFileFixture({ token: { access_token: ACCESS, refresh_token: REFRESH, expiry_timestamp: 253402300799 } }), id: ID },
+  { name: "ms-heuristic-253402300800", raw: accountFileFixture({ token: { access_token: ACCESS, refresh_token: REFRESH, expiry_timestamp: 253402300800 } }), id: ID },
+  { name: "ms-heuristic-300000000000", raw: accountFileFixture({ token: { access_token: ACCESS, refresh_token: REFRESH, expiry_timestamp: 300000000000 } }), id: ID },
+  // O4: the REAL year-9999 boundary, expressed as millisecond encodings so the
+  // normalized seconds land exactly on / beyond 253402300799 (9999-12-31T23:59:59Z).
+  { name: "year9999-max-ms", raw: accountFileFixture({ token: { access_token: ACCESS, refresh_token: REFRESH, expiry_timestamp: 253402300799000 } }), id: ID },
+  { name: "year9999-plus-one-ms", raw: accountFileFixture({ token: { access_token: ACCESS, refresh_token: REFRESH, expiry_timestamp: 253402300800000 } }), id: ID },
+  { name: "year11476-ms", raw: accountFileFixture({ token: { access_token: ACCESS, refresh_token: REFRESH, expiry_timestamp: 300000000000000 } }), id: ID },
 ];
+
+function payloadNoIdToken(expiry: string) {
+  return {
+    token: { access_token: ACCESS, token_type: "Bearer", refresh_token: REFRESH, expiry, expires_in: 3599 },
+    auth_method: "consumer",
+    id_token_email: "user@example.test",
+  };
+}
 
 test("conversion: TS port matches golden vectors derived from WinCredHelper.FormatAccountBytes", () => {
   const expected: Record<string, unknown> = {
@@ -368,6 +436,15 @@ test("conversion: TS port matches golden vectors derived from WinCredHelper.Form
     "no-id-token-key": { token: GOLDEN_PAYLOAD.token, auth_method: "consumer", id_token_email: "user@example.test" },
     "null-id-token-key": { token: GOLDEN_PAYLOAD.token, auth_method: "consumer", id_token_email: "user@example.test" },
     "bom-prefixed": GOLDEN_PAYLOAD,
+    // O4: millisecond-heuristic pins (raw > 10000000000 -> ÷1000 -> 1978/1979 dates).
+    "ms-heuristic-253402300799": payloadNoIdToken("1978-01-11T21:31:40.000000Z"),
+    "ms-heuristic-253402300800": payloadNoIdToken("1978-01-11T21:31:40.000000Z"),
+    "ms-heuristic-300000000000": payloadNoIdToken("1979-07-05T05:20:00.000000Z"),
+    // O4: year-9999 max is VALID per WinCredHelper.cs (FromUnixTimeSeconds accepts
+    // 253402300799). On win32 the live python helper rejects this single vector
+    // (CRT ~year-3001 limit) — see the platform note in the live-parity test below.
+    "year9999-max-ms": payloadNoIdToken("9999-12-31T23:59:59.000000Z"),
+    // year9999-plus-one-ms / year11476-ms fall through to the null branch below.
   };
   for (const vector of PARITY_VECTORS) {
     const actual = formatAgyTokenFile(vector.raw, vector.id);
@@ -392,6 +469,16 @@ function resolvePython(): string | null {
 test("conversion: TS port matches linux-cred-helper.format_account_bytes live on identical inputs", async (t) => {
   const python = resolvePython();
   if (!python) { t.skip("python not available on this host"); return; }
+  // O4 platform note (Windows CRT): on win32, datetime.fromtimestamp rejects normalized
+  // seconds >= 32536850400 (~3001-01-19T22:00:00Z), so "year9999-max-ms"
+  // (253402300799000 -> 253402300799s) is null in the python helper on Windows, while
+  // WinCredHelper.cs (pure arithmetic) and this TS port accept it. On win32 that single
+  // vector is asserted against the C# golden vector above; on other platforms it joins
+  // the live comparison. All other vectors (including both beyond-year-9999 nulls)
+  // are compared live on every platform.
+  const vectors = process.platform === "win32"
+    ? PARITY_VECTORS.filter((vector) => vector.name !== "year9999-max-ms")
+    : PARITY_VECTORS;
   const helperPath = join(repoRoot, "runtime", "linux-cred-helper.py");
   const script = [
     "import importlib.util, json, sys",
@@ -405,12 +492,12 @@ test("conversion: TS port matches linux-cred-helper.format_account_bytes live on
     "print(json.dumps(out))",
   ].join("\n");
   const result = spawnSync(python, ["-c", script], {
-    input: JSON.stringify(PARITY_VECTORS), encoding: "utf8",
+    input: JSON.stringify(vectors), encoding: "utf8",
     env: { ...process.env, PYTHONIOENCODING: "utf-8" },
   });
   assert.equal(result.status, 0, result.stderr);
   const pythonOutputs = JSON.parse(result.stdout);
-  PARITY_VECTORS.forEach((vector, index) => {
+  vectors.forEach((vector, index) => {
     assert.deepEqual(formatAgyTokenFile(vector.raw, vector.id), pythonOutputs[index], vector.name);
   });
 });

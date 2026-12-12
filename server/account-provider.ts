@@ -7,8 +7,8 @@
  *
  * Independent endpoint + independent discovery file (`account-provider.json`); the frame shape
  * mirrors RuntimeBroker (one JSON line per frame) but the protocol is NOT shared with agy-bridge.
- * Discovery path for external callers: `<PASEO_HOME || ~/.paseo>/plugin-data/antigravity-accounts/`
- * (same derivation as server/paseo-client.ts:253-254).
+ * Discovery path for external callers: `<normalized PASEO_HOME else ~/.paseo>/plugin-data/antigravity-accounts/`
+ * (same derivation as resolvePaseoHome in server/paseo-client.ts: trim + leading `~` expansion + resolve).
  *
  * Security: credentials exist only in memory and in the single response; the audit log records
  * op / email / result code / time and NEVER any token material.
@@ -231,6 +231,11 @@ export class AccountProvider {
     socket.setEncoding("utf8");
     let buffer = "";
     let authenticated = false;
+    // O5 (R1 review): frames on one connection are handled strictly in arrival order
+    // (F3 §3.1(5)): a slow request must never be overtaken by a later fast one when
+    // both coalesce into a single data chunk. Rejections are swallowed so an unexpected
+    // handler failure can never stall the chain (#handle already maps failures to responses).
+    let pending = Promise.resolve();
     socket.on("error", () => {});
     socket.once("close", () => this.#sockets.delete(socket));
     const send = (value: unknown) => { if (!socket.destroyed) socket.write(`${JSON.stringify(value)}\n`); };
@@ -273,7 +278,7 @@ export class AccountProvider {
           send({ ok: true, contractVersion: ACCOUNT_PROVIDER_CONTRACT_VERSION });
           continue;
         }
-        void this.#handle(socket, frame, send);
+        pending = pending.then(() => this.#handle(socket, frame, send)).catch(() => {});
       }
       if (buffer.length > MAX_FRAME) socket.destroy();
     });

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, posix, win32 } from "node:path";
+import { join, posix, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -249,9 +249,24 @@ export function selectLoopbackDaemonAddress(listen: unknown): string | undefined
   }
 }
 
+/**
+ * S6 (R1 review): single normalization point for PASEO_HOME, byte-identical to the
+ * agent-evolver client's providerDiscoveryPath formula (trim -> leading `~` expansion
+ * -> path.resolve). Empty or whitespace-only values fall back to the real user home
+ * default so both ends always compute the same discovery directory.
+ */
+export function resolvePaseoHome(env: NodeJS.ProcessEnv = process.env): string {
+  const override = typeof env.PASEO_HOME === "string" ? env.PASEO_HOME.trim() : "";
+  if (!override) return join(homedir(), ".paseo");
+  let expanded = override;
+  if (override === "~") expanded = homedir();
+  else if (override.startsWith("~/") || override.startsWith("~\\")) expanded = join(homedir(), override.slice(2));
+  return resolve(expanded);
+}
+
 export class PaseoLocalClient {
-  readonly home = process.env.PASEO_HOME || join(homedir(), ".paseo");
-  readonly dataDir = join(this.home, "plugin-data", "antigravity-accounts");
+  readonly home: string;
+  readonly dataDir: string;
   readonly #platform: NodeJS.Platform;
   readonly #execPath: string;
   readonly #env: NodeJS.ProcessEnv;
@@ -272,6 +287,8 @@ export class PaseoLocalClient {
     this.#platform = options.platform ?? process.platform;
     this.#execPath = options.execPath ?? process.execPath;
     this.#env = options.env ?? process.env;
+    this.home = resolvePaseoHome(this.#env);
+    this.dataDir = join(this.home, "plugin-data", "antigravity-accounts");
     this.#whichNodePaths = options.whichNodePaths;
     this.#systemNodePaths = options.systemNodePaths;
   }
