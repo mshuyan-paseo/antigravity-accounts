@@ -40,7 +40,7 @@ test("ui-contract: ① real antigravity-accounts client source is U1/U3/U4/U5a c
   assert.ok(result.scanned.some((file) => file.endsWith("accounts-screen.tsx")));
 });
 
-test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact line", async (t) => {
+test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact line (v3-r3: attribute + literal row)", async (t) => {
   const source = [
     'import { SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";',
     "export default function Fixture() {",
@@ -54,11 +54,43 @@ test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact 
   ].join("\n");
   const dir = await makeFixture(t, { "index.client.tsx": source });
   const result = checkUiContract(dir);
-  assert.equal(result.violations.length, 1);
-  const violation = result.violations[0]!;
-  assert.equal(violation.rule, "U1");
-  assert.equal(violation.line, lineOf(source, "trailing="));
-  assert.ok(violation.file.endsWith("index.client.tsx"));
+  // v3-r3 broadened U1: the trailing attribute itself AND the literal SettingsRow inside it
+  // are both flagged (heading-slot misuse quick hint), both at the attribute line.
+  assert.equal(result.violations.length, 2);
+  assert.ok(result.violations.every((v) => v.rule === "U1"));
+  assert.deepEqual(
+    result.violations.map((v) => v.line),
+    [lineOf(source, "trailing="), lineOf(source, "trailing=")],
+  );
+  assert.ok(result.violations.every((v) => v.file.endsWith("index.client.tsx")));
+});
+
+test("ui-contract: ② U1 (v3-r3) — SettingsGroup info/trailing literal cards and rows are flagged", async (t) => {
+  const source = [
+    'import { SettingsCard, SettingsGroup, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "export default function Fixture() {",
+    "  return (",
+    "    <SettingsGroup",
+    '      title="t"',
+    '      info={<SettingsCard><SettingsRow label="info card" /></SettingsCard>}',
+    '      trailing={<SettingsRow label="action" />}',
+    "    >",
+    '      <SettingsCard><SettingsRow label="body" /></SettingsCard>',
+    "    </SettingsGroup>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  const dir = await makeFixture(t, { "index.client.tsx": source });
+  const result = checkUiContract(dir);
+  // info slot: one report listing the literal card+row; trailing: attribute report + literal-row report.
+  assert.equal(result.violations.length, 3);
+  assert.ok(result.violations.every((v) => v.rule === "U1"));
+  assert.deepEqual(
+    result.violations.map((v) => v.line),
+    [lineOf(source, "info="), lineOf(source, "trailing="), lineOf(source, "trailing=")],
+  );
+  assert.match(result.violations[0]!.message, /info must not contain SettingsCard/);
 });
 
 test("ui-contract: ② U3 — empty and whitespace-only labels are caught with exact lines", async (t) => {
