@@ -790,6 +790,24 @@ type CachedWeeklyPool = {
 };
 
 /**
+ * Collects one account's weekly samples from sources already ordered by priority (fresh, live
+ * monitor cache, matching monitor.previous, stored quota). A group key is taken at most once per
+ * account, so one account can never contribute two samples to the same weekly group.
+ */
+function collectAccountWeeklyRows(sources: readonly (readonly WeeklySampleRow[])[]): WeeklySampleRow[] {
+  const seen = new Set<string>();
+  const rows: WeeklySampleRow[] = [];
+  for (const source of sources) {
+    for (const row of source) {
+      if (seen.has(row.key)) continue;
+      seen.add(row.key);
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+/**
  * All-account weekly pool with cache fallback: each usable account contributes its fresh weekly
  * samples when available and otherwise its own last observed numbers (never another account's).
  * When every account is currently unavailable, cached readings from the monitor's previous report
@@ -805,16 +823,26 @@ function deriveCachedWeeklyPool(
   const monitor = activeQuotaPresentation(snapshot, options);
   const liveMonitor = monitor?.state === "ready" ? monitor : null;
   const previous = snapshot.quotaMonitor?.previous;
+  // Without a monitor accountId the previous report belongs to the active login only; it must
+  // never be attributed to standby accounts.
+  const activeAccount = snapshot.activeEmail
+    ? snapshot.accounts.find((a) => a.email.toLowerCase() === snapshot.activeEmail!.toLowerCase())
+    : undefined;
   const previousMatches = (accountId: string) =>
-    Boolean(previous) && (!snapshot.quotaMonitor?.accountId || snapshot.quotaMonitor.accountId === accountId);
+    Boolean(previous) &&
+    (snapshot.quotaMonitor?.accountId
+      ? snapshot.quotaMonitor.accountId === accountId
+      : accountId === activeAccount?.id);
   const rows: WeeklySampleRow[] = [];
 
   for (const account of snapshot.accounts) {
     if (displayedUnavailability(account)) continue;
     const tier = normalizeTierLabel(account.subscriptionTier);
     const fresh: WeeklySampleRow[] = [];
+    const monitorCached: WeeklySampleRow[] = [];
     if (liveMonitor && liveMonitor.accountId === account.id) {
       fresh.push(...freshWeeklyRowsFromGroups(liveMonitor.report.groups, liveMonitor.report.checkedAt, tier, now));
+      monitorCached.push(...cachedWeeklyRowsFromGroups(liveMonitor.report.groups, liveMonitor.report.checkedAt, tier));
     } else {
       const refresh = options.disconnected ? undefined : accountQuotaRefreshPresentation(account, snapshot.quotaRefresh, now);
       const failedWithoutPrevious = refresh?.status === "failed" && !refresh.previousAt;
@@ -823,31 +851,26 @@ function deriveCachedWeeklyPool(
       }
     }
 
-    const cached: WeeklySampleRow[] = [];
-    if (liveMonitor && liveMonitor.accountId === account.id) {
-      cached.push(...cachedWeeklyRowsFromGroups(liveMonitor.report.groups, liveMonitor.report.checkedAt, tier));
-    }
-    if (previous && previousMatches(account.id)) {
-      cached.push(...cachedWeeklyRowsFromGroups(previous.groups, previous.checkedAt, tier));
-    }
-    if (account.quota?.windows.length) {
-      cached.push(...cachedWeeklyRowsFromAccountWindows(account.quota.windows, account.quota.fetchedAt, tier));
-    }
+    const previousCached = previous && previousMatches(account.id)
+      ? cachedWeeklyRowsFromGroups(previous.groups, previous.checkedAt, tier)
+      : [];
+    const quotaCached = account.quota?.windows.length
+      ? cachedWeeklyRowsFromAccountWindows(account.quota.windows, account.quota.fetchedAt, tier)
+      : [];
 
-    // Fresh wins per group; the account's own cache only fills groups that have no fresh sample.
-    const freshKeys = new Set(fresh.map((row) => row.key));
-    rows.push(...fresh, ...cached.filter((row) => !freshKeys.has(row.key)));
+    rows.push(...collectAccountWeeklyRows([fresh, monitorCached, previousCached, quotaCached]));
   }
 
   if (rows.length === 0) {
     for (const account of snapshot.accounts) {
       const tier = normalizeTierLabel(account.subscriptionTier);
-      if (previous && previousMatches(account.id)) {
-        rows.push(...cachedWeeklyRowsFromGroups(previous.groups, previous.checkedAt, tier));
-      }
-      if (account.quota?.windows.length) {
-        rows.push(...cachedWeeklyRowsFromAccountWindows(account.quota.windows, account.quota.fetchedAt, tier));
-      }
+      const previousCached = previous && previousMatches(account.id)
+        ? cachedWeeklyRowsFromGroups(previous.groups, previous.checkedAt, tier)
+        : [];
+      const quotaCached = account.quota?.windows.length
+        ? cachedWeeklyRowsFromAccountWindows(account.quota.windows, account.quota.fetchedAt, tier)
+        : [];
+      rows.push(...collectAccountWeeklyRows([previousCached, quotaCached]));
     }
   }
 

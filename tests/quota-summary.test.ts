@@ -184,6 +184,62 @@ test("quotaSummaries: weekly pool counts fresh and stale-cached accounts in the 
   assert.equal("staleReason" in (overallWeekly ?? {}), false, "a fresh sample in the primary group suppresses the stale reason");
 });
 
+test("quotaSummaries: one account never double-counts the same weekly group across cache sources", () => {
+  const snapshot = makeSnapshot({
+    activeEmail: "active@example.test",
+    activeQuotaGroups: ["gemini"],
+    accounts: [{
+      id: "a1", email: "active@example.test", subscriptionTier: "PRO",
+      quota: {
+        fetchedAt: iso(NOW - 2 * 3_600_000),
+        windows: [{ label: "Gemini Models · weekly", remaining: 80, resetAt: iso(NOW + 86_400_000) }],
+      },
+    }],
+    quotaMonitor: {
+      status: "unavailable", accountId: "a1", groups: [], reason: "timeout",
+      previous: {
+        checkedAt: iso(NOW - 2 * 3_600_000),
+        groups: [{ name: "Gemini Models", windows: [{ label: "weekly", remaining: 40, resetAt: iso(NOW + 86_400_000) }] }],
+      },
+    },
+  });
+  const { overallWeekly } = quotaSummaries(snapshot, NOW);
+  assert.equal(overallWeekly?.validCount, 1);
+  assert.equal(overallWeekly?.totalCount, 1);
+  assert.equal(overallWeekly?.remainingPercent, 40, "monitor.previous wins over the stored quota; no (40+80)/2 average");
+  assert.equal(overallWeekly?.cached, true);
+
+  // Locked account: the whole-pool fallback branch must dedupe exactly the same way.
+  snapshot.accounts[0]!.needsAuth = true;
+  const locked = quotaSummaries(snapshot, NOW).overallWeekly;
+  assert.equal(locked?.validCount, 1);
+  assert.equal(locked?.totalCount, 1);
+  assert.equal(locked?.remainingPercent, 40);
+  assert.equal(locked?.cached, true);
+});
+
+test("quotaSummaries: a monitor previous without accountId never leaks onto standby accounts", () => {
+  const snapshot = makeSnapshot({
+    activeEmail: "active@example.test",
+    activeQuotaGroups: ["gemini"],
+    accounts: [
+      { id: "a1", email: "active@example.test", subscriptionTier: "PRO" },
+      { id: "a2", email: "standby@example.test", subscriptionTier: "PRO" },
+    ],
+    quotaMonitor: {
+      status: "unavailable", groups: [], reason: "timeout",
+      previous: {
+        checkedAt: iso(NOW - 60_000),
+        groups: [{ name: "Gemini Models", windows: [{ label: "weekly", remaining: 20, resetAt: iso(NOW + 86_400_000) }] }],
+      },
+    },
+  });
+  const { overallWeekly } = quotaSummaries(snapshot, NOW);
+  assert.equal(overallWeekly?.validCount, 1, "only the active account owns an unlabelled previous report");
+  assert.equal(overallWeekly?.totalCount, 2);
+  assert.equal(overallWeekly?.remainingPercent, 20);
+});
+
 test("quotaSummaries: only an account with no quota history at all yields null figures", () => {
   const snapshot = makeSnapshot({
     activeEmail: "active@example.test",
