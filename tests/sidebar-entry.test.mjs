@@ -1,12 +1,14 @@
 // 0.21.3 sidebar redesign + plan A1 + v0.5.1 native 1:1 alignment: on PC (platform "web") the
 // accounts entry lives in the sidebar FOOTER as one flat pressable native-`sidebar-usage` line
 // (ProviderIcon + two quiet neutral meters + tight percent labels), not the old SidebarRow +
-// KeyRound capsule. v0.6.0 keeps that desktop experience byte-for-byte while mobile hosts
-// ("ios"/"android") register a settings screen instead of the footer entry. The real
-// index.client.tsx is transpiled with the declared `typescript` devDependency and run against a
-// recording client stub, so this asserts the actual contribute(client) wiring, the reverse-order
-// cleanup, the rendered row behavior, and the zero-dependency quiet-color math. The quota
-// derivation is the REAL shared/quota-summary module (loaded via Node type stripping), not a stub.
+// KeyRound capsule. v0.7.2 keeps that desktop experience byte-for-byte while mobile hosts
+// ("ios"/"android") register BOTH a native More-drawer menu row (addSidebarFooterItem rendering
+// the official SidebarRow — the host draws it like the built-in "Archived"/"Plans" rows, with no
+// quota meters) AND the settings screen. The real index.client.tsx is transpiled with the
+// declared `typescript` devDependency and run against a recording client stub, so this asserts
+// the actual contribute(client) wiring, the reverse-order cleanup, the rendered row behavior,
+// and the zero-dependency quiet-color math. The quota derivation is the REAL
+// shared/quota-summary module (loaded via Node type stripping), not a stub.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -141,7 +143,7 @@ function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
     ["@getpaseo/plugin/client", {
       useSubscription: (_contract, _input, setSnapshot) => { setSnapshot(snapshot); },
     }],
-    ["@getpaseo/plugin/client/ui", { ProviderIcon: "ProviderIcon" }],
+    ["@getpaseo/plugin/client/ui", { ProviderIcon: "ProviderIcon", SidebarRow: "SidebarRow" }],
     ["./client/accounts-screen", { AccountsScreen }],
     ["./shared/quota-summary", quotaSummaryModule],
     ["./shared/contracts", { statusUpdates: {} }],
@@ -300,11 +302,14 @@ test("contribute registers the accounts entry in the sidebar footer and cleans u
   );
 });
 
-test("the old SidebarRow + KeyRound capsule is gone from the footer row", () => {
+test("the old SidebarRow + KeyRound capsule is gone from the PC footer row", () => {
   const { source, renderFooter } = loadFooter(liveSnapshot());
-  assert.doesNotMatch(source, /SidebarRow/, "the footer row no longer renders SidebarRow");
+  // PC footer row `AccountsItem` does not render `SidebarRow`; the mobile `...` More-menu
+  // entry `MobileAccountsMenuItem` is the only component using the native `SidebarRow`.
+  // Assert on the rendered desktop tree instead of the whole file source, which now legally
+  // contains the mobile menu component.
   const tree = renderFooter({ currentScreen: null, openScreen: () => {}, theme });
-  assert.equal(findAll(tree, "SidebarRow").length, 0);
+  assert.equal(findAll(tree, "SidebarRow").length, 0, "the PC footer row no longer renders SidebarRow");
   walk(tree, (node) => {
     assert.notEqual(textContent(node), "KeyRound", "no KeyRound capsule text in the row");
   });
@@ -592,8 +597,8 @@ test("low and exhausted readings keep the quiet neutral fill instead of warning/
 });
 
 for (const platformOS of ["ios", "android"]) {
-  test(`mobile (${platformOS}) replaces the sidebar footer with a settings screen`, () => {
-    const { contribute, AccountsScreen } = loadEntry({ platformOS });
+  test(`mobile (${platformOS}) registers a native More-menu row plus the settings screen`, () => {
+    const { contribute, AccountsScreen, render } = loadEntry({ platformOS });
     assert.equal(typeof contribute, "function");
 
     const events = [];
@@ -614,8 +619,8 @@ for (const platformOS of ["ios", "android"]) {
         events.push(["addSidebarHeaderItem"]);
         return () => events.push(["removeHeader"]);
       },
-      addSidebarFooterItem() {
-        events.push(["addSidebarFooterItem"]);
+      addSidebarFooterItem(contribution) {
+        events.push(["addSidebarFooterItem", contribution]);
         return () => events.push(["removeFooter"]);
       },
     };
@@ -624,35 +629,74 @@ for (const platformOS of ["ios", "android"]) {
 
     assert.deepEqual(
       events.map(([name]) => name),
-      ["addScreen", "addSettingsScreen", "addCommandCenterItem"],
-      "mobile registers the screen route, then the settings screen, then the command center item",
+      ["addScreen", "addSidebarFooterItem", "addSettingsScreen", "addCommandCenterItem"],
+      "mobile registers the screen route, the More-menu footer row, the settings screen, then the command center item",
     );
-    assert.equal(events.some(([name]) => name.startsWith("addSidebar")), false,
-      "mobile must not register any sidebar footer/header entry");
+    assert.equal(events.some(([name]) => name === "addSidebarHeaderItem"), false,
+      "the sidebar header API must not be called");
 
     const screen = events[0][1];
     assert.equal(screen.id, "accounts");
     assert.equal(screen.title, "Antigravity 账号");
     assert.equal(screen.Component, AccountsScreen);
 
-    const settings = events[1][1];
+    const footer = events[1][1];
+    assert.equal(footer.id, "accounts");
+    assert.equal(footer.title, "Antigravity 账号");
+    assert.equal(typeof footer.Component, "function");
+    assert.equal(footer.Component.name, "MobileAccountsMenuItem");
+    assert.notEqual(footer.Component, AccountsScreen, "the More-menu row is the dedicated menu component, not the screen");
+
+    const settings = events[2][1];
     assert.equal(settings.id, "accounts");
     assert.equal(settings.title, "Antigravity 账号");
     assert.equal(settings.icon, "KeyRound");
     assert.equal(settings.Component, AccountsScreen);
 
     const opened = [];
-    events[2][1].onSelect({
+    events[3][1].onSelect({
       openScreen: (input) => opened.push(["screen", input]),
       openSettings: (id) => opened.push(["settings", id]),
     });
     assert.deepEqual(opened, [["settings", "accounts"]], "mobile Command Center opens the settings screen only");
 
+    // The More-menu row renders the official SidebarRow as a plain direct entry:
+    // no quota progress bars, no extra subscription, active follows currentScreen.
+    const menuOpened = [];
+    const menuProps = {
+      currentScreen: null,
+      openScreen: (input) => menuOpened.push(input),
+      theme,
+    };
+    const tree = render(footer.Component, menuProps);
+    assert.equal(tree.type, "SidebarRow", "the menu row is the native SidebarRow");
+    assert.equal(tree.props.label, "Antigravity 账号");
+    assert.equal(tree.props.active, false, "inactive when another screen is open");
+    assert.equal(findAll(tree, "View").length, 0, "the menu row draws no progress-bar View");
+    assert.equal(findAll(tree, "Pressable").length, 0, "the host SidebarRow owns the pressable");
+    tree.props.onPress();
+    assert.deepEqual(menuOpened, [{ screenId: "accounts" }], "pressing the row opens the accounts screen");
+
+    const activeTree = render(footer.Component, { ...menuProps, currentScreen: { screenId: "accounts" } });
+    assert.equal(activeTree.props.active, true, "active follows currentScreen");
+    const otherTree = render(footer.Component, { ...menuProps, currentScreen: { screenId: "other" } });
+    assert.equal(otherTree.props.active, false);
+
+    // The stable icon component renders the host antigravity provider icon with the
+    // size/color the drawing surface passes in.
+    assert.equal(typeof tree.props.icon, "function");
+    assert.equal(tree.props.icon.name, "AntigravityMenuIcon");
+    const iconTree = tree.props.icon({ size: 16, color: "#123456" });
+    assert.equal(iconTree.type, "ProviderIcon");
+    assert.equal(iconTree.props.provider, "antigravity");
+    assert.equal(iconTree.props.size, 16);
+    assert.equal(iconTree.props.color, "#123456");
+
     cleanup();
     assert.deepEqual(
-      events.slice(3).map(([name]) => name),
-      ["removeCommand", "removeSettings", "removeScreen"],
-      "cleanup unregisters command, settings screen, then screen",
+      events.slice(4).map(([name]) => name),
+      ["removeCommand", "removeSettings", "removeFooter", "removeScreen"],
+      "cleanup unregisters command, settings screen, footer menu row, then screen",
     );
   });
 }

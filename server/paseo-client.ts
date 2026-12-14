@@ -2,12 +2,15 @@ import { constants } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, posix, resolve, win32 } from "node:path";
-import { createHostClient } from "@getpaseo/client/node";
+// v0.7.2: the public lean node entry parses protocol envelopes without evaluating the
+// 11.5 MB AOT validator, the full Zod message schemas or the relay E2EE code upfront.
+// Everything this plugin calls lives on DaemonClientCore, so behavior is unchanged.
+import { createLeanHostClient } from "@getpaseo/client/node/lean";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { ensureStableBridgeFile } from "./runtime-paths.ts";
 
 export type HostApi = PluginHandlerContext["paseo"];
-export type DaemonHostClient = ReturnType<typeof createHostClient>;
+export type DaemonHostClient = ReturnType<typeof createLeanHostClient>;
 
 export interface ManagedSessionSummary {
   id: string;
@@ -393,6 +396,10 @@ export class PaseoLocalClient {
             status: agent.status,
             archived: Boolean(agent.archivedAt),
             modelId: modelOf(agent.provider, agent.model),
+            // v0.7.2: identical to the `api` branch above — the bare-client path must expose
+            // the same idle-guard fields, or callers without a handler API (including the
+            // idle-soft pre-switch gate) would bypass isSessionBusy.
+            ...idleGuardFields(agent),
           });
         }
       }
@@ -511,7 +518,7 @@ export class PaseoLocalClient {
     if (!listen) {
       throw new Error("仅允许连接本机 Paseo 守护进程。");
     }
-    const client = createHostClient(listen, {
+    const client = createLeanHostClient(listen, {
       clientId: "antigravity-accounts-v2",
       clientType: "cli",
       connectTimeoutMs: 4_000,

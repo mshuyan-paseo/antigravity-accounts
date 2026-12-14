@@ -1,5 +1,28 @@
 # 更新日志
 
+## v0.7.2
+
+### 移动端「...」更多菜单直达入口（用户可见变化，PC 端零改动）
+
+- 移动端（`ios` / `android`）在宿主左下角「...」更多抽屉新增原生菜单行：`addSidebarFooterItem` 注册专用组件 `MobileAccountsMenuItem`，使用官方 `SidebarRow`，由宿主渲染为与「已归档」「计划」同款样式的原生 `DropdownMenuItem`，点击直达账号管理页并自动收起抽屉与侧栏。该入口是纯导航快捷方式：不画进度条、不额外订阅 snapshot；图标为稳定的 `AntigravityMenuIcon`（透传宿主 `size`/`color` 的 `ProviderIcon provider="antigravity"`）。
+- 保留移动端设置页入口（`addSettingsScreen`，`KeyRound`）与 `addScreen("accounts")` 通知路由；注册顺序为 screen → footer 菜单行 → 设置页 → Command Center，逆序清理。`addSidebarHeaderItem` 仍不使用。
+- PC 桌面端（`web`）底部入口 `AccountsItem` 的原生单行进度条、中性配色、`fontSize` 与 `openScreen({ screenId: "accounts" })` 行为零改动；`runtime/`、`server/election.ts`、`client/view-state.ts` 排序逻辑零改动。
+
+### P1 修复：裸客户端空闲守卫补全
+
+- `server/paseo-client.ts` `listAntigravitySessions()` 的裸客户端 `client.fetchAgents` 分支补齐 `...idleGuardFields(agent)`，与 `api` 分支完全一致地透出 `waitingOn` / `backgroundWorkCount` / `attentionReason`，消除无 handler API 的调用路径（含 `idle-soft` 软切号前门禁）绕过空闲守卫的问题。
+- `tests/paseo-client.test.ts` 新增裸客户端回归：`api` 为 `undefined` 时，`waitingOn: 1`、`backgroundWork: { count: 1 }`、`attentionReason: "permission"` 三种信号即使 `status: "idle"` 也保留守卫字段并使 `isSessionBusy()` 判忙；真实空闲会话仍判闲。
+
+### P2 内存优化：服务端切换公开 lean 客户端
+
+- `server/paseo-client.ts` 由 `@getpaseo/client/node` 的 `createHostClient` 切换为公开 `@getpaseo/client/node/lean` 的 `createLeanHostClient`（信封级协议解析，加载时不再求值 11.5 MB AOT 验证器与完整 Zod 消息 schema；relay E2EE 仅配对连接时动态加载）。连接参数与业务逻辑零改动；本插件仅连本机回环，永远不会触发 routed-host 路径（AOT 的唯一延迟加载入口）。
+- 实测（宿主真实编译器 `compileTarget(entry,"server")` 纯内存 bundle + `node --expose-gc`，各 3 次取中位）：加载后堆常驻增量 35.29 MB → 22.77 MB（−12.52 MB）；直接导入入口对比 20.73 MB → 3.63 MB。server bundle 体积基本不变（12,562,567 → 12,562,866 字节），因 SDK 的 routed-host 动态导入仍把完整客户端文本以惰性模块形式留在 bundle 中，但加载时不求值。详见 STAGE1-D1.md。
+
+### 测试
+
+- `tests/sidebar-entry.test.mjs`：UI mock 增加 `SidebarRow`；桌面断言改为「渲染树不含 `SidebarRow`」（不再整文件源码正则，避免误杀移动端菜单组件）；移动端用例改断言新注册顺序、逆序清理与 `MobileAccountsMenuItem` 渲染契约（`label`/`active` 跟随 `currentScreen`/`onPress` 打开 accounts/图标渲染 `ProviderIcon`，无进度条 `View`）。
+- 跨端底线不变：`requirements.paseo: ">=0.21.2"`、`@getpaseo/plugin: "0.21.3"`。
+
 ## v0.7.0
 
 ### 自动切号选举算法重构（批注 3，用户可见变化）

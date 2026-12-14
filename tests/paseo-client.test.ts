@@ -3,7 +3,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import test from "node:test";
-import { asCommandArray, isAgyExecutablePath, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultNodeExecutable, resolvePaseoHome, type HostApi } from "../server/paseo-client.ts";
+import { asCommandArray, isAgyExecutablePath, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultNodeExecutable, resolvePaseoHome, type DaemonHostClient, type HostApi } from "../server/paseo-client.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 import { AGY_BRIDGE } from "../server/runtime-assets.generated.ts";
 
@@ -90,6 +90,41 @@ test("v0.7.1: session summaries pass the host's idle-guard fields through (waiti
     ["i", null, null, null],
     ["n", null, null, null],
   ]);
+});
+
+test("v0.7.2: the bare-client session list keeps the idle-guard fields (api undefined path)", async () => {
+  // Regression: the bare `client.fetchAgents` branch must expose the same guard fields as the
+  // `api` branch, so callers without a handler API (including the idle-soft pre-switch gate)
+  // cannot bypass isSessionBusy. Each busy signal alone must survive even with status "idle".
+  const entries = [
+    { agent: { id: "w", title: "waiting", status: "idle", provider: "antigravity/model-1", waitingOn: 1 } },
+    { agent: { id: "b", title: "background", status: "idle", provider: "antigravity/model-1", backgroundWork: { count: 1 } } },
+    { agent: { id: "p", title: "permission", status: "idle", provider: "antigravity/model-1", attentionReason: "permission" } },
+    { agent: { id: "i", title: "idle", status: "idle", provider: "antigravity/model-1" } },
+  ];
+  const fakeClient = {
+    async fetchAgents() {
+      return { entries, pageInfo: { nextCursor: null } };
+    },
+  };
+  class BareClient extends PaseoLocalClient {
+    async connect(): Promise<DaemonHostClient> {
+      return fakeClient as unknown as DaemonHostClient;
+    }
+  }
+  const client = new BareClient();
+  const sessions = await client.listAntigravitySessions();
+  assert.deepEqual(sessions.map((s) => [s.id, s.waitingOn, s.backgroundWorkCount, s.attentionReason]), [
+    ["w", 1, null, null],
+    ["b", null, 1, null],
+    ["p", null, null, "permission"],
+    ["i", null, null, null],
+  ]);
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  assert.equal(isSessionBusy(byId.get("w")!), true, "waitingOn > 0 is busy even when status is idle");
+  assert.equal(isSessionBusy(byId.get("b")!), true, "background work is busy even when status is idle");
+  assert.equal(isSessionBusy(byId.get("p")!), true, "a pending permission is busy even when status is idle");
+  assert.equal(isSessionBusy(byId.get("i")!), false, "a truly idle 0.21.3-shaped session stays idle");
 });
 
 test("v0.7.1: isSessionBusy treats running, waitingOn > 0, background work and a pending permission as not idle", () => {

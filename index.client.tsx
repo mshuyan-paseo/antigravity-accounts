@@ -1,6 +1,7 @@
+import type { PluginIconProps } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { useSubscription } from "@getpaseo/plugin/client";
-import { ProviderIcon } from "@getpaseo/plugin/client/ui";
+import { ProviderIcon, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { AccountsScreen } from "./client/accounts-screen";
@@ -74,9 +75,11 @@ function meterWidth(value: number | null): number {
 }
 
 /**
- * Plan A1 sidebar footer entry: one flat pressable line (native sidebar-usage style) that opens
- * the accounts screen directly — icon, two quiet meters, and two tight percent labels. With no
- * configured accounts and no reading, a compact text label keeps the entry discoverable.
+ * Plan A1 sidebar footer entry (PC/web only): one flat pressable line (native sidebar-usage
+ * style) that opens the accounts screen directly — icon, two quiet meters, and two tight
+ * percent labels. With no configured accounts and no reading, a compact text label keeps the
+ * entry discoverable. This PC footer row never renders `SidebarRow`; the mobile `...` More
+ * drawer entry is `MobileAccountsMenuItem` below, which uses the native `SidebarRow`.
  */
 function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -131,6 +134,31 @@ function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemPro
         )}
       </View>
     </Pressable>
+  );
+}
+
+/**
+ * Mobile-only direct entry for the host `...` (More) drawer. The 0.21.2/0.21.3 mobile floating
+ * capsule has no plugin slot, but the More drawer renders `addSidebarFooterItem` contributions
+ * with `section="footer" presentation="menu"`, and the official `SidebarRow` is drawn by the
+ * host as a native menu row in the same style as the built-in "Archived"/"Plans" entries;
+ * pressing it runs `beforePluginNavigate`, which collapses the drawer and the sidebar. This
+ * row is a plain navigation shortcut: no quota meters and no extra snapshot subscription.
+ * The PC (web) footer row `AccountsItem` above keeps its native one-line progress meters and
+ * does not render `SidebarRow`.
+ */
+function AntigravityMenuIcon({ size, color }: PluginIconProps) {
+  return <ProviderIcon provider="antigravity" size={size} color={color} />;
+}
+
+function MobileAccountsMenuItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  return (
+    <SidebarRow
+      icon={AntigravityMenuIcon}
+      label={title}
+      active={currentScreen?.screenId === screenId}
+      onPress={() => openScreen({ screenId })}
+    />
   );
 }
 
@@ -192,6 +220,11 @@ export default function contribute(client: PluginClientContext) {
   // (`open: { type: "screen", screenId: "accounts" }`) continue to open on tap.
   cleanups.push(client.addScreen({ id: screenId, title, Component: AccountsScreen }));
   if (isMobile) {
+    // The More drawer renders this footer item as a native menu row (direct entry), while
+    // the settings screen keeps the full account management page reachable from Settings.
+    cleanups.push(
+      client.addSidebarFooterItem({ id: screenId, title, Component: MobileAccountsMenuItem }),
+    );
     cleanups.push(
       client.addSettingsScreen({
         id: screenId,
