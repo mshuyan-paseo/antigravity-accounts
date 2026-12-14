@@ -16,10 +16,10 @@ import { hostHealthLogLine } from "./server/host-health.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
 import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
-import { asCommandArray, isAntigravityProvider, isStandardAgyLaunchCommand, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
+import { asCommandArray, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
 import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type ElectionSampleSummary, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
-import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
+import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry, type SwitchTransaction } from "./server/state.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
 import { createAntigravityUsageSource, GENTLE_RECHECK_TIMEOUT_MS } from "./server/usage-source.ts";
 import { WinCredService } from "./server/wincred.ts";
@@ -174,6 +174,24 @@ export function electionLogLine(summary: ElectionSampleSummary, reasonCode: stri
 const SNAPSHOT_SIGNATURE_VOLATILE_KEYS = new Set(["revision", "checkedAt", "quotaRefresh"]);
 export function snapshotContentSignature(snapshot: Snapshot): string {
   return JSON.stringify(snapshot, (key, value) => (SNAPSHOT_SIGNATURE_VOLATILE_KEYS.has(key) ? undefined : value));
+}
+
+/**
+ * v0.7.1: the two accounts an auto-switch notification reports, taken from the SETTLED transaction.
+ * A fallback re-election replaces `targetEmail` with the newly elected account and rewrites
+ * `priorEmail` to whatever is current at that moment, while `originPriorEmail` keeps the account
+ * the switch started from. So the settled record — never the original request — names the account
+ * finally switched to (or tried last) and the one originally switched away from. Without a settled
+ * record (the engine threw before settling) the requested target is the best known answer.
+ */
+export function settledSwitchAccounts(
+  settled: Pick<SwitchTransaction, "targetEmail" | "priorEmail" | "originPriorEmail"> | null | undefined,
+  requestedTargetEmail: string,
+): { priorEmail: string | null; targetEmail: string } {
+  return {
+    priorEmail: settled?.originPriorEmail ?? settled?.priorEmail ?? null,
+    targetEmail: settled?.targetEmail ?? requestedTargetEmail,
+  };
 }
 
 /**
@@ -551,7 +569,7 @@ export default function contribute(server: PluginServerContext) {
       } else {
         const liveSessions = await paseoClient.listAntigravitySessions().catch(() => sessionsCache);
         const activeSessions = liveSessions.filter((s) => !s.archived && s.status !== "closed");
-        const running = activeSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
+        const running = activeSessions.filter((s) => isSessionBusy(s));
         const demandSessions = running.length > 0 ? running : activeSessions;
         requiredGroupIds = [...new Set(demandSessions.flatMap((s) => {
           const resolved = resolveGroupForModel(s.modelId, FALLBACK_ELECTION_GROUPS);
@@ -927,7 +945,7 @@ export default function contribute(server: PluginServerContext) {
       }
 
       const liveSessions = sessionsCache.filter((s) => !s.archived && s.status !== "closed");
-      const runningSessions = liveSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
+      const runningSessions = liveSessions.filter((s) => isSessionBusy(s));
       const hasActiveResumes = stateStore.current.pendingResumes.some((r) => r.dispatchState !== "needs-user-check");
 
       if (!exclusive && !authorization && !engine.inFlight) {
@@ -1104,7 +1122,7 @@ export default function contribute(server: PluginServerContext) {
                       if (latestSessions) sessionsCache = latestSessions;
                       const stillIdle = Boolean(
                         latestSessions &&
-                        !latestSessions.some((s) => !s.archived && (s.status === "running" || s.status === "waiting_permission")) &&
+                        !latestSessions.some((s) => !s.archived && isSessionBusy(s)) &&
                         !broker.snapshot().some((b) => b.busy) &&
                         !stateStore.current.pendingResumes.some((r) => r.dispatchState !== "needs-user-check"),
                       );
@@ -1136,7 +1154,7 @@ export default function contribute(server: PluginServerContext) {
                       let settledPhase: string | undefined;
                       let switchDetail = "";
                       let settledTxId = "";
-                      let settledPriorEmail: string | null = null;
+                      let settled: SwitchTransaction | null = null;
                       try {
                         await engine.startSwitch({
                           accountId: target.id,
@@ -1146,12 +1164,11 @@ export default function contribute(server: PluginServerContext) {
                           softSwitch: isSoftSwitch,
                           requiredGroups: decision.requiredGroups,
                         });
-                        const settled = await engine.waitSettled();
+                        settled = await engine.waitSettled();
                         settledPhase = settled?.phase;
                         switchSucceeded = settledPhase === "ready";
                         switchDetail = settled?.detail ?? "";
                         settledTxId = settled?.id ?? "";
-                        settledPriorEmail = settled?.priorEmail ?? null;
                         if (isSoftSwitch && settledPhase !== undefined && settledPhase !== "canceled" && !(settled?.excludedAccountIds?.length)) {
                           await recordElectionAudit(decision, activeAccount.id, priorActiveQuota, "idle-low");
                         }
@@ -1160,15 +1177,16 @@ export default function contribute(server: PluginServerContext) {
                       } finally {
                         exclusive = false;
                         clearDecision(switchSucceeded);
+                        // v0.7.1: the notification reports the accounts of the SETTLED transaction,
+                        // not of the request: a fallback re-election replaces the target and rewrites
+                        // the prior, so only the settled record names what actually happened.
+                        const reported = settledSwitchAccounts(settled, target.email);
                         if (switchSucceeded) {
                           resetAutoSwitchBackoff();
                           resetSoftSwitchCooldown();
                           notifier.resetAvailability();
                           if (settledTxId) {
-                            void notifier.notifyAutoSwitchResult({
-                              txId: settledTxId, success: true,
-                              priorEmail: settledPriorEmail, targetEmail: target.email,
-                            });
+                            void notifier.notifyAutoSwitchResult({ txId: settledTxId, success: true, ...reported });
                           }
                           nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
                         } else if (isSoftSwitch && settledPhase === "canceled") {
@@ -1178,11 +1196,7 @@ export default function contribute(server: PluginServerContext) {
                           resetAutoSwitchBackoff();
                           lastAutoSwitchError = switchDetail || "切号未完成，正在自动重试或重新选号。";
                           if (settledTxId) {
-                            void notifier.notifyAutoSwitchResult({
-                              txId: settledTxId, success: false,
-                              priorEmail: settledPriorEmail, targetEmail: target.email,
-                              detail: lastAutoSwitchError,
-                            });
+                            void notifier.notifyAutoSwitchResult({ txId: settledTxId, success: false, ...reported, detail: lastAutoSwitchError });
                           }
                           nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
                         } else {
@@ -1225,7 +1239,7 @@ export default function contribute(server: PluginServerContext) {
     const confirmedQuotaStops = state.pendingResumes.filter(
       (r) => r.confirmed && r.origin !== "switch" && sameEmail(r.failedEmail, activeEmail),
     );
-    const activeRunningSessions = liveSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
+    const activeRunningSessions = liveSessions.filter((s) => isSessionBusy(s));
     const demandSessions = activeRunningSessions.length > 0 || confirmedQuotaStops.length > 0
       ? activeRunningSessions
       : liveSessions;
@@ -1427,7 +1441,7 @@ export default function contribute(server: PluginServerContext) {
 
     const activeAccount = quotaStore.findAccountByEmail(activeEmail);
     const activeLiveSessions = sessionsCache.filter((s) => !s.archived && s.status !== "closed");
-    const runningLiveSessions = activeLiveSessions.filter((s) => s.status === "running" || s.status === "waiting_permission");
+    const runningLiveSessions = activeLiveSessions.filter((s) => isSessionBusy(s));
     const demandLiveSessions = runningLiveSessions.length > 0 ? runningLiveSessions : activeLiveSessions;
     const liveModels = demandLiveSessions.filter((s) => s.modelId).map((s) => s.modelId!);
     const activeQuotaGroups = [...new Set(liveModels.flatMap((model) => {

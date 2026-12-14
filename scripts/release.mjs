@@ -132,9 +132,10 @@ function requireCleanDev() {
   }
 }
 
-// Pre-release workspace gate (fix-r6 COMMON-R6 §4.1): run `npm run build:check` — the canonical
-// import-boundary + UI-contract gates — so any failing check aborts the release. Skipped for
-// minimal fixtures whose package.json defines no build:check script (e.g. the release selftest).
+// Pre-release workspace gate (v0.7.1): run every check the repository declares — `typecheck`,
+// `build:check` (the canonical import-boundary + UI-contract gates) and `test` — so any failing
+// check aborts the release before a ref moves. Scripts a minimal fixture does not define are
+// skipped (e.g. the release selftest).
 function runNpmScript(scriptName) {
   const result = process.platform === 'win32'
     ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], {
@@ -151,15 +152,17 @@ function runNpmScript(scriptName) {
   }
 }
 
-function requireBuildCheck() {
+function runWorkspaceChecks() {
   let pkg;
   try {
     pkg = JSON.parse(readFileSync(join(cwd, PACKAGE), 'utf8'));
   } catch {
     return;
   }
-  if (!(pkg.scripts ?? {})['build:check']) return;
-  runNpmScript('build:check');
+  const scripts = pkg.scripts ?? {};
+  if (scripts.typecheck) runNpmScript('typecheck');
+  if (scripts['build:check']) runNpmScript('build:check');
+  if (scripts.test) runNpmScript('test');
 }
 
 function publishLocalRefs(base, commit, tagRef, tagObject) {
@@ -190,7 +193,6 @@ function release(input) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
-  requireBuildCheck();
   const base = git(['rev-parse', 'HEAD']);
   const { version, current, edits } = prepareMetadata(base, input);
   const tag = 'v' + version;
@@ -207,6 +209,7 @@ function release(input) {
   }
   if (version === current) throw new Error('This version is already in package.json without a matching release tag');
 
+  runWorkspaceChecks();
   const tree = createTree(base, edits);
   const message = 'Release ' + tag;
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);

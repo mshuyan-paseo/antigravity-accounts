@@ -1,12 +1,24 @@
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 
-function maskEmail(email: string | null | undefined): string {
+export function maskEmail(email: string | null | undefined): string {
   if (!email) return "未知账号";
   const at = email.indexOf("@");
   const local = at > 0 ? email.slice(0, at) : email;
   const domain = at > 0 ? email.slice(at) : "";
   const masked = local.length <= 5 ? local : `${local.slice(0, 3)}***${local.slice(-2)}`;
   return masked + domain;
+}
+
+/** Matches an email address inside free text: a local part of visible characters, "@", and a dotted domain. */
+const EMAIL_IN_TEXT = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+
+/**
+ * Masks every email address embedded in free text (v0.7.1). Switch failure details carry the
+ * excluded and the newly elected account ("… 已排除 a@x.test，改为切换到 b@x.test。"), and a
+ * system push must never show an address in clear; the masked form keeps the text readable.
+ */
+export function maskEmails(text: string): string {
+  return text.replace(EMAIL_IN_TEXT, (email) => maskEmail(email));
 }
 
 export interface AccountNotifierOptions {
@@ -61,7 +73,8 @@ export class AccountNotifier {
     const title = input.success ? "Antigravity 已自动切换账号" : "Antigravity 自动切号待恢复";
     const body = input.success
       ? `已从 ${maskEmail(input.priorEmail)} 切换到 ${maskEmail(input.targetEmail)}，相关会话已恢复并核对登录。`
-      : (input.detail || `切换到 ${maskEmail(input.targetEmail)} 未完成，正在自动重试或重新选号。`).slice(0, 500);
+      // v0.7.1: the detail is free text from the switch engine and names accounts in clear; a push never may.
+      : maskEmails(input.detail || `切换到 ${maskEmail(input.targetEmail)} 未完成，正在自动重试或重新选号。`).slice(0, 500);
     await this.#dispatch("auto-switch", {
       title,
       body,

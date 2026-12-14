@@ -15,6 +15,38 @@ export interface ManagedSessionSummary {
   status: string;
   archived: boolean;
   modelId?: string;
+  /** v0.7.1: the host's official waiting count (background tasks, PR monitors, child sessions). */
+  waitingOn?: number | null;
+  /** v0.7.1: `backgroundWork.count` of the host snapshot. */
+  backgroundWorkCount?: number | null;
+  /** v0.7.1: why the host says the session needs attention; `"permission"` is a pending approval. */
+  attentionReason?: string | null;
+}
+
+/**
+ * v0.7.1 idle guard. A session is NOT idle while its turn is running, while the host counts
+ * anything it waits on (`waitingOn`), while background work is in flight, or while it waits for
+ * the user's approval. `status === "waiting_permission"` was never a lifecycle status of the
+ * 0.21.3 protocol (initializing / idle / running / error / closed); the approval state arrives as
+ * `attentionReason === "permission"` in the 0.21.4 model, and reading it here makes the idle
+ * pre-switch safe on both. Every idle check goes through this one function.
+ */
+export function isSessionBusy(
+  session: Pick<ManagedSessionSummary, "status" | "waitingOn" | "backgroundWorkCount" | "attentionReason">,
+): boolean {
+  return session.status === "running"
+    || (typeof session.waitingOn === "number" && session.waitingOn > 0)
+    || (typeof session.backgroundWorkCount === "number" && session.backgroundWorkCount > 0)
+    || session.attentionReason === "permission";
+}
+
+/** Reads the three idle-guard fields of one host agent snapshot; absent fields become null. */
+function idleGuardFields(agent: { waitingOn?: number | null; backgroundWork?: { count?: number } | null; attentionReason?: string | null }) {
+  return {
+    waitingOn: agent.waitingOn ?? null,
+    backgroundWorkCount: agent.backgroundWork?.count ?? null,
+    attentionReason: agent.attentionReason ?? null,
+  };
 }
 
 export interface AgentDetail {
@@ -330,6 +362,7 @@ export class PaseoLocalClient {
               status: agent.status,
               archived: Boolean(agent.archivedAt),
               modelId: modelOf(agent.provider, agent.model),
+              ...idleGuardFields(agent),
             });
           }
         }

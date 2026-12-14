@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { hasNewActivityAfterTurn, timelineHasMessageId, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
+import { hasNewActivityAfterTurn, isSessionBusy, timelineHasMessageId, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
 import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota, type WindowReading } from "./quota-store.ts";
 import type { BridgeSnapshot } from "./runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, type PendingResume, type StateStore, type SwitchTransaction } from "./state.ts";
@@ -1115,7 +1115,7 @@ export class SwitchEngine {
 
         const busyAgents = live.filter((s) => {
           const b = bridgeByAgent.get(s.id);
-          return s.status === "running" || s.status === "waiting_permission" || Boolean(b?.busy);
+          return isSessionBusy(s) || Boolean(b?.busy);
         });
         if (isPreCommitSoftSwitch() && busyAgents.length > 0) {
           await this.#abortSoftSwitch(currentTx, "检测到会话已开始运行，已放弃本次空闲预切换。");
@@ -1202,7 +1202,7 @@ export class SwitchEngine {
         const idleCheckSessions = bridgesBusy ? null : await this.#deps.listSessions(api).catch(() => null);
         if (idleCheckSessions) latestSessions = idleCheckSessions;
         const sessionsBusy = !idleCheckSessions || idleCheckSessions.some(
-          (s) => !s.archived && (s.status === "running" || s.status === "waiting_permission"),
+          (s) => !s.archived && isSessionBusy(s),
         );
         if (bridgesBusy || sessionsBusy || this.#deps.bridges().some((b) => b.busy)) {
           await this.#abortSoftSwitch(currentTx, "检测到会话已开始运行，已放弃本次空闲预切换。");

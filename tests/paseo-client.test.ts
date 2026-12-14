@@ -3,7 +3,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import test from "node:test";
-import { asCommandArray, isAgyExecutablePath, isAntigravityProvider, isStandardAgyLaunchCommand, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultNodeExecutable, resolvePaseoHome, type HostApi } from "../server/paseo-client.ts";
+import { asCommandArray, isAgyExecutablePath, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultNodeExecutable, resolvePaseoHome, type HostApi } from "../server/paseo-client.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 import { AGY_BRIDGE } from "../server/runtime-assets.generated.ts";
 
@@ -57,8 +57,60 @@ test("recognizes only the built-in antigravity provider and lists its sessions",
 
   const sessions = await client.listAntigravitySessions(fakeApi);
   assert.deepEqual(sessions, [
-    { id: "a1", title: "legacy", status: "idle", archived: false, modelId: "model-1" },
+    { id: "a1", title: "legacy", status: "idle", archived: false, modelId: "model-1", waitingOn: null, backgroundWorkCount: null, attentionReason: null },
   ]);
+});
+
+test("v0.7.1: session summaries pass the host's idle-guard fields through (waitingOn, backgroundWork.count, attentionReason)", async () => {
+  const client = new PaseoLocalClient();
+  const fakeApi = {
+    agents: {
+      async list() {
+        return {
+          entries: [
+            // 0.21.4 shape: the turn is not `running`, but the session waits on work and needs a permission.
+            { agent: { id: "w", title: "waiting", status: "idle", provider: "antigravity/model-1", waitingOn: 2, backgroundWork: { count: 2 }, attentionReason: "permission" } },
+            // Only background work is reported (no waitingOn yet).
+            { agent: { id: "b", title: "background", status: "idle", provider: "antigravity/model-1", backgroundWork: { count: 1, runningCount: 0 } } },
+            // Nothing reported: the 0.21.3 daemon shape.
+            { agent: { id: "i", title: "idle", status: "idle", provider: "antigravity/model-1" } },
+            // Explicit nulls are kept as null, never as undefined.
+            { agent: { id: "n", title: "nulls", status: "idle", provider: "antigravity/model-1", waitingOn: null, backgroundWork: null, attentionReason: null } },
+          ],
+          pageInfo: { nextCursor: null },
+        };
+      },
+    },
+  } as unknown as HostApi;
+
+  const sessions = await client.listAntigravitySessions(fakeApi);
+  assert.deepEqual(sessions.map((s) => [s.id, s.waitingOn, s.backgroundWorkCount, s.attentionReason]), [
+    ["w", 2, 2, "permission"],
+    ["b", null, 1, null],
+    ["i", null, null, null],
+    ["n", null, null, null],
+  ]);
+});
+
+test("v0.7.1: isSessionBusy treats running, waitingOn > 0, background work and a pending permission as not idle", () => {
+  const base = { status: "idle", waitingOn: null, backgroundWorkCount: null, attentionReason: null } as const;
+  assert.equal(isSessionBusy(base), false);
+  assert.equal(isSessionBusy({ ...base, status: "running" }), true);
+  assert.equal(isSessionBusy({ ...base, status: "closed" }), false);
+  assert.equal(isSessionBusy({ ...base, status: "error" }), false);
+  // The 0.21.4 waitingOn model: any positive count is work the session waits on.
+  assert.equal(isSessionBusy({ ...base, waitingOn: 1 }), true);
+  assert.equal(isSessionBusy({ ...base, waitingOn: 0 }), false);
+  assert.equal(isSessionBusy({ ...base, backgroundWorkCount: 3 }), true);
+  assert.equal(isSessionBusy({ ...base, backgroundWorkCount: 0 }), false);
+  // A pending approval is reported as attentionReason "permission"; `waiting_permission` is no status.
+  assert.equal(isSessionBusy({ ...base, attentionReason: "permission" }), true);
+  assert.equal(isSessionBusy({ ...base, attentionReason: "finished" }), false);
+  assert.equal(isSessionBusy({ ...base, attentionReason: "error" }), false);
+  assert.equal(isSessionBusy({ ...base, status: "waiting_permission" }), false);
+  // Fields the host did not send are read as absent, never as NaN-driven true.
+  assert.equal(isSessionBusy({ status: "idle" }), false);
+  assert.equal(isSessionBusy({ status: "idle", waitingOn: Number.NaN }), false);
 });
 
 test("isStandardAgyLaunchCommand accepts the built-in launch and rejects custom adaptations", () => {

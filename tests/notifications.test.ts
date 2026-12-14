@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath, URL } from "node:url";
 import type { PluginNotificationSendInput, PluginNotificationSendResult } from "@getpaseo/plugin/server";
-import { AccountNotifier } from "../server/notifications.ts";
+import { settledSwitchAccounts } from "../index.server.ts";
+import { AccountNotifier, maskEmail, maskEmails } from "../server/notifications.ts";
 
 function harness(options: { fail?: boolean; status?: PluginNotificationSendResult["status"] } = {}) {
   const sent: PluginNotificationSendInput[] = [];
@@ -98,4 +101,68 @@ test("0.21.3 suppressed/focused result is type-compatible and logs its reason", 
   await suppressed.notifier.notifyAutoSwitchResult({ txId: "t", success: true, priorEmail: null, targetEmail: "a@b.c" });
   assert.deepEqual(suppressed.sent.map((input) => input.key), ["agy-switch:t"]);
   assert.deepEqual(suppressed.results, ["auto-switch:suppressed:focused"]);
+});
+
+test("v0.7.1: a failure detail naming accounts in clear never reaches the push body unmasked", async () => {
+  const { notifier, sent } = harness();
+  // The exact detail the switch engine writes on a fallback re-election (transaction.ts).
+  const detail = "候选账号额度在切号前已变化或不可用。 已排除 backupaccount@example.test，改为切换到 thirdaccount@example.test。";
+  await notifier.notifyAutoSwitchResult({ txId: "tx-reject", success: false, priorEmail: "originaccount@example.test", targetEmail: "backupaccount@example.test", detail });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!.title, /待恢复/);
+  assert.doesNotMatch(sent[0]!.body, /backupaccount|thirdaccount|originaccount/, "no local part in clear");
+  assert.match(sent[0]!.body, /bac\*\*\*nt@example\.test/, "the excluded account stays recognizable, masked");
+  assert.match(sent[0]!.body, /thi\*\*\*nt@example\.test/, "the newly elected account stays recognizable, masked");
+  // Several addresses in one text are all masked, and the sentence around them is untouched.
+  assert.match(sent[0]!.body, /已排除 bac\*\*\*nt@example\.test，改为切换到 thi\*\*\*nt@example\.test。/);
+  // The fallback detail (no detail supplied) masks the target as before.
+  await notifier.notifyAutoSwitchResult({ txId: "tx-nodetail", success: false, priorEmail: null, targetEmail: "backupaccount@example.test" });
+  assert.match(sent[1]!.body, /切换到 bac\*\*\*nt@example\.test 未完成/);
+  assert.ok(sent.every((input) => input.body.length <= 500));
+});
+
+test("v0.7.1: maskEmails masks every address in free text and leaves the rest alone", () => {
+  assert.equal(maskEmails("a@b.cc"), "a@b.cc"); // short local parts were never shortened
+  assert.equal(maskEmails("first.last+tag@sub.example.co.uk"), "fir***ag@sub.example.co.uk");
+  assert.equal(
+    maskEmails("已排除 one@example.test，改为切换到 two.name@example.test。"),
+    "已排除 one@example.test，改为切换到 two***me@example.test。",
+  );
+  // A trailing sentence dot, a comma or a Chinese full stop is not part of the address.
+  assert.equal(maskEmails("x.y@example.test."), "x.y@example.test.");
+  assert.equal(maskEmails("see longname@example.test, then other@example.test;"), "see lon\*\*\*me@example.test, then other@example.test;");
+  assert.equal(maskEmails("no address here"), "no address here");
+  assert.equal(maskEmail(""), "未知账号");
+  assert.equal(maskEmail(null), "未知账号");
+});
+
+test("v0.7.1: a fallback re-election reports the final target and the original prior account", () => {
+  // What the engine saves after re-electing a new target (transaction.ts #handleTargetFailure):
+  // `priorEmail` becomes the current account and `originPriorEmail` keeps the starting one.
+  const reelected = {
+    targetEmail: "third@example.test",
+    priorEmail: "backup@example.test",
+    originPriorEmail: "origin@example.test",
+  };
+  assert.deepEqual(settledSwitchAccounts(reelected, "backup@example.test"), { priorEmail: "origin@example.test", targetEmail: "third@example.test" });
+  // Without a re-election the settled prior is the original prior and `originPriorEmail` may be absent.
+  assert.deepEqual(settledSwitchAccounts({ targetEmail: "backup@example.test", priorEmail: "origin@example.test" }, "backup@example.test"), { priorEmail: "origin@example.test", targetEmail: "backup@example.test" });
+  // A null origin (no account was active) is reported as null, never as the requested target.
+  assert.deepEqual(settledSwitchAccounts({ targetEmail: "backup@example.test", priorEmail: null, originPriorEmail: null }, "backup@example.test"), { priorEmail: null, targetEmail: "backup@example.test" });
+  // No settled record (the engine threw before settling): the requested target is the best known answer.
+  assert.deepEqual(settledSwitchAccounts(null, "backup@example.test"), { priorEmail: null, targetEmail: "backup@example.test" });
+  assert.deepEqual(settledSwitchAccounts(undefined, "backup@example.test"), { priorEmail: null, targetEmail: "backup@example.test" });
+});
+
+test("v0.7.1 wiring: both auto-switch notifications report the settled accounts, never the requested target", () => {
+  const source = readFileSync(fileURLToPath(new URL("../index.server.ts", import.meta.url)), "utf8");
+  // The accounts are resolved once, from the settled transaction, before either outcome branches.
+  assert.match(source, /const reported = settledSwitchAccounts\(settled, target\.email\);/);
+  const calls = source.match(/notifyAutoSwitchResult\(\{[^}]*\}\)/g) ?? [];
+  assert.equal(calls.length, 2, "one notification per outcome (success, recovery)");
+  for (const call of calls) {
+    assert.match(call, /\.\.\.reported/, call);
+    assert.doesNotMatch(call, /targetEmail: target\.email/, "the requested target must not be reported directly: " + call);
+    assert.doesNotMatch(call, /priorEmail: settled/, call);
+  }
 });

@@ -46,6 +46,8 @@ function makeHarness(dir: string) {
   let sendBehavior: "deliver" | "zod-error" | "network-timeout" = "deliver";
   let listSessionsHook: ((callIndex: number) => void) | null = null;
   let listSessionsCallCount = 0;
+  // v0.7.1 idle guard: per-session idle-guard fields the host snapshot reports (waitingOn etc.).
+  let sessionGuard: Record<string, Partial<ManagedSessionSummary>> = {};
   let closeBridgesResultIds: string[] | null = null;
   const gateCalls: Array<{ blocked: boolean; allowAgentIds?: string[] }> = [];
   const writeCalls: string[] = [];
@@ -174,6 +176,7 @@ function makeHarness(dir: string) {
         }
         return [...agents.values()].map((a): ManagedSessionSummary => ({
           id: a.id, title: a.title, status: a.status, archived: Boolean(a.archivedAt), modelId: a.model ?? undefined,
+          waitingOn: null, backgroundWorkCount: null, attentionReason: null, ...sessionGuard[a.id],
         }));
       },
       fetchAgent: async (id) => {
@@ -328,6 +331,8 @@ function makeHarness(dir: string) {
     set fallbackMode(v: "default" | "none") { fallbackMode = v; },
     set sendBehavior(v: "deliver" | "zod-error" | "network-timeout") { sendBehavior = v; },
     set listSessionsHook(v: ((callIndex: number) => void) | null) { listSessionsHook = v; },
+    get listSessionsCallCount() { return listSessionsCallCount; },
+    set sessionGuard(v: Record<string, Partial<ManagedSessionSummary>>) { sessionGuard = v; },
     set closeBridgesResultIds(v: string[] | null) { closeBridgesResultIds = v; },
     gateCalls,
     writeCalls, reloadCalls, cancelCalls, freshCheckArgs, fallbackCalls, sentMessages,
@@ -1212,6 +1217,60 @@ test("softSwitch completes seamlessly when all sessions are idle and propagates 
       requiredGroups: ["gemini"],
       softSwitch: true,
     });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.1: an idle-looking session that waits on work, runs background work or needs a permission blocks the idle pre-switch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-soft-guard-"));
+  try {
+    const h = makeHarness(dir);
+    // The session's lifecycle status is `idle` on every host; only the 0.21.4 idle-guard fields differ.
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    for (const [label, guard] of [
+      ["waitingOn > 0", { waitingOn: 2 }],
+      ["backgroundWorkCount > 0", { backgroundWorkCount: 1 }],
+      ["attentionReason === permission", { attentionReason: "permission" }],
+    ] as const) {
+      h.sessionGuard = { s2: guard };
+      await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, softSwitch: true, requiredGroups: ["gemini"] });
+      const tx = await engine.waitSettled();
+      assert.equal(tx?.phase, "canceled", label);
+      assert.match(tx?.detail ?? "", /已放弃本次空闲预切换/, label);
+      // Aborted before anything was touched: no interrupt, no credential write, no gate lock, no fallback.
+      assert.equal(h.cancelCalls.length, 0, label);
+      assert.equal(h.writeCalls.length, 0, label);
+      assert.equal(h.gateBlocked, false, label);
+      assert.equal(h.fallbackCalls.length, 0, label);
+      assert.equal(h.currentEmail, "acct-a@example.test", label);
+    }
+
+    // The final instantaneous idle check right before the bridges shut down honours the same guard:
+    // the drain loop's first read sees idle sessions, the next read sees a pending approval.
+    h.sessionGuard = {};
+    const before = h.listSessionsCallCount;
+    h.listSessionsHook = (callIndex) => {
+      if (callIndex - before >= 2) h.sessionGuard = { s1: { attentionReason: "permission" } };
+    };
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, softSwitch: true, requiredGroups: ["gemini"] });
+    const lateAbort = await engine.waitSettled();
+    assert.equal(lateAbort?.phase, "canceled");
+    assert.match(lateAbort?.detail ?? "", /已放弃本次空闲预切换/);
+    assert.equal(h.writeCalls.length, 0);
+    assert.equal(h.currentEmail, "acct-a@example.test");
+
+    // Control: with the guard fields clear the same switch completes.
+    h.listSessionsHook = null;
+    h.sessionGuard = {};
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, softSwitch: true, requiredGroups: ["gemini"] });
+    const ready = await engine.waitSettled();
+    assert.equal(ready?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-b@example.test");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
