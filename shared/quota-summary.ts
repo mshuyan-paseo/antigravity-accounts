@@ -98,6 +98,19 @@ function isWeeklyWindowToken(value: string): boolean {
   return /^(?:weekly|7d|周)$/i.test(value.trim());
 }
 
+/**
+ * Account-list weekly window recognition: the single authority shared by the accounts screen
+ * sorting logic and the weekly samples above. Accepts `Group · weekly` style labels as well as
+ * bare `weekly` / `周` window tokens; the window part after the last `·` decides recognition.
+ */
+export function isWeeklyAccountWindowLabel(label: string): boolean {
+  const trimmed = label.trim();
+  if (!trimmed) return false;
+  const sep = trimmed.lastIndexOf("·");
+  const windowPart = (sep !== -1 ? trimmed.slice(sep + 1) : trimmed).trim();
+  return isWeeklyWindowToken(windowPart);
+}
+
 function parseAccountWeeklyLabel(label: string): { key: string; label: string } | null {
   const trimmed = label.trim();
   if (!trimmed) return null;

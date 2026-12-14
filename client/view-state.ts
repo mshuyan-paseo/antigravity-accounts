@@ -1,6 +1,6 @@
 import { accountHealthLabels, accountUnavailabilityKinds, displayedUnavailability, READ_FAILURE_GUIDANCE, readFailureLabels, safeGoogleAccountUrl } from "../shared/account-health.ts";
 import type { Snapshot } from "../shared/contracts";
-import { remainingPercent } from "../shared/quota-summary.ts";
+import { isWeeklyAccountWindowLabel, remainingPercent } from "../shared/quota-summary.ts";
 
 // Plan A1: the pure quota-summary derivation chain (active-account trust boundary, weekly pool
 // summary, grouped windows, sidebar badges) now lives in shared/quota-summary.ts so the server
@@ -305,14 +305,24 @@ export function formatRelativeReset(iso: string | null | undefined, now: number)
   return hours > 0 ? `${days}天${hours}h后` : `${days}天后`;
 }
 
-function bottleneckRemainingOf(account: Snapshot["accounts"][number], now: number): number {
+/**
+ * Weekly-only remaining quota used by the accounts screen「剩余优先」sort. The account list reads
+ * weekly windows exclusively: 5-hour readings never participate and never act as a fallback, so a
+ * depleted 5-hour window cannot reorder accounts by week. Returns the weekly bottleneck (minimum
+ * remaining across model groups), or -1 when the account has no usable weekly reading.
+ */
+function weeklyRemainingOf(account: Snapshot["accounts"][number], now: number): number {
   if (displayedUnavailability(account) || !account.quota?.windows.length) return -1;
+  const fetchedMs = Date.parse(account.quota.fetchedAt);
   let minVal = Infinity;
   let saw = false;
   for (const w of account.quota.windows) {
+    if (!isWeeklyAccountWindowLabel(w.label)) continue;
     const val = remainingPercent(w.remaining);
     if (val === null) continue;
-    if (w.resetAt && Date.parse(w.resetAt) > 0 && Date.parse(w.resetAt) <= now && Date.parse(account.quota.fetchedAt) < Date.parse(w.resetAt)) {
+    const resetMs = w.resetAt ? Date.parse(w.resetAt) : NaN;
+    if (Number.isFinite(resetMs) && resetMs > 0 && resetMs <= now &&
+      (!Number.isFinite(fetchedMs) || fetchedMs < resetMs)) {
       continue;
     }
     saw = true;
@@ -321,11 +331,16 @@ function bottleneckRemainingOf(account: Snapshot["accounts"][number], now: numbe
   return saw ? minVal : -1;
 }
 
-function earliestShortResetOf(account: Snapshot["accounts"][number], now: number): number {
+/**
+ * Earliest future weekly reset used by the accounts screen「最早重置」sort. Like the remaining
+ * sort above it reads weekly windows only (never 5-hour), and invalid / epoch-0 / already-past
+ * reset stamps do not count as a future reset, so such accounts sink to the bottom.
+ */
+function earliestWeeklyResetOf(account: Snapshot["accounts"][number], now: number): number {
   if (displayedUnavailability(account) || !account.quota?.windows.length) return Infinity;
   let earliest = Infinity;
   for (const w of account.quota.windows) {
-    if (!/(?:^|·\s*)5h$/i.test(w.label.trim())) continue;
+    if (!isWeeklyAccountWindowLabel(w.label)) continue;
     const ms = w.resetAt ? Date.parse(w.resetAt) : NaN;
     if (Number.isFinite(ms) && ms > now) earliest = Math.min(earliest, ms);
   }
@@ -351,12 +366,12 @@ export function sortAccountsForDisplay<T extends Snapshot["accounts"][number]>(
     const bUnavailable = Number(Boolean(displayedUnavailability(b)));
     if (aUnavailable !== bUnavailable) return aUnavailable - bUnavailable;
     if (mode === "remaining") {
-      const diff = bottleneckRemainingOf(b, now) - bottleneckRemainingOf(a, now);
+      const diff = weeklyRemainingOf(b, now) - weeklyRemainingOf(a, now);
       if (diff !== 0) return diff;
     } else if (mode === "reset") {
-      const resetDiff = earliestShortResetOf(a, now) - earliestShortResetOf(b, now);
+      const resetDiff = earliestWeeklyResetOf(a, now) - earliestWeeklyResetOf(b, now);
       if (resetDiff !== 0) return resetDiff;
-      const remDiff = bottleneckRemainingOf(b, now) - bottleneckRemainingOf(a, now);
+      const remDiff = weeklyRemainingOf(b, now) - weeklyRemainingOf(a, now);
       if (remDiff !== 0) return remDiff;
     }
     return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);

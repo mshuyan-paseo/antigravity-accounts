@@ -9,6 +9,7 @@ import {
   sortAccountsForDisplay, standbyAccountsForDisplay, weeklyQuotaSummaryPresentation,
   BADGE_CACHE_MAX_AGE_MS, WEEKLY_SUMMARY_MAX_AGE_MS,
 } from '../client/view-state.ts';
+import { isWeeklyAccountWindowLabel } from '../shared/quota-summary.ts';
 
 test('fills the last desktop row without adding a card to complete rows or the mobile list', () => {
   const accounts = Array.from({ length: 7 }, (_, id) => ({ id }));
@@ -484,9 +485,9 @@ test('formats relative reset countdowns and groups dual-window quotas cleanly', 
 test('sorts accounts with active pinned first, extracts safe errors, and derives sidebar badge', () => {
   const now = Date.UTC(2026, 10, 26, 5, 0, 0);
   const accts = [
-    { id: '1', email: 'low@example.test', quota: { fetchedAt: new Date(now).toISOString(), windows: [{ label: 'Gemini Models · 5h', remaining: 15, resetAt: new Date(now + 30 * 60_000).toISOString() }] } },
-    { id: '2', email: 'active@example.test', quota: { fetchedAt: new Date(now).toISOString(), windows: [{ label: 'Gemini Models · 5h', remaining: 80, resetAt: new Date(now + 90 * 60_000).toISOString() }] } },
-    { id: '3', email: 'high@example.test', quota: { fetchedAt: new Date(now).toISOString(), windows: [{ label: 'Gemini Models · 5h', remaining: 99, resetAt: new Date(now + 60 * 60_000).toISOString() }] } },
+    { id: '1', email: 'low@example.test', quota: { fetchedAt: new Date(now).toISOString(), windows: [{ label: 'Gemini Models · weekly', remaining: 15, resetAt: new Date(now + 30 * 60_000).toISOString() }] } },
+    { id: '2', email: 'active@example.test', quota: { fetchedAt: new Date(now).toISOString(), windows: [{ label: 'Gemini Models · weekly', remaining: 80, resetAt: new Date(now + 90 * 60_000).toISOString() }] } },
+    { id: '3', email: 'high@example.test', quota: { fetchedAt: new Date(now).toISOString(), windows: [{ label: 'Gemini Models · weekly', remaining: 99, resetAt: new Date(now + 60 * 60_000).toISOString() }] } },
   ];
 
   assert.deepEqual(sortAccountsForDisplay(accts, 'active@example.test', 'remaining', now).map((a) => a.id), ['2', '3', '1']);
@@ -525,6 +526,108 @@ test('sorts accounts with active pinned first, extracts safe errors, and derives
       groups: [{ name: 'Gemini Models', state: 'exhausted', windows: [{ label: '5h', remaining: 0, resetAt: null }, { label: 'weekly', remaining: 60, resetAt: null }] }],
     },
   }, now), { label: '0%', tone: 'exhausted' });
+});
+
+test('sorts accounts by weekly windows only, never letting 5h readings reorder them', () => {
+  const now = Date.UTC(2026, 11, 1, 4, 0, 0);
+  const iso = (ms) => new Date(ms).toISOString();
+  const acct = (id, windows) => ({
+    id,
+    email: `${id}@example.test`,
+    quota: { fetchedAt: iso(now), windows },
+  });
+  const ids = (rows) => rows.map((a) => a.id);
+
+  // 1) 5h and weekly point in opposite directions: 5h must never win either sort.
+  const conflict = [
+    acct('A', [
+      { label: 'Gemini Models · 5h', remaining: 0, resetAt: iso(now + 30 * 60_000) },
+      { label: 'Gemini Models · weekly', remaining: 85, resetAt: iso(now + 5 * 86_400_000) },
+    ]),
+    acct('B', [
+      { label: 'Gemini Models · 5h', remaining: 100, resetAt: iso(now + 4 * 3_600_000) },
+      { label: 'Gemini Models · weekly', remaining: 30, resetAt: iso(now + 86_400_000) },
+    ]),
+  ];
+  assert.deepEqual(ids(sortAccountsForDisplay(conflict, null, 'remaining', now)), ['A', 'B']);
+  assert.deepEqual(ids(sortAccountsForDisplay(conflict, null, 'reset', now)), ['B', 'A']);
+
+  // 2) Multiple model groups: remaining takes the weekly bottleneck, reset takes the earliest weekly reset.
+  const groups = [
+    acct('X', [
+      { label: 'Gemini Models · weekly', remaining: 70, resetAt: iso(now + 3 * 86_400_000) },
+      { label: 'Claude and GPT models · weekly', remaining: 45, resetAt: iso(now + 86_400_000) },
+    ]),
+    acct('Y', [
+      { label: 'Gemini Models · weekly', remaining: 55, resetAt: iso(now + 2 * 86_400_000) },
+    ]),
+  ];
+  assert.deepEqual(ids(sortAccountsForDisplay(groups, null, 'remaining', now)), ['Y', 'X']);
+  assert.deepEqual(ids(sortAccountsForDisplay(groups, null, 'reset', now)), ['X', 'Y']);
+
+  // 3) No weekly window means no fallback to 5h: such accounts sink in both modes.
+  const noWeekly = [
+    acct('P', [{ label: 'Gemini Models · 5h', remaining: 100, resetAt: iso(now + 4 * 3_600_000) }]),
+    acct('Q', [{ label: 'Gemini Models · weekly', remaining: 10, resetAt: iso(now + 2 * 86_400_000) }]),
+  ];
+  assert.deepEqual(ids(sortAccountsForDisplay(noWeekly, null, 'remaining', now)), ['Q', 'P']);
+  assert.deepEqual(ids(sortAccountsForDisplay(noWeekly, null, 'reset', now)), ['Q', 'P']);
+
+  // 4) Cross-reset stale weekly reading is ignored; epoch-0/past resets are not future resets.
+  const stale = [
+    acct('R', [{ label: 'Gemini Models · weekly', remaining: 5, resetAt: iso(now - 3_600_000) }]),
+    acct('S', [{ label: 'Gemini Models · weekly', remaining: 60, resetAt: iso(now + 86_400_000) }]),
+  ];
+  stale[0].quota.fetchedAt = iso(now - 2 * 3_600_000);
+  assert.deepEqual(ids(sortAccountsForDisplay(stale, null, 'remaining', now)), ['S', 'R']);
+
+  const epochZero = [
+    acct('E', [{ label: 'Gemini Models · weekly', remaining: 90, resetAt: '1970-01-01T00:00:00.000Z' }]),
+    acct('F', [{ label: 'Gemini Models · weekly', remaining: 20, resetAt: iso(now + 86_400_000) }]),
+  ];
+  assert.deepEqual(ids(sortAccountsForDisplay(epochZero, null, 'remaining', now)), ['E', 'F']);
+  assert.deepEqual(ids(sortAccountsForDisplay(epochZero, null, 'reset', now)), ['F', 'E']);
+
+  const pastReset = [
+    acct('G', [{ label: 'Gemini Models · weekly', remaining: 90, resetAt: iso(now - 60_000) }]),
+    acct('H', [{ label: 'Gemini Models · weekly', remaining: 20, resetAt: iso(now + 86_400_000) }]),
+  ];
+  assert.deepEqual(ids(sortAccountsForDisplay(pastReset, null, 'reset', now)), ['H', 'G']);
+
+  // Reset tie-break falls back to weekly remaining descending (the 5h reading still never counts).
+  const tie = [
+    acct('G', [
+      { label: 'Gemini Models · weekly', remaining: 50, resetAt: iso(now + 2 * 86_400_000) },
+      { label: 'Gemini Models · 5h', remaining: 0, resetAt: iso(now + 60_000) },
+    ]),
+    acct('H', [
+      { label: 'Gemini Models · weekly', remaining: 30, resetAt: iso(now + 2 * 86_400_000) },
+      { label: 'Gemini Models · 5h', remaining: 100, resetAt: iso(now + 4 * 3_600_000) },
+    ]),
+  ];
+  assert.deepEqual(ids(sortAccountsForDisplay(tie, null, 'reset', now)), ['G', 'H']);
+});
+
+test('recognizes every supported weekly window label spelling', () => {
+  assert.equal(isWeeklyAccountWindowLabel('Gemini Models · weekly'), true);
+  assert.equal(isWeeklyAccountWindowLabel('Gemini Models · 7d'), true);
+  assert.equal(isWeeklyAccountWindowLabel('Claude and GPT models · 周'), true);
+  assert.equal(isWeeklyAccountWindowLabel('weekly'), true);
+  assert.equal(isWeeklyAccountWindowLabel('周'), true);
+  assert.equal(isWeeklyAccountWindowLabel('  Gemini Models · WEEKLY  '), true);
+  assert.equal(isWeeklyAccountWindowLabel('Gemini Models · 5h'), false);
+  assert.equal(isWeeklyAccountWindowLabel('Gemini Models · 5小时'), false);
+  assert.equal(isWeeklyAccountWindowLabel(''), false);
+  assert.equal(isWeeklyAccountWindowLabel('Gemini Models'), false);
+
+  // The label rule drives sorting, so a `· 7d` window must order exactly like `· weekly`.
+  const now = Date.UTC(2026, 11, 1, 4, 0, 0);
+  const rows = [
+    { id: 'bare7d', email: 'a@example.test', quota: { fetchedAt: new Date(now).toISOString(), windows: [{ label: '7d', remaining: 40, resetAt: new Date(now + 86_400_000).toISOString() }] } },
+    { id: 'grouped', email: 'b@example.test', quota: { fetchedAt: new Date(now).toISOString(), windows: [{ label: 'Gemini Models · weekly', remaining: 80, resetAt: new Date(now + 2 * 86_400_000).toISOString() }] } },
+  ];
+  assert.deepEqual(sortAccountsForDisplay(rows, null, 'remaining', now).map((a) => a.id), ['grouped', 'bare7d']);
+  assert.deepEqual(sortAccountsForDisplay(rows, null, 'reset', now).map((a) => a.id), ['bare7d', 'grouped']);
 });
 
 test('exposes standbyLabel during watching state and hides it when blocked, off, or drifted', () => {
