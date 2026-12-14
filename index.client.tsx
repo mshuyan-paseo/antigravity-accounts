@@ -84,7 +84,7 @@ const styles = StyleSheet.create({
 
 export default function contribute(client: PluginClientContext) {
   const removeScreen = client.addScreen({ id: screenId, title, Component: AccountsScreen });
-  const removeSidebar = client.addSidebarHeaderItem({ id: screenId, title, Component: AccountsItem });
+  const removeSidebar = client.addSidebarFooterItem({ id: screenId, title, Component: AccountsItem });
   const removeCommand = client.addCommandCenterItem({
     id: "open-accounts", title, icon: "KeyRound", context: "global",
     keywords: ["agy", "account", "quota", "切号", "额度", "授权"],

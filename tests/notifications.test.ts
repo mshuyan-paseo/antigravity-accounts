@@ -10,13 +10,15 @@ function harness(options: { fail?: boolean; status?: PluginNotificationSendResul
     send: async (input) => {
       sent.push(input);
       if (options.fail) throw new Error("transport down");
-      return options.status === "deduplicated"
-        ? { status: "deduplicated" }
-        : options.status === "rate_limited"
-          ? { status: "rate_limited" }
-          : { status: "sent", notificationId: `n-${sent.length}` };
+      return options.status === "suppressed"
+        ? { status: "suppressed", reason: "focused" }
+        : options.status === "deduplicated"
+          ? { status: "deduplicated" }
+          : options.status === "rate_limited"
+            ? { status: "rate_limited" }
+            : { status: "sent", notificationId: `n-${sent.length}` };
     },
-    onResult: (kind, status) => results.push(`${kind}:${status}`),
+    onResult: (kind, status, reason) => results.push(`${kind}:${status}${reason ? `:${reason}` : ""}`),
   });
   return { notifier, sent, results };
 }
@@ -89,4 +91,11 @@ test("transport failures and rate limits never throw into the caller", async () 
   const dedup = harness({ status: "deduplicated" });
   await dedup.notifier.notifyAutoSwitchResult({ txId: "t", success: true, priorEmail: null, targetEmail: "a@b.c" });
   assert.deepEqual(dedup.results, ["auto-switch:deduplicated"]);
+});
+
+test("0.21.3 suppressed/focused result is type-compatible and logs its reason", async () => {
+  const suppressed = harness({ status: "suppressed" });
+  await suppressed.notifier.notifyAutoSwitchResult({ txId: "t", success: true, priorEmail: null, targetEmail: "a@b.c" });
+  assert.deepEqual(suppressed.sent.map((input) => input.key), ["agy-switch:t"]);
+  assert.deepEqual(suppressed.results, ["auto-switch:suppressed:focused"]);
 });

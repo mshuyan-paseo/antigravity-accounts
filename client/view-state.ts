@@ -5,7 +5,7 @@ type Versioned = { epoch: string; revision: number };
 
 /**
  * Single authority for phase labels (transaction phases + Paseo session statuses).
- * Session statuses come from the public Paseo agent enum (0.20.3: initializing / idle /
+ * Session statuses come from the public Paseo agent enum (0.21.3: initializing / idle /
  * running / error / closed); `waiting_permission` is kept as defensive coverage for hosts
  * that surface a permission-wait status. Unknown keys fall back to “待确认”.
  */

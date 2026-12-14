@@ -15,6 +15,9 @@ function request(overrides: Partial<PluginSessionOpenRequest> = {}): PluginSessi
     background: false,
     labels: {},
     metadata: {},
+    // 0.21.3 makes the effective open capabilities required on the request. The hook only reads
+    // provider/agentId/env, so an explicit all-false capability set is the neutral fixture.
+    capabilities: { tools: false, disabledTools: [], appendSystemPrompt: false, mcpServers: false },
     tools: [],
     env: { EXISTING: "1" },
     mcpServers: {},

@@ -626,8 +626,10 @@ export default function contribute(server: PluginServerContext) {
 
   const notifier = new AccountNotifier({
     send: (input) => server.notifications.send(input),
-    onResult: (kind, status) => {
-      if (status !== "sent") console.warn(`[antigravity-accounts] notification ${kind}: ${status}`);
+    onResult: (kind, status, reason) => {
+      if (status !== "sent") {
+        console.warn(`[antigravity-accounts] notification ${kind}: ${status}${reason ? ` (reason=${reason})` : ""}`);
+      }
     },
   });
 

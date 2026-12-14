@@ -1,5 +1,18 @@
 # 更新日志
 
+## v0.4.0
+
+### 0.21.3 适配与侧栏布局调整（用户可见变化）
+
+- 侧栏入口从顶部移至底部（`addSidebarFooterItem`），与 Paseo 0.21.3 原生底部入口（如「已归档」）及账号管理同区，外观风格统一；入口标题「Antigravity 账号」、图标与 Command Center 入口保持不变。
+- 依赖升至 Paseo `>=0.21.3`（`@getpaseo/plugin` 与 `@getpaseo/client` 0.21.3，zod 4.6.7）。
+- 通知状态日志补齐 0.21.3 新增的 `suppressed`（抑制）状态并输出抑制原因（如用户正聚焦目标代理时 `reason=focused`）；此前该状态的原因会被丢弃。日志仍不含任何凭据。
+
+### 测试
+
+- 新增侧栏底部入口回归：转译执行真实 `index.client.tsx`，断言 contribute 仅经 `addSidebarFooterItem` 注册（不再调用 header API）、入口 id/标题/组件正确，清理按注册的逆序解绑。
+- 新增通知抑制日志回归：`suppressed/focused` 结果类型兼容且状态日志携带原因；open-hook 测试夹具补齐 0.21.3 必填的 capabilities 字段。
+
 ## v0.2.5
 
 ### 性能与可观测性改进（用户可见变化）

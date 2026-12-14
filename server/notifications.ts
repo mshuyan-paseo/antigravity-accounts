@@ -11,8 +11,8 @@ function maskEmail(email: string | null | undefined): string {
 
 export interface AccountNotifierOptions {
   send: PluginNotifications["send"];
-  /** Safe status logging (sent / deduplicated / rate_limited / error); never receives credentials. */
-  onResult?: (kind: string, status: string) => void;
+  /** Safe status logging (sent / suppressed / deduplicated / rate_limited / error); never receives credentials. */
+  onResult?: (kind: string, status: string, reason?: string) => void;
 }
 
 /**
@@ -23,7 +23,7 @@ export interface AccountNotifierOptions {
  */
 export class AccountNotifier {
   readonly #send: PluginNotifications["send"];
-  readonly #onResult?: (kind: string, status: string) => void;
+  readonly #onResult?: (kind: string, status: string, reason?: string) => void;
   readonly #exhaustedEpisodes = new Map<string, string>();
   readonly #notifiedSwitches = new Set<string>();
   #allUnavailableNotified = false;
@@ -36,7 +36,9 @@ export class AccountNotifier {
   async #dispatch(kind: string, input: Parameters<PluginNotifications["send"]>[0]): Promise<void> {
     try {
       const result = await this.#send(input);
-      this.#onResult?.(kind, result.status);
+      // 0.21.3 adds "suppressed" (currently reason "focused"): nothing was raised, but the key
+      // stays free. Keep the reason visible in the status log instead of dropping it.
+      this.#onResult?.(kind, result.status, result.status === "suppressed" ? result.reason : undefined);
     } catch {
       this.#onResult?.(kind, "error");
     }

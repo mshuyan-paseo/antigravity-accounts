@@ -2,7 +2,7 @@
 
 从 Paseo 查看本机官方 AGY 登录、管理已保存的账号和额度。切换时给所有正在进行的相关回合共用最多 5 秒自然结束时间，随后安全中止仍在运行的回合，在切换并核验新账号后自动接续原任务。
 
-此版本适用于使用官方 `agy` 的 Windows 与 Ubuntu Linux（x64/arm64）主机，依赖 Paseo 0.20.3 及以上内置的 `antigravity` 执行器，不再依赖任何第三方 Antigravity provider 插件（迁移说明见 CHANGELOG）。插件运行时通过官方 `agent.open.before` 启动包装（wrap）自动接管内置 antigravity 会话：进程以 `[node, agy-bridge.mjs, dataDir, agy, acp, ...]` 启动，无需手动接入，也不改写主机配置；停用本插件即恢复官方直连。旧版本写入 config.json 的 bridge 启动覆写会在插件启动时经官方配置接口一次性还原（原文件备份在插件数据目录的 config-backups 下），用户自定义的启动命令一律不碰。非 antigravity 会话的打开不受任何等待影响。
+此版本适用于使用官方 `agy` 的 Windows 与 Ubuntu Linux（x64/arm64）主机，依赖 Paseo 0.21.3 及以上内置的 `antigravity` 执行器，不再依赖任何第三方 Antigravity provider 插件（迁移说明见 CHANGELOG）。插件运行时通过官方 `agent.open.before` 启动包装（wrap）自动接管内置 antigravity 会话：进程以 `[node, agy-bridge.mjs, dataDir, agy, acp, ...]` 启动，无需手动接入，也不改写主机配置；停用本插件即恢复官方直连。旧版本写入 config.json 的 bridge 启动覆写会在插件启动时经官方配置接口一次性还原（原文件备份在插件数据目录的 config-backups 下），用户自定义的启动命令一律不碰。非 antigravity 会话的打开不受任何等待影响。
 
 账号列表、Google 授权和统一额度查询由本机回环 Antigravity Tools 5.0.4 后台提供（Windows 经官方 MSI、Linux 经官方 `.deb` 免 root 解包部署，均校验 SHA-256）。活动登录在 Windows 使用预编译 Win32 原生凭据助手读写系统凭据库，在 Linux 使用 `python3` 助手读写 GNOME Keyring（无头或锁定时回退到 `~/.gemini/antigravity-cli/antigravity-oauth-token`）。运行中的会话进程在插件热重载时保持不断开。
 

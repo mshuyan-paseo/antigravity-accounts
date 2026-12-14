@@ -1305,7 +1305,7 @@ test('panel weekly summary excludes samples older than the 90min bound and keeps
 
 test('P2-C: phase labels cover every public Paseo session status and keep the unknown fallback', async () => {
   const { phaseLabel, phaseLabels } = await import('../client/view-state.ts');
-  // Public agent status enum of Paseo 0.20.3 (@getpaseo/protocol AgentSnapshotPayload):
+  // Public agent status enum of Paseo 0.21.3 (@getpaseo/protocol AgentSnapshotPayload):
   // initializing / idle / running / error / closed. waiting_permission is defensive coverage.
   for (const status of ['initializing', 'idle', 'running', 'error', 'closed', 'waiting_permission']) {
     assert.ok(Object.hasOwn(phaseLabels, status), `missing label for session status ${status}`);
