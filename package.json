@@ -5,6 +5,7 @@
   "type": "module",
   "files": [
     "paseo-plugin.json",
+    "icon.svg",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
     "index.client.ts",

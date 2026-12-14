@@ -1,17 +1,20 @@
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { useSubscription } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { AccountsScreen } from "./client/accounts-screen";
-import { sidebarQuotaBadges, type SidebarQuotaBadge } from "./client/view-state";
+import { quotaSummaries, type QuotaSummaryTone } from "./shared/quota-summary";
 import { statusUpdates, type Snapshot } from "./shared/contracts";
 
 const screenId = "accounts";
 const title = "Antigravity 账号";
 const emptyInput = {};
 
-function badgeToneColor(tone: SidebarQuotaBadge["tone"], theme: PluginSidebarItemProps["theme"]) {
+type Theme = PluginSidebarItemProps["theme"];
+
+/** Only public PluginTheme["colors"] keys are allowed here (no internal host key names). */
+function barFillColor(tone: QuotaSummaryTone, theme: Theme): string {
   return tone === "exhausted"
     ? theme.colors.statusDanger
     : tone === "low"
@@ -21,64 +24,115 @@ function badgeToneColor(tone: SidebarQuotaBadge["tone"], theme: PluginSidebarIte
         : theme.colors.statusSuccess;
 }
 
-function badgeSuffix(badge: SidebarQuotaBadge): string {
-  if (badge.tone === "stale") return `（${badge.staleReason ?? "读数过期或待核实"}）`;
-  return badge.cached ? "（缓存读数）" : "";
+function barPercentText(value: number | null): string {
+  return value === null ? "--" : `${Math.round(value)}%`;
 }
 
+/** One native-style horizontal progress bar: rounded track + remaining-width fill + % + suffix. */
+function QuotaBar({ value, tone, suffix, theme }: {
+  value: number | null;
+  tone: QuotaSummaryTone;
+  suffix: "5h" | "wk";
+  theme: Theme;
+}) {
+  const width = value === null ? 0 : Math.min(100, Math.max(0, value));
+  return (
+    <View style={styles.bar} accessibilityLabel={`${suffix} 剩余额度 ${barPercentText(value)}`}>
+      <View style={[styles.track, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }]}>
+        <View style={[styles.fill, { width: `${width}%`, backgroundColor: barFillColor(tone, theme) }]} />
+      </View>
+      <Text numberOfLines={1} style={[styles.barValue, { color: theme.colors.foreground }]}>{barPercentText(value)}</Text>
+      <Text numberOfLines={1} style={[styles.barSuffix, { color: theme.colors.foregroundMuted }]}>{suffix}</Text>
+    </View>
+  );
+}
+
+/**
+ * Plan A1 sidebar footer entry: the whole row is one pressable progress-bar line (native
+ * sidebar-usage style) that opens the accounts screen directly — no extra text navigation row.
+ * With no configured accounts and no reading, a compact text label keeps the entry discoverable.
+ */
 function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   useSubscription(statusUpdates, emptyInput, setSnapshot);
-  const { fiveHour, overallWeekly } = sidebarQuotaBadges(snapshot);
+  const { fiveHour, overallWeekly } = quotaSummaries(snapshot);
+  const selected = currentScreen?.screenId === screenId;
+  const hasPool = Boolean(snapshot && (snapshot.accounts.length > 0 || snapshot.activeEmail));
+  const fiveHourValue = fiveHour?.remainingPercent ?? null;
+  const weeklyValue = overallWeekly?.remainingPercent ?? null;
+  const accessibilityLabel = hasPool
+    ? `Antigravity 账号，5h 剩余 ${barPercentText(fiveHourValue)}，wk 剩余 ${barPercentText(weeklyValue)}`
+    : "Antigravity 账号";
 
   return (
-    <SidebarRow
-      icon="KeyRound"
-      active={currentScreen?.screenId === screenId}
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
       onPress={() => openScreen({ screenId })}
-      trailing={fiveHour || overallWeekly ? (
-        <View style={styles.badgeRow}>
-          {fiveHour ? (
-            <View
-              accessibilityLabel={`当前账号 5 小时剩余额度 ${fiveHour.label}${badgeSuffix(fiveHour)}`}
-              style={[styles.badge, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }, fiveHour.cached && styles.badgeCached]}
-            >
-              <Text numberOfLines={1} style={[styles.badgeText, { color: badgeToneColor(fiveHour.tone, theme) }]}>{fiveHour.label}</Text>
-            </View>
-          ) : null}
-          {overallWeekly ? (
-            <View
-              accessibilityLabel={`全账号周剩余额度 ${overallWeekly.label}${badgeSuffix(overallWeekly)}`}
-              style={[styles.badge, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }, overallWeekly.cached && styles.badgeCached]}
-            >
-              <Text numberOfLines={1} style={[styles.badgeText, { color: badgeToneColor(overallWeekly.tone, theme) }]}>{overallWeekly.label}</Text>
-            </View>
-          ) : null}
+      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+        styles.row,
+        (pressed || hovered || selected) && { backgroundColor: theme.colors.surface2 },
+      ]}
+    >
+      <ProviderIcon provider="antigravity" size={14} />
+      {hasPool ? (
+        <View style={styles.bars}>
+          <QuotaBar value={fiveHourValue} tone={fiveHour?.tone ?? "stale"} suffix="5h" theme={theme} />
+          <QuotaBar value={weeklyValue} tone={overallWeekly?.tone ?? "stale"} suffix="wk" theme={theme} />
         </View>
-      ) : undefined}
-    />
+      ) : (
+        <Text numberOfLines={1} style={[styles.emptyLabel, { color: theme.colors.foregroundMuted }]}>{title}</Text>
+      )}
+    </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  badgeRow: {
+  row: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 3,
+    gap: 6,
+    minHeight: 28,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    borderRadius: 8,
   },
-  badge: {
-    borderWidth: 1,
+  bars: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  bar: {
+    flex: 1,
+    minWidth: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  track: {
+    flex: 1,
+    minWidth: 16,
+    height: 6,
     borderRadius: 999,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
+    borderWidth: 1,
+    overflow: "hidden",
   },
-  badgeCached: {
-    opacity: 0.78,
+  fill: {
+    height: "100%",
+    borderRadius: 999,
   },
-  badgeText: {
+  barValue: {
     fontSize: 10,
-    fontWeight: "700",
+    fontWeight: "600",
     fontVariant: ["tabular-nums"],
+  },
+  barSuffix: {
+    fontSize: 10,
+  },
+  emptyLabel: {
+    flex: 1,
+    fontSize: 12,
   },
 });
 

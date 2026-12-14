@@ -19,6 +19,7 @@ import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaS
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
+import { createAntigravityUsageSource } from "./server/usage-source.ts";
 import { WinCredService } from "./server/wincred.ts";
 import { control, getSnapshot, resumeQuotaTurns, statusUpdates, type Snapshot } from "./shared/contracts.ts";
 
@@ -793,6 +794,25 @@ export default function contribute(server: PluginServerContext) {
     sessionsCache = await paseoClient.listAntigravitySessions().catch(() => []);
   })();
   registerHooks();
+
+  // Native usage panel source (plan A1): one fixed pool account backed by the in-memory quota
+  // snapshot. Automatic cycles add zero vendor requests; only a user-triggered manual refresh may
+  // run one bounded gentle recheck of the active account (never blocking the panel).
+  server.registerUsageSource(createAntigravityUsageSource({
+    initialized,
+    readSnapshot: () => buildSnapshot(false),
+    activeAccount: () => {
+      const acct = quotaStore.findAccountByEmail(activeEmail);
+      return acct ? { id: acct.id } : undefined;
+    },
+    activeObservedAt: () => {
+      const acct = quotaStore.findAccountByEmail(activeEmail);
+      const quota = acct ? quotaStore.getQuota(acct.id) : undefined;
+      return quota && quota.fetchedAt > 0 ? quota.fetchedAt : 0;
+    },
+    isBusy: () => exclusive || Boolean(authorization) || engine.inFlight,
+    recheckAccount: (accountId) => quotaStore.recheckAccount(accountId),
+  }));
 
   function wakeTick() {
     if (disposed) return;
