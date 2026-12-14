@@ -1,8 +1,9 @@
-// 0.21.3 sidebar redesign + plan A1: the accounts entry must live in the sidebar FOOTER as one
-// pressable native-style progress-bar row (ProviderIcon + 5h/wk bars), not the old SidebarRow +
-// KeyRound capsule. The real index.client.tsx is transpiled with the declared `typescript`
-// devDependency and run against a recording client stub, so this asserts the actual
-// contribute(client) wiring, the reverse-order cleanup, and the rendered row behavior. The quota
+// 0.21.3 sidebar redesign + plan A1 + v0.5.1 native 1:1 alignment: the accounts entry lives in
+// the sidebar FOOTER as one flat pressable native-`sidebar-usage` line (ProviderIcon + two quiet
+// neutral meters + tight percent labels), not the old SidebarRow + KeyRound capsule. The real
+// index.client.tsx is transpiled with the declared `typescript` devDependency and run against a
+// recording client stub, so this asserts the actual contribute(client) wiring, the reverse-order
+// cleanup, the rendered row behavior, and the zero-dependency quiet-color math. The quota
 // derivation is the REAL shared/quota-summary module (loaded via Node type stripping), not a stub.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -21,6 +22,25 @@ const theme = {
     foreground: "#eeeeee", foregroundMuted: "#999999", accent: "#00aaff", accentForeground: "#ffffff",
     statusSuccess: "#00cc00", statusWarning: "#cccc00", statusDanger: "#cc0000",
   },
+};
+
+// Native quiet meters: surface2 blended toward foregroundMuted (dark 22%/40%, light 14%/28%).
+const darkTrack = "#3c3c3c";
+const darkFill = "#525252";
+const lightTrack = "#e1e1e1";
+const lightFill = "#cdcdcd";
+
+const scaledTheme = { ...theme, fontSize: { sm: 13 } };
+
+// Light theme intentionally uses rgb()/rgba() notation to exercise the parser as well.
+const lightTheme = {
+  colors: {
+    surface0: "rgb(255, 255, 255)", surface1: "rgb(250, 250, 250)", surface2: "rgba(245, 245, 245, 1)",
+    border: "#e0e0e0", foreground: "#111111", foregroundMuted: "#666666",
+    accent: "#0066dd", accentForeground: "#ffffff",
+    statusSuccess: "#008800", statusWarning: "#999900", statusDanger: "#aa0000",
+  },
+  fontSize: { sm: 13 },
 };
 
 function liveSnapshot() {
@@ -131,6 +151,21 @@ function loadEntry({ snapshot = null } = {}) {
   return { contribute: module.exports.default, source, AccountsScreen, render };
 }
 
+/** Load the footer component and expose a one-call render helper for a given snapshot. */
+function loadFooter(snapshot) {
+  const loaded = loadEntry({ snapshot });
+  let footerComponent;
+  loaded.contribute({
+    addScreen: () => () => {},
+    addSidebarFooterItem: (contribution) => { footerComponent = contribution.Component; return () => {}; },
+    addCommandCenterItem: () => () => {},
+  });
+  return {
+    ...loaded,
+    renderFooter: (props) => loaded.render(footerComponent, props),
+  };
+}
+
 function flattenStyle(style) {
   if (!style) return {};
   if (Array.isArray(style)) return Object.assign({}, ...style.filter(Boolean).map(flattenStyle));
@@ -139,7 +174,7 @@ function flattenStyle(style) {
 
 function walk(node, visit) {
   if (!node || typeof node !== "object") return;
-  // Render hook-free function components (QuotaBar) so their host elements are inspected too.
+  // Render hook-free function components so their host elements are inspected too.
   if (typeof node.type === "function") {
     walk(node.type(node.props ?? {}), visit);
     return;
@@ -154,6 +189,12 @@ function findAll(tree, type) {
   const out = [];
   walk(tree, (node) => { if (node.type === type) out.push(node); });
   return out;
+}
+
+function directChildren(node) {
+  const children = node.props?.children;
+  const list = children == null ? [] : Array.isArray(children) ? children : [children];
+  return list.filter((child) => child != null && child !== false);
 }
 
 function textContent(node) {
@@ -171,6 +212,24 @@ function fillStyles(tree) {
     if (typeof style.width === "string" && style.width.endsWith("%")) out.push(style);
   });
   return out;
+}
+
+/** Track backgrounds (height 6) and fill backgrounds (percent width) of the rendered meters. */
+function meterColors(tree) {
+  const tracks = [];
+  walk(tree, (node) => {
+    if (node.type !== "View") return;
+    const style = flattenStyle(node.props?.style);
+    if (style.height === 6) tracks.push(style.backgroundColor);
+  });
+  return { tracks, fills: fillStyles(tree).map((style) => style.backgroundColor) };
+}
+
+function assertNeutralHex(color) {
+  const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color);
+  assert.ok(match, `expected a 6-digit hex color, got ${color}`);
+  assert.equal(match[1], match[2], `${color} must be neutral gray (R=G)`);
+  assert.equal(match[2], match[3], `${color} must be neutral gray (G=B)`);
 }
 
 test("contribute registers the accounts entry in the sidebar footer and cleans up in reverse order", () => {
@@ -223,16 +282,9 @@ test("contribute registers the accounts entry in the sidebar footer and cleans u
 });
 
 test("the old SidebarRow + KeyRound capsule is gone from the footer row", () => {
-  const { contribute, source, render } = loadEntry({ snapshot: liveSnapshot() });
+  const { source, renderFooter } = loadFooter(liveSnapshot());
   assert.doesNotMatch(source, /SidebarRow/, "the footer row no longer renders SidebarRow");
-  let footerComponent;
-  const client = {
-    addScreen: () => () => {},
-    addSidebarFooterItem: (contribution) => { footerComponent = contribution.Component; return () => {}; },
-    addCommandCenterItem: () => () => {},
-  };
-  contribute(client);
-  const tree = render(footerComponent, { currentScreen: null, openScreen: () => {}, theme });
+  const tree = renderFooter({ currentScreen: null, openScreen: () => {}, theme });
   assert.equal(findAll(tree, "SidebarRow").length, 0);
   walk(tree, (node) => {
     assert.notEqual(textContent(node), "KeyRound", "no KeyRound capsule text in the row");
@@ -241,18 +293,10 @@ test("the old SidebarRow + KeyRound capsule is gone from the footer row", () => 
   assert.match(source, /icon: "KeyRound"/);
 });
 
-test("the footer row is one pressable progress-bar line that opens the accounts screen", () => {
-  const { contribute, render } = loadEntry({ snapshot: liveSnapshot() });
-  let footerComponent;
-  const client = {
-    addScreen: () => () => {},
-    addSidebarFooterItem: (contribution) => { footerComponent = contribution.Component; return () => {}; },
-    addCommandCenterItem: () => () => {},
-  };
-  contribute(client);
-
+test("the footer row is one pressable line that opens the accounts screen", () => {
+  const { renderFooter } = loadFooter(liveSnapshot());
   const opened = [];
-  const tree = render(footerComponent, {
+  const tree = renderFooter({
     currentScreen: null,
     openScreen: (input) => opened.push(input),
     theme,
@@ -267,6 +311,10 @@ test("the footer row is one pressable progress-bar line that opens the accounts 
   assert.match(tree.props.accessibilityLabel, /67%/);
 
   const rowStyle = flattenStyle(tree.props.style({ pressed: false, hovered: false }));
+  assert.equal(rowStyle.width, "100%");
+  assert.equal(rowStyle.flexDirection, "row");
+  assert.equal(rowStyle.alignItems, "center");
+  assert.equal(rowStyle.overflow, "hidden");
   assert.equal(rowStyle.minHeight, 28);
   assert.equal(rowStyle.paddingVertical, 4);
   assert.equal(rowStyle.paddingHorizontal, 8);
@@ -276,7 +324,7 @@ test("the footer row is one pressable progress-bar line that opens the accounts 
     const highlighted = flattenStyle(tree.props.style(state));
     assert.equal(highlighted.backgroundColor, theme.colors.surface2, JSON.stringify(state));
   }
-  const selectedTree = render(footerComponent, {
+  const selectedTree = renderFooter({
     currentScreen: { screenId: "accounts" },
     openScreen: () => {},
     theme,
@@ -290,81 +338,198 @@ test("the footer row is one pressable progress-bar line that opens the accounts 
   assert.equal(icons.length, 1);
   assert.equal(icons[0].props.provider, "antigravity");
   assert.equal(icons[0].props.size, 14);
+  assert.equal(icons[0].props.color, theme.colors.foregroundMuted, "icon must use the muted foreground, never the default black");
+});
 
-  // Two native-style tracks (surface2 + 1px border, height 6, pill radius) with remaining-width fills.
-  const tracks = [];
-  walk(tree, (node) => {
-    if (node.type !== "View") return;
-    const style = flattenStyle(node.props?.style);
-    if (style.height === 6 && style.borderWidth === 1) tracks.push(style);
-  });
-  assert.equal(tracks.length, 2);
-  for (const track of tracks) {
-    assert.equal(track.borderRadius, 999);
-    assert.equal(track.backgroundColor, theme.colors.surface2);
-    assert.equal(track.borderColor, theme.colors.border);
-    assert.equal(track.flex, 1);
-    assert.equal(track.minWidth, 16);
+test("the row is a flat line: icon, two quiet meter slots, and two tight percent labels", () => {
+  const { renderFooter } = loadFooter(liveSnapshot());
+  const tree = renderFooter({ currentScreen: null, openScreen: () => {}, theme });
+
+  const rowChildren = directChildren(tree);
+  assert.equal(rowChildren.length, 1, "the Pressable holds exactly one line container");
+  const line = rowChildren[0];
+  assert.equal(line.type, "View");
+
+  const lineStyle = flattenStyle(line.props.style);
+  assert.equal(lineStyle.flex, 1);
+  assert.equal(lineStyle.minWidth, 0);
+  assert.equal(lineStyle.minHeight, 16);
+  assert.equal(lineStyle.flexDirection, "row");
+  assert.equal(lineStyle.alignItems, "center");
+  assert.equal(lineStyle.overflow, "hidden");
+
+  const children = directChildren(line);
+  assert.deepEqual(
+    children.map((child) => child.type),
+    ["ProviderIcon", "View", "Text", "View", "Text"],
+    "the line is flat: icon, 5h meter, 5h text, wk meter, wk text",
+  );
+
+  const fiveSlot = flattenStyle(children[1].props.style);
+  const weeklySlot = flattenStyle(children[3].props.style);
+  for (const slot of [fiveSlot, weeklySlot]) {
+    assert.equal(slot.flexGrow, 1);
+    assert.equal(slot.flexShrink, 1);
+    assert.equal(slot.flexBasis, 0);
+    assert.equal(slot.minWidth, 16);
   }
+  assert.equal(fiveSlot.marginLeft, 6);
+  assert.equal(fiveSlot.marginRight, 4);
+  assert.equal(weeklySlot.marginLeft, 8);
+  assert.equal(weeklySlot.marginRight, 4);
+
+  const fiveTrack = directChildren(children[1]);
+  const weeklyTrack = directChildren(children[3]);
+  assert.equal(fiveTrack.length, 1);
+  assert.equal(weeklyTrack.length, 1);
+  assert.equal(fiveTrack[0].type, "View");
+  assert.equal(weeklyTrack[0].type, "View");
+  for (const track of [fiveTrack[0], weeklyTrack[0]]) {
+    const trackStyle = flattenStyle(track.props.style);
+    assert.equal(trackStyle.height, 6);
+    assert.equal(trackStyle.borderRadius, 3);
+    assert.equal(trackStyle.overflow, "hidden");
+    assert.equal(trackStyle.backgroundColor, darkTrack);
+    assert.equal(trackStyle.borderWidth, undefined, "quiet native meters have no outer border");
+    assert.equal(trackStyle.borderColor, undefined);
+  }
+
   const fills = fillStyles(tree);
   assert.deepEqual(fills.map((style) => style.width).sort(), ["36%", "67%"]);
+  assert.equal(fills.length, 2);
   for (const fill of fills) {
-    assert.equal(fill.backgroundColor, theme.colors.statusSuccess, "healthy remaining renders statusSuccess");
+    assert.equal(fill.height, "100%");
+    assert.equal(fill.borderRadius, 999);
+    assert.equal(fill.backgroundColor, darkFill, "all quota states share the quiet neutral fill");
+  }
+});
+
+test("numbers follow theme.fontSize.sm with normal weight and a nested suffix", () => {
+  const { renderFooter, source } = loadFooter(liveSnapshot());
+  const tree = renderFooter({ currentScreen: null, openScreen: () => {}, theme });
+
+  const texts = findAll(tree, "Text");
+  const percentTexts = texts.filter((node) => /^\d+%$/.test(textContent(node)));
+  assert.deepEqual(percentTexts.map(textContent).sort(), ["36%", "67%"]);
+  assert.equal(texts.filter((node) => /^\d+%$/.test(textContent(node))).length, 2, "one numeric Text per window");
+
+  for (const [index, percentNode] of percentTexts.entries()) {
+    const style = flattenStyle(percentNode.props.style);
+    assert.equal(style.color, theme.colors.foreground);
+    assert.equal(style.fontSize, 12, "missing theme.fontSize falls back to 12");
+    assert.equal(style.lineHeight, 16);
+    assert.equal(style.flexShrink, 0);
+    assert.deepEqual(style.fontVariant, ["tabular-nums"]);
+    assert.equal(style.fontWeight, undefined, "native sidebar-usage uses the normal weight");
+
+    const nested = percentNode.props.children;
+    assert.ok(Array.isArray(nested), "the percent and suffix live in one Text");
+    assert.equal(nested.length, 2);
+    assert.equal(nested[0], index === 0 ? "36%" : "67%");
+    assert.equal(nested[1].type, "Text");
+    assert.equal(nested[1].props.children, index === 0 ? " 5h" : " wk");
+    assert.equal(flattenStyle(nested[1].props.style).color, theme.colors.foregroundMuted);
   }
 
-  const texts = findAll(tree, "Text").map((node) => ({ text: textContent(node), style: flattenStyle(node.props?.style) }));
-  const percent36 = texts.find((entry) => entry.text === "36%");
-  const percent67 = texts.find((entry) => entry.text === "67%");
-  assert.ok(percent36 && percent67, "both percent values render");
-  assert.equal(percent36.style.color, theme.colors.foreground);
-  assert.deepEqual(percent36.style.fontVariant, ["tabular-nums"]);
-  const suffix5h = texts.find((entry) => entry.text === "5h");
-  const suffixWk = texts.find((entry) => entry.text === "wk");
-  assert.ok(suffix5h && suffixWk, "both window suffixes render");
-  assert.equal(suffix5h.style.color, theme.colors.foregroundMuted);
-  assert.equal(suffixWk.style.color, theme.colors.foregroundMuted);
+  const scaled = renderFooter({ currentScreen: null, openScreen: () => {}, theme: scaledTheme });
+  const scaledPercent = findAll(scaled, "Text").find((node) => textContent(node) === "36%");
+  assert.ok(scaledPercent);
+  const scaledStyle = flattenStyle(scaledPercent.props.style);
+  assert.equal(scaledStyle.fontSize, 13);
+  assert.equal(scaledStyle.lineHeight, 17);
+  assert.equal(scaledStyle.fontWeight, undefined);
+  assert.deepEqual(scaledStyle.fontVariant, ["tabular-nums"]);
+
+  assert.doesNotMatch(source, /fontWeight/, "no hard-coded weight in the footer row");
+});
+
+test("quiet meter colors derive from public theme colors in dark and light themes", () => {
+  const dark = loadFooter(liveSnapshot()).renderFooter({ currentScreen: null, openScreen: () => {}, theme });
+  const darkColors = meterColors(dark);
+  assert.deepEqual(darkColors.tracks, [darkTrack, darkTrack]);
+  assert.deepEqual(darkColors.fills, [darkFill, darkFill]);
+  assertNeutralHex(darkTrack);
+  assertNeutralHex(darkFill);
+
+  const light = loadFooter(liveSnapshot()).renderFooter({ currentScreen: null, openScreen: () => {}, theme: lightTheme });
+  const lightColors = meterColors(light);
+  assert.deepEqual(lightColors.tracks, [lightTrack, lightTrack]);
+  assert.deepEqual(lightColors.fills, [lightFill, lightFill]);
+  assertNeutralHex(lightTrack);
+  assertNeutralHex(lightFill);
+
+  // Alternate public notations (#rgb, #rrggbbaa, rgb()) produce the same neutral results.
+  const shortHex = loadFooter(liveSnapshot()).renderFooter({
+    currentScreen: null, openScreen: () => {},
+    theme: { colors: { ...theme.colors, surface0: "#000", surface2: "#222", foregroundMuted: "#999" } },
+  });
+  assert.deepEqual(meterColors(shortHex), { tracks: [darkTrack, darkTrack], fills: [darkFill, darkFill] });
+
+  const alphaHex = loadFooter(liveSnapshot()).renderFooter({
+    currentScreen: null, openScreen: () => {},
+    theme: { colors: { ...theme.colors, surface0: "#000000ff", surface2: "#222222ff", foregroundMuted: "#999999ff" } },
+  });
+  assert.deepEqual(meterColors(alphaHex), { tracks: [darkTrack, darkTrack], fills: [darkFill, darkFill] });
+
+  const rgb = loadFooter(liveSnapshot()).renderFooter({
+    currentScreen: null, openScreen: () => {},
+    theme: { colors: { ...theme.colors, surface0: "rgb(0, 0, 0)", surface2: "rgb(34 34 34)", foregroundMuted: "rgb(153, 153, 153)" } },
+  });
+  assert.deepEqual(meterColors(rgb), { tracks: [darkTrack, darkTrack], fills: [darkFill, darkFill] });
+
+  // Parsing failures fall back to the declared public colors instead of throwing.
+  const unparsable = loadFooter(liveSnapshot()).renderFooter({
+    currentScreen: null, openScreen: () => {},
+    theme: { colors: { ...theme.colors, surface2: "hsl(0 0% 13%)" } },
+  });
+  assert.deepEqual(meterColors(unparsable), {
+    tracks: ["hsl(0 0% 13%)", "hsl(0 0% 13%)"],
+    fills: [theme.colors.foregroundMuted, theme.colors.foregroundMuted],
+  });
+
+  const { source } = loadEntry();
+  assert.doesNotMatch(source, /statusSuccess|statusWarning|statusDanger/, "no colored quota bar is rendered");
+  assert.doesNotMatch(source, /surface3|surface4|surfaceSidebarHover|surfaceSidebarSelected|borderRadius\.lg/, "public theme keys only");
 });
 
 test("with no configured accounts and no reading the row falls back to a compact text entry", () => {
-  const { contribute, render } = loadEntry({ snapshot: emptySnapshot() });
-  let footerComponent;
-  const client = {
-    addScreen: () => () => {},
-    addSidebarFooterItem: (contribution) => { footerComponent = contribution.Component; return () => {}; },
-    addCommandCenterItem: () => () => {},
-  };
-  contribute(client);
+  const { renderFooter } = loadFooter(emptySnapshot());
   const opened = [];
-  const tree = render(footerComponent, {
+  const tree = renderFooter({
     currentScreen: null,
     openScreen: (input) => opened.push(input),
     theme,
   });
   assert.equal(tree.type, "Pressable");
   assert.match(tree.props.accessibilityLabel, /Antigravity 账号/);
-  const texts = findAll(tree, "Text").map(textContent);
-  assert.ok(texts.includes("Antigravity 账号"), "new users see the entry name");
+
+  const line = directChildren(tree)[0];
+  const children = directChildren(line);
+  assert.deepEqual(children.map((child) => child.type), ["ProviderIcon", "Text"]);
+  const label = children[1];
+  assert.equal(textContent(label), "Antigravity 账号");
+  const labelStyle = flattenStyle(label.props.style);
+  assert.equal(labelStyle.marginLeft, 8);
+  assert.equal(labelStyle.color, theme.colors.foregroundMuted);
+  assert.equal(labelStyle.fontSize, 12);
+  assert.equal(labelStyle.lineHeight, 16);
+  assert.equal(labelStyle.fontWeight, undefined);
+
   assert.equal(fillStyles(tree).length, 0, "no progress bars without accounts or readings");
   assert.equal(findAll(tree, "ProviderIcon").length, 1);
+  assert.equal(findAll(tree, "ProviderIcon")[0].props.color, theme.colors.foregroundMuted);
   tree.props.onPress();
   assert.deepEqual(opened, [{ screenId: "accounts" }]);
 });
 
 test("stale or missing readings render zero-width bars with -- instead of a number", () => {
-  const { contribute, render } = loadEntry({ snapshot: staleSnapshot() });
-  let footerComponent;
-  const client = {
-    addScreen: () => () => {},
-    addSidebarFooterItem: (contribution) => { footerComponent = contribution.Component; return () => {}; },
-    addCommandCenterItem: () => () => {},
-  };
-  contribute(client);
-  const tree = render(footerComponent, { currentScreen: null, openScreen: () => {}, theme });
+  const { renderFooter } = loadFooter(staleSnapshot());
+  const tree = renderFooter({ currentScreen: null, openScreen: () => {}, theme });
   const fills = fillStyles(tree);
   assert.equal(fills.length, 2);
   for (const fill of fills) {
     assert.equal(fill.width, "0%");
-    assert.equal(fill.backgroundColor, theme.colors.foregroundMuted, "stale bars use the muted tone");
+    assert.equal(fill.backgroundColor, darkFill, "stale readings keep the same quiet fill");
   }
   const texts = findAll(tree, "Text").map(textContent);
   assert.equal(texts.filter((text) => text === "--").length, 2);
@@ -372,24 +537,20 @@ test("stale or missing readings render zero-width bars with -- instead of a numb
   assert.match(tree.props.accessibilityLabel, /wk 剩余 --/);
 });
 
-test("low and exhausted tones map to the public warning/danger theme colors", () => {
+test("low and exhausted readings keep the quiet neutral fill instead of warning/danger colors", () => {
   const snapshot = liveSnapshot();
   snapshot.quotaMonitor.groups[0].windows[0].remaining = 15;   // 5h low
   snapshot.quotaMonitor.groups[0].windows[1].remaining = 3;    // weekly exhausted (<=5)
   snapshot.accounts[0].quota.windows[0].remaining = 15;
   snapshot.accounts[0].quota.windows[1].remaining = 3;
-  const { contribute, render } = loadEntry({ snapshot });
-  let footerComponent;
-  const client = {
-    addScreen: () => () => {},
-    addSidebarFooterItem: (contribution) => { footerComponent = contribution.Component; return () => {}; },
-    addCommandCenterItem: () => () => {},
-  };
-  contribute(client);
-  const tree = render(footerComponent, { currentScreen: null, openScreen: () => {}, theme });
+  const { renderFooter } = loadFooter(snapshot);
+  const tree = renderFooter({ currentScreen: null, openScreen: () => {}, theme });
   const fills = fillStyles(tree);
   assert.deepEqual(fills.map((style) => style.width).sort(), ["15%", "3%"]);
-  const byWidth = new Map(fills.map((style) => [style.width, style.backgroundColor]));
-  assert.equal(byWidth.get("15%"), theme.colors.statusWarning);
-  assert.equal(byWidth.get("3%"), theme.colors.statusDanger);
+  for (const fill of fills) {
+    assert.equal(fill.backgroundColor, darkFill);
+    assert.notEqual(fill.backgroundColor, theme.colors.statusWarning);
+    assert.notEqual(fill.backgroundColor, theme.colors.statusDanger);
+    assert.notEqual(fill.backgroundColor, theme.colors.statusSuccess);
+  }
 });

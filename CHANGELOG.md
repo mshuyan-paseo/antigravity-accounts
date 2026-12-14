@@ -1,5 +1,15 @@
 # 更新日志
 
+## v0.5.1
+
+### 侧栏入口原生样式 1:1 对齐（用户可见变化）
+
+- 侧栏底部入口与 Paseo 原生 `sidebar-usage` 行 1:1 对齐：图标改用 `foregroundMuted` 着色，不再在深色背景下发黑；两条额度进度条改为无边框、`height: 6`、`borderRadius: 3` 的静音中性灰轨道与填充（按主题深浅从公开 `surface2` / `foregroundMuted` 混色得出，全部额度状态统一中性灰，不再出现彩色条与外边框）；百分比文字跟随 `theme.fontSize.sm`（缺省 12）并使用正常字重，数字与 `5h` / `wk` 后缀在同一 `Text` 内拼接；行结构压平为图标 + 两条槽 + 两段文字，按原生 `6/4/8/4` 间距与 `minWidth: 16` 槽宽对齐上方原生行条长。
+
+### 测试
+
+- 同步更新 `tests/sidebar-entry.test.mjs`：覆盖 `foregroundMuted` 图标色、深浅主题中性灰混色（含 `#rgb` / `#rrggbbaa` / `rgb()` / `rgba()` 解析与无法解析时回退）、`theme.fontSize.sm` 缩放与缺省 12、正常字重与 `tabular-nums`、单文本拼接后缀、扁平 5 子元素与 `6/4/8/4` 间距，以及全部额度状态不渲染彩色条。
+
 ## v0.5.0
 
 ### 原生使用情况面板与侧栏进度条入口（用户可见变化）

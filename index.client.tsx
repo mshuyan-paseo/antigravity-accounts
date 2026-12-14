@@ -4,7 +4,7 @@ import { ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { AccountsScreen } from "./client/accounts-screen";
-import { quotaSummaries, type QuotaSummaryTone } from "./shared/quota-summary";
+import { quotaSummaries } from "./shared/quota-summary";
 import { statusUpdates, type Snapshot } from "./shared/contracts";
 
 const screenId = "accounts";
@@ -12,45 +12,71 @@ const title = "Antigravity 账号";
 const emptyInput = {};
 
 type Theme = PluginSidebarItemProps["theme"];
+type Rgb = [number, number, number];
 
-/** Only public PluginTheme["colors"] keys are allowed here (no internal host key names). */
-function barFillColor(tone: QuotaSummaryTone, theme: Theme): string {
-  return tone === "exhausted"
-    ? theme.colors.statusDanger
-    : tone === "low"
-      ? theme.colors.statusWarning
-      : tone === "stale"
-        ? theme.colors.foregroundMuted
-        : theme.colors.statusSuccess;
+/** Parse the color notations the host themes use; null when the value is not understood. */
+function parseColor(value: string): Rgb | null {
+  const input = value.trim();
+  const shortHex = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(input);
+  if (shortHex) {
+    return [parseInt(shortHex[1] + shortHex[1], 16), parseInt(shortHex[2] + shortHex[2], 16), parseInt(shortHex[3] + shortHex[3], 16)];
+  }
+  const longHex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})(?:[0-9a-f]{2})?$/i.exec(input);
+  if (longHex) {
+    return [parseInt(longHex[1], 16), parseInt(longHex[2], 16), parseInt(longHex[3], 16)];
+  }
+  const functional = /^rgba?\(\s*([0-9]*\.?[0-9]+)\s*[, ]\s*([0-9]*\.?[0-9]+)\s*[, ]\s*([0-9]*\.?[0-9]+)\s*(?:[,/]\s*[0-9]*\.?[0-9]+%?)?\s*\)$/i.exec(input);
+  if (!functional) return null;
+  const channels = [Number(functional[1]), Number(functional[2]), Number(functional[3])];
+  if (!channels.every((channel) => Number.isFinite(channel) && channel >= 0 && channel <= 255)) return null;
+  return [channels[0], channels[1], channels[2]];
+}
+
+function toHex(rgb: Rgb): string {
+  const channel = (value: number) => Math.max(0, Math.min(255, Math.round(value))).toString(16).padStart(2, "0");
+  return `#${channel(rgb[0])}${channel(rgb[1])}${channel(rgb[2])}`;
+}
+
+/** Linear blend of two colors; `fallback` wins when either input cannot be parsed. */
+function blendHex(base: string, overlay: string, ratio: number, fallback: string): string {
+  const baseRgb = parseColor(base);
+  const overlayRgb = parseColor(overlay);
+  if (!baseRgb || !overlayRgb) return fallback;
+  const amount = Math.min(1, Math.max(0, ratio));
+  return toHex([
+    baseRgb[0] + (overlayRgb[0] - baseRgb[0]) * amount,
+    baseRgb[1] + (overlayRgb[1] - baseRgb[1]) * amount,
+    baseRgb[2] + (overlayRgb[2] - baseRgb[2]) * amount,
+  ]);
+}
+
+function isDarkTheme(theme: Theme): boolean {
+  const surface0 = parseColor(theme.colors.surface0);
+  if (!surface0) return false;
+  return 0.299 * surface0[0] + 0.587 * surface0[1] + 0.114 * surface0[2] < 128;
+}
+
+/** Native `sidebar-usage` quiet meter uses neutral host surface shades; derive them from public colors only. */
+function quietTrackColor(theme: Theme): string {
+  return blendHex(theme.colors.surface2, theme.colors.foregroundMuted, isDarkTheme(theme) ? 0.22 : 0.14, theme.colors.surface2);
+}
+
+function quietFillColor(theme: Theme): string {
+  return blendHex(theme.colors.surface2, theme.colors.foregroundMuted, isDarkTheme(theme) ? 0.40 : 0.28, theme.colors.foregroundMuted);
 }
 
 function barPercentText(value: number | null): string {
   return value === null ? "--" : `${Math.round(value)}%`;
 }
 
-/** One native-style horizontal progress bar: rounded track + remaining-width fill + % + suffix. */
-function QuotaBar({ value, tone, suffix, theme }: {
-  value: number | null;
-  tone: QuotaSummaryTone;
-  suffix: "5h" | "wk";
-  theme: Theme;
-}) {
-  const width = value === null ? 0 : Math.min(100, Math.max(0, value));
-  return (
-    <View style={styles.bar} accessibilityLabel={`${suffix} 剩余额度 ${barPercentText(value)}`}>
-      <View style={[styles.track, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }]}>
-        <View style={[styles.fill, { width: `${width}%`, backgroundColor: barFillColor(tone, theme) }]} />
-      </View>
-      <Text numberOfLines={1} style={[styles.barValue, { color: theme.colors.foreground }]}>{barPercentText(value)}</Text>
-      <Text numberOfLines={1} style={[styles.barSuffix, { color: theme.colors.foregroundMuted }]}>{suffix}</Text>
-    </View>
-  );
+function meterWidth(value: number | null): number {
+  return value === null ? 0 : Math.min(100, Math.max(0, value));
 }
 
 /**
- * Plan A1 sidebar footer entry: the whole row is one pressable progress-bar line (native
- * sidebar-usage style) that opens the accounts screen directly — no extra text navigation row.
- * With no configured accounts and no reading, a compact text label keeps the entry discoverable.
+ * Plan A1 sidebar footer entry: one flat pressable line (native sidebar-usage style) that opens
+ * the accounts screen directly — icon, two quiet meters, and two tight percent labels. With no
+ * configured accounts and no reading, a compact text label keeps the entry discoverable.
  */
 function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -63,6 +89,10 @@ function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemPro
   const accessibilityLabel = hasPool
     ? `Antigravity 账号，5h 剩余 ${barPercentText(fiveHourValue)}，wk 剩余 ${barPercentText(weeklyValue)}`
     : "Antigravity 账号";
+  const fontSize = theme.fontSize?.sm ?? 12;
+  const lineHeight = Math.max(16, Math.round(fontSize * 1.33));
+  const trackColor = quietTrackColor(theme);
+  const fillColor = quietFillColor(theme);
 
   return (
     <Pressable
@@ -74,65 +104,84 @@ function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemPro
         (pressed || hovered || selected) && { backgroundColor: theme.colors.surface2 },
       ]}
     >
-      <ProviderIcon provider="antigravity" size={14} />
-      {hasPool ? (
-        <View style={styles.bars}>
-          <QuotaBar value={fiveHourValue} tone={fiveHour?.tone ?? "stale"} suffix="5h" theme={theme} />
-          <QuotaBar value={weeklyValue} tone={overallWeekly?.tone ?? "stale"} suffix="wk" theme={theme} />
-        </View>
-      ) : (
-        <Text numberOfLines={1} style={[styles.emptyLabel, { color: theme.colors.foregroundMuted }]}>{title}</Text>
-      )}
+      <View style={styles.line}>
+        <ProviderIcon provider="antigravity" size={14} color={theme.colors.foregroundMuted} />
+        {hasPool && (
+          <View style={[styles.meterSlot, styles.fiveHourSlot]}>
+            <View style={[styles.track, { backgroundColor: trackColor }]}>
+              <View style={[styles.fill, { width: `${meterWidth(fiveHourValue)}%`, backgroundColor: fillColor }]} />
+            </View>
+          </View>
+        )}
+        {hasPool && (
+          <Text numberOfLines={1} style={[styles.value, { color: theme.colors.foreground, fontSize, lineHeight }]}>{barPercentText(fiveHourValue)}<Text style={{ color: theme.colors.foregroundMuted }}>{" 5h"}</Text></Text>
+        )}
+        {hasPool && (
+          <View style={[styles.meterSlot, styles.weeklySlot]}>
+            <View style={[styles.track, { backgroundColor: trackColor }]}>
+              <View style={[styles.fill, { width: `${meterWidth(weeklyValue)}%`, backgroundColor: fillColor }]} />
+            </View>
+          </View>
+        )}
+        {hasPool && (
+          <Text numberOfLines={1} style={[styles.value, { color: theme.colors.foreground, fontSize, lineHeight }]}>{barPercentText(weeklyValue)}<Text style={{ color: theme.colors.foregroundMuted }}>{" wk"}</Text></Text>
+        )}
+        {!hasPool && (
+          <Text numberOfLines={1} style={[styles.emptyLabel, { color: theme.colors.foregroundMuted, fontSize, lineHeight }]}>{title}</Text>
+        )}
+      </View>
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
   row: {
+    width: "100%",
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    overflow: "hidden",
     minHeight: 28,
     paddingVertical: 4,
     paddingHorizontal: 8,
     borderRadius: 8,
   },
-  bars: {
+  line: {
     flex: 1,
+    minWidth: 0,
+    minHeight: 16,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    overflow: "hidden",
   },
-  bar: {
-    flex: 1,
+  meterSlot: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 0,
     minWidth: 16,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
+  },
+  fiveHourSlot: {
+    marginLeft: 6,
+    marginRight: 4,
+  },
+  weeklySlot: {
+    marginLeft: 8,
+    marginRight: 4,
   },
   track: {
-    flex: 1,
-    minWidth: 16,
     height: 6,
-    borderRadius: 999,
-    borderWidth: 1,
+    borderRadius: 3,
     overflow: "hidden",
   },
   fill: {
     height: "100%",
     borderRadius: 999,
   },
-  barValue: {
-    fontSize: 10,
-    fontWeight: "600",
+  value: {
+    flexShrink: 0,
     fontVariant: ["tabular-nums"],
   },
-  barSuffix: {
-    fontSize: 10,
-  },
   emptyLabel: {
-    flex: 1,
-    fontSize: 12,
+    marginLeft: 8,
   },
 });
 
