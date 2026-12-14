@@ -1,5 +1,14 @@
 # 更新日志
 
+## v0.6.0
+
+### 顶部原生额度栏与移动端设置页入口（用户可见变化）
+
+- 原生顶部额度栏默认同时展示当前账号 5 小时额度（`5h`）与所有账号周额度（`wk`）：`server/usage-source.ts` 中两个窗口均改为 `windowFromUsedPct({ ..., summary: true, ... })`，不再由外层强制覆写 `summary: false`。
+- 移动端（`ios` / `android`）不再注册 `addSidebarFooterItem`，移除「更多」抽屉内重复的进度条并避免多余分隔线；账号管理页迁入「设置 → 插件设置 → Antigravity 账号」（`addSettingsScreen`，`KeyRound` 图标），同时保留无侧栏占位的 `addScreen("accounts")` 路由，确保切号/耗尽通知的 `open: { type: "screen", screenId: "accounts" }` 点击仍可打开。
+- PC 桌面端（`web`）完整保留 `v0.5.1` 的侧栏底部原生风格进度条（`5h`/`wk` 双条、`ProviderIcon`、静音中性灰配色）与点击跳转体验不变，Command Center 仍使用 `openScreen("accounts")`。
+- 同步扩充 `tests/usage-source.test.ts` 与 `tests/sidebar-entry.test.mjs`：断言两窗口 `summary: true`（含无活跃登录仅周额度场景），并覆盖 `web` / `ios` / `android` 三平台分流、全套桌面渲染回归、注册顺序与逆序清理。
+
 ## v0.5.1
 
 ### 侧栏入口原生样式 1:1 对齐（用户可见变化）

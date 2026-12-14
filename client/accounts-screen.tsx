@@ -1,5 +1,5 @@
 import { displayedUnavailability, safeGoogleAccountUrl } from "../shared/account-health";
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { openExternalUrl, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
@@ -36,18 +36,18 @@ function operationId() {
   return crypto?.randomUUID?.() ?? `ui-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-type Theme = PluginScreenProps["theme"];
-type Navigation = PluginScreenProps["navigation"];
+type Theme = PluginSurfaceProps["theme"];
+type Navigation = PluginSurfaceProps["navigation"];
 type Styles = ReturnType<typeof makeStyles>;
 type Confirmation = { action: "switch" | "remove"; account: Account } | { action: "enable-auto-switch" | "skip-recovery" };
 type Authorization = { epoch: string; operationId: string; url?: string; claim?: string };
 type ScreenSection = "accounts" | "sessions";
 
-export function AccountsScreen(props: PluginScreenProps) {
+export function AccountsScreen(props: PluginSurfaceProps) {
   return <HostAccounts key={props.host.id} {...props} />;
 }
 
-function HostAccounts({ theme, host, layout, navigation }: PluginScreenProps) {
+function HostAccounts({ theme, host, layout, navigation }: PluginSurfaceProps) {
   const toast = useToast();
   const readSnapshot = useRpc(getSnapshot);
   const invokeControl = useRpc(control);

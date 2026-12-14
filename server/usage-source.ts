@@ -85,44 +85,38 @@ function planLabelOf(snapshot: Snapshot): string {
 
 /**
  * Builds the UsageReport from one in-memory snapshot through the shared quota-summary authority.
- * Both windows stay out of the native summary bar (summary: false) so the pool never crowds the
- * built-in Claude row; the usage panel still shows them with reset countdown and used/remaining.
+ * Both windows set `summary: true`, so the host's native top `UsageSidebarItem` shows the current
+ * account's five-hour quota (`5h`) and the all-accounts weekly quota (`wk`) by default; the usage
+ * panel still shows them with reset countdown and used/remaining.
  */
 export function buildUsageReport(snapshot: Snapshot, now = Date.now()): UsageReport {
   const { fiveHour, overallWeekly } = quotaSummaries(snapshot, now);
   const windows: UsageWindow[] = [];
   if (fiveHour && fiveHour.remainingPercent !== null) {
     const usedPct = clamp0_100(100 - fiveHour.remainingPercent);
-    windows.push({
-      ...windowFromUsedPct({
-        id: "active_five_hour",
-        label: "当前账号 5 小时",
-        shortLabel: "5h",
-        summary: false,
-        utilizationPct: usedPct,
-        durationSeconds: 5 * 3600,
-        resetsAt: fiveHour.resetsAt,
-        tone: toneFromUsedPct(usedPct),
-      }),
-      // windowFromUsedPct omits falsy summary; keep the opt-out explicit for every host version.
-      summary: false,
-    });
+    windows.push(windowFromUsedPct({
+      id: "active_five_hour",
+      label: "当前账号 5 小时",
+      shortLabel: "5h",
+      summary: true,
+      utilizationPct: usedPct,
+      durationSeconds: 5 * 3600,
+      resetsAt: fiveHour.resetsAt,
+      tone: toneFromUsedPct(usedPct),
+    }));
   }
   if (overallWeekly && overallWeekly.remainingPercent !== null) {
     const usedPct = clamp0_100(100 - overallWeekly.remainingPercent);
-    windows.push({
-      ...windowFromUsedPct({
-        id: "pool_weekly",
-        label: "所有账号周额度",
-        shortLabel: "wk",
-        summary: false,
-        utilizationPct: usedPct,
-        durationSeconds: 7 * 86400,
-        resetsAt: null,
-        tone: toneFromUsedPct(usedPct),
-      }),
-      summary: false,
-    });
+    windows.push(windowFromUsedPct({
+      id: "pool_weekly",
+      label: "所有账号周额度",
+      shortLabel: "wk",
+      summary: true,
+      utilizationPct: usedPct,
+      durationSeconds: 7 * 86400,
+      resetsAt: null,
+      tone: toneFromUsedPct(usedPct),
+    }));
   }
   if (windows.length === 0) {
     return unavailable({

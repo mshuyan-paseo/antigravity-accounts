@@ -267,7 +267,7 @@ test("fetch: an unexpected snapshot failure never blocks the panel", async () =>
   assert.equal(report.status, "unavailable");
 });
 
-test("report: both windows stay out of the summary bar and use usedPct = 100 - remaining", () => {
+test("report: both windows mark summary: true for the top usage bar and use usedPct = 100 - remaining", () => {
   const report = buildUsageReport(liveSnapshot(), NOW);
   assert.equal(report.status, "available");
   if (report.status !== "available") return;
@@ -276,7 +276,7 @@ test("report: both windows stay out of the summary bar and use usedPct = 100 - r
   assert.equal(fiveHour!.id, "active_five_hour");
   assert.equal(fiveHour!.label, "当前账号 5 小时");
   assert.equal(fiveHour!.shortLabel, "5h");
-  assert.equal(fiveHour!.summary, false);
+  assert.equal(fiveHour!.summary, true);
   assert.equal(fiveHour!.usedPct, 64);
   assert.equal(fiveHour!.remainingPct, 36);
   assert.equal(fiveHour!.durationSeconds, 5 * 3600);
@@ -285,7 +285,7 @@ test("report: both windows stay out of the summary bar and use usedPct = 100 - r
   assert.equal(weekly!.id, "pool_weekly");
   assert.equal(weekly!.label, "所有账号周额度");
   assert.equal(weekly!.shortLabel, "wk");
-  assert.equal(weekly!.summary, false);
+  assert.equal(weekly!.summary, true);
   assert.equal(weekly!.usedPct, 33);
   assert.equal(weekly!.remainingPct, 67);
   assert.equal(weekly!.durationSeconds, 7 * 86400);
@@ -336,6 +336,7 @@ test("report: only the weekly window when there is no active login", () => {
   assert.equal(report.status, "available");
   if (report.status !== "available") return;
   assert.deepEqual(report.windows.map((w) => w.id), ["pool_weekly"]);
+  assert.equal(report.windows[0]!.summary, true);
   assert.equal(report.planLabel, "Antigravity 账号池");
   assert.equal((report.details ?? []).some((d) => d.id === "active_account"), false);
 });

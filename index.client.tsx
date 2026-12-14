@@ -2,7 +2,7 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { useSubscription } from "@getpaseo/plugin/client";
 import { ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { AccountsScreen } from "./client/accounts-screen";
 import { quotaSummaries } from "./shared/quota-summary";
 import { statusUpdates, type Snapshot } from "./shared/contracts";
@@ -186,16 +186,41 @@ const styles = StyleSheet.create({
 });
 
 export default function contribute(client: PluginClientContext) {
-  const removeScreen = client.addScreen({ id: screenId, title, Component: AccountsScreen });
-  const removeSidebar = client.addSidebarFooterItem({ id: screenId, title, Component: AccountsItem });
-  const removeCommand = client.addCommandCenterItem({
-    id: "open-accounts", title, icon: "KeyRound", context: "global",
-    keywords: ["agy", "account", "quota", "切号", "额度", "授权"],
-    onSelect({ openScreen }) { openScreen({ screenId }); },
-  });
+  const isMobile = Platform.OS === "ios" || Platform.OS === "android";
+  const cleanups: Array<() => void> = [];
+  // Keep the navigable screen route on both platforms so server notifications
+  // (`open: { type: "screen", screenId: "accounts" }`) continue to open on tap.
+  cleanups.push(client.addScreen({ id: screenId, title, Component: AccountsScreen }));
+  if (isMobile) {
+    cleanups.push(
+      client.addSettingsScreen({
+        id: screenId,
+        title,
+        icon: "KeyRound",
+        Component: AccountsScreen,
+      }),
+    );
+  } else {
+    cleanups.push(
+      client.addSidebarFooterItem({ id: screenId, title, Component: AccountsItem }),
+    );
+  }
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "open-accounts",
+      title,
+      icon: "KeyRound",
+      context: "global",
+      keywords: ["agy", "account", "quota", "切号", "额度", "授权"],
+      onSelect({ openScreen, openSettings }) {
+        if (isMobile) openSettings(screenId);
+        else openScreen({ screenId });
+      },
+    }),
+  );
   return () => {
-    removeCommand();
-    removeSidebar();
-    removeScreen();
+    for (let index = cleanups.length - 1; index >= 0; index -= 1) {
+      cleanups[index]!();
+    }
   };
 }

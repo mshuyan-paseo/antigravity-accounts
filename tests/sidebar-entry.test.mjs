@@ -1,6 +1,8 @@
-// 0.21.3 sidebar redesign + plan A1 + v0.5.1 native 1:1 alignment: the accounts entry lives in
-// the sidebar FOOTER as one flat pressable native-`sidebar-usage` line (ProviderIcon + two quiet
-// neutral meters + tight percent labels), not the old SidebarRow + KeyRound capsule. The real
+// 0.21.3 sidebar redesign + plan A1 + v0.5.1 native 1:1 alignment: on PC (platform "web") the
+// accounts entry lives in the sidebar FOOTER as one flat pressable native-`sidebar-usage` line
+// (ProviderIcon + two quiet neutral meters + tight percent labels), not the old SidebarRow +
+// KeyRound capsule. v0.6.0 keeps that desktop experience byte-for-byte while mobile hosts
+// ("ios"/"android") register a settings screen instead of the footer entry. The real
 // index.client.tsx is transpiled with the declared `typescript` devDependency and run against a
 // recording client stub, so this asserts the actual contribute(client) wiring, the reverse-order
 // cleanup, the rendered row behavior, and the zero-dependency quiet-color math. The quota
@@ -92,7 +94,7 @@ function staleSnapshot() {
   return snapshot;
 }
 
-function loadEntry({ snapshot = null } = {}) {
+function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
   const source = readFileSync(entryFile, "utf8");
   const { outputText } = ts.transpileModule(source, {
     fileName: entryFile,
@@ -124,6 +126,7 @@ function loadEntry({ snapshot = null } = {}) {
     ["react", reactStub],
     ["react/jsx-runtime", { jsx, jsxs: jsx, Fragment: Symbol.for("react.fragment") }],
     ["react-native", {
+      Platform: { OS: platformOS },
       Pressable: "Pressable", View: "View", Text: "Text",
       StyleSheet: { create: (styles) => styles },
     }],
@@ -271,6 +274,14 @@ test("contribute registers the accounts entry in the sidebar footer and cleans u
   assert.equal(footer.Component.name, "AccountsItem");
   assert.match(source, /client\.addSidebarFooterItem\(/);
   assert.doesNotMatch(source, /addSidebarHeaderItem/);
+
+  const command = events[2][1];
+  const opened = [];
+  command.onSelect({
+    openScreen: (input) => opened.push(["screen", input]),
+    openSettings: (id) => opened.push(["settings", id]),
+  });
+  assert.deepEqual(opened, [["screen", { screenId: "accounts" }]], "desktop Command Center opens the screen route");
 
   assert.equal(typeof cleanup, "function");
   cleanup();
@@ -554,3 +565,69 @@ test("low and exhausted readings keep the quiet neutral fill instead of warning/
     assert.notEqual(fill.backgroundColor, theme.colors.statusSuccess);
   }
 });
+
+for (const platformOS of ["ios", "android"]) {
+  test(`mobile (${platformOS}) replaces the sidebar footer with a settings screen`, () => {
+    const { contribute, AccountsScreen } = loadEntry({ platformOS });
+    assert.equal(typeof contribute, "function");
+
+    const events = [];
+    const client = {
+      addScreen(contribution) {
+        events.push(["addScreen", contribution]);
+        return () => events.push(["removeScreen"]);
+      },
+      addSettingsScreen(contribution) {
+        events.push(["addSettingsScreen", contribution]);
+        return () => events.push(["removeSettings"]);
+      },
+      addCommandCenterItem(contribution) {
+        events.push(["addCommandCenterItem", contribution]);
+        return () => events.push(["removeCommand"]);
+      },
+      addSidebarHeaderItem() {
+        events.push(["addSidebarHeaderItem"]);
+        return () => events.push(["removeHeader"]);
+      },
+      addSidebarFooterItem() {
+        events.push(["addSidebarFooterItem"]);
+        return () => events.push(["removeFooter"]);
+      },
+    };
+
+    const cleanup = contribute(client);
+
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["addScreen", "addSettingsScreen", "addCommandCenterItem"],
+      "mobile registers the screen route, then the settings screen, then the command center item",
+    );
+    assert.equal(events.some(([name]) => name.startsWith("addSidebar")), false,
+      "mobile must not register any sidebar footer/header entry");
+
+    const screen = events[0][1];
+    assert.equal(screen.id, "accounts");
+    assert.equal(screen.title, "Antigravity 账号");
+    assert.equal(screen.Component, AccountsScreen);
+
+    const settings = events[1][1];
+    assert.equal(settings.id, "accounts");
+    assert.equal(settings.title, "Antigravity 账号");
+    assert.equal(settings.icon, "KeyRound");
+    assert.equal(settings.Component, AccountsScreen);
+
+    const opened = [];
+    events[2][1].onSelect({
+      openScreen: (input) => opened.push(["screen", input]),
+      openSettings: (id) => opened.push(["settings", id]),
+    });
+    assert.deepEqual(opened, [["settings", "accounts"]], "mobile Command Center opens the settings screen only");
+
+    cleanup();
+    assert.deepEqual(
+      events.slice(3).map(([name]) => name),
+      ["removeCommand", "removeSettings", "removeScreen"],
+      "cleanup unregisters command, settings screen, then screen",
+    );
+  });
+}
