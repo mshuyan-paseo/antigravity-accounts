@@ -116,43 +116,82 @@ test("quotaSummaries: bounded cached fallback keeps the number but marks cached 
   assert.equal(overallWeekly?.validCount, 1);
 });
 
-test("quotaSummaries: fiveHour cache beyond 15 minutes becomes a neutral stale summary", () => {
+test("quotaSummaries: fiveHour cache beyond 15 minutes keeps cached percent with staleReason for self-heal", () => {
   const { fiveHour, overallWeekly } = quotaSummaries(cachedAccountSnapshot(NOW - 20 * 60_000), NOW);
-  assert.equal(fiveHour?.remainingPercent, null);
-  assert.equal(fiveHour?.tone, "stale");
+  assert.equal(fiveHour?.remainingPercent, 36);
   assert.equal(fiveHour?.cached, true);
+  assert.equal(fiveHour?.observedAt, iso(NOW - 20 * 60_000));
+  assert.equal(fiveHour?.tone, "ok");
   assert.equal(fiveHour?.staleReason, "暂无 15 分钟内的有效缓存读数，待核实");
-  // The weekly pool window is 90 minutes: a 20-minute-old sample is still valid there.
+  // The weekly pool window keeps every known sample regardless of its age.
   assert.equal(overallWeekly?.remainingPercent, 67);
 });
 
-test("quotaSummaries: weekly pool beyond 90 minutes becomes stale with sample counts", () => {
+test("quotaSummaries: weekly pool beyond 90 minutes keeps cached pool percent with staleReason", () => {
   const { overallWeekly } = quotaSummaries(cachedAccountSnapshot(NOW - 2 * 3_600_000), NOW);
-  assert.equal(overallWeekly?.remainingPercent, null);
-  assert.equal(overallWeekly?.tone, "stale");
-  assert.equal(overallWeekly?.validCount, 0);
+  assert.equal(overallWeekly?.remainingPercent, 67);
+  assert.equal(overallWeekly?.cached, true);
+  assert.equal(overallWeekly?.validCount, 1);
   assert.equal(overallWeekly?.totalCount, 1);
   assert.equal(overallWeekly?.staleReason, "暂无 90 分钟内的全账号有效周读数，待核实");
 });
 
-test("quotaSummaries: reset-crossed cached 5h window never renders a number", () => {
+test("quotaSummaries: reset-crossed cached 5h window keeps cached percent but clears stale resetAt", () => {
   const snapshot = cachedAccountSnapshot(NOW - 10 * 60_000, { reset5h: iso(NOW - 5 * 60_000) });
   const { fiveHour } = quotaSummaries(snapshot, NOW);
-  assert.equal(fiveHour?.remainingPercent, null);
-  assert.equal(fiveHour?.tone, "stale");
+  assert.equal(fiveHour?.remainingPercent, 36);
+  assert.equal(fiveHour?.resetsAt, null);
+  assert.equal(fiveHour?.cached, true);
+  assert.equal(fiveHour?.staleReason, "暂无 15 分钟内的有效缓存读数，待核实");
 });
 
-test("quotaSummaries: locked active account yields the restriction stale reason", () => {
+test("quotaSummaries: locked active account preserves cached percent while marking staleReason", () => {
   const snapshot = liveMonitorSnapshot();
   snapshot.accounts[0]!.needsAuth = true;
   // The real server reports "unavailable" (never "ready") for a locked active account.
   snapshot.quotaMonitor = { status: "unavailable", accountId: "a1", groups: [], reason: "needs-auth" };
   const { fiveHour, overallWeekly } = quotaSummaries(snapshot, NOW);
-  assert.equal(fiveHour?.tone, "stale");
+  assert.equal(fiveHour?.remainingPercent, 36);
+  assert.equal(fiveHour?.cached, true);
   assert.equal(fiveHour?.staleReason, "账号存在待处理限制，额度待核实");
-  assert.equal(overallWeekly?.tone, "stale");
-  assert.equal(overallWeekly?.validCount, 0);
+  assert.equal(overallWeekly?.remainingPercent, 67);
+  assert.equal(overallWeekly?.validCount, 1);
   assert.equal(overallWeekly?.totalCount, 1);
+  assert.equal(overallWeekly?.staleReason, "暂无 90 分钟内的全账号有效周读数，待核实");
+});
+
+test("quotaSummaries: weekly pool counts fresh and stale-cached accounts in the same mean", () => {
+  const snapshot = cachedAccountSnapshot(NOW - 60_000);
+  snapshot.accounts[0]!.quota!.windows = [{ label: "Gemini Models · weekly", remaining: 67, resetAt: iso(NOW + 86_400_000) }];
+  snapshot.quotaMonitor = {
+    status: "ready", accountId: "a1", checkedAt: iso(NOW - 60_000),
+    groups: [{ name: "Gemini Models", state: "ok", windows: [{ label: "weekly", remaining: 67, resetAt: iso(NOW + 86_400_000) }] }],
+  };
+  snapshot.accounts.push({
+    id: "a2", email: "second@example.test",
+    quota: {
+      // Two hours old: no longer a fresh weekly sample, but still the account's last known number.
+      fetchedAt: iso(NOW - 2 * 3_600_000),
+      windows: [{ label: "Gemini Models · weekly", remaining: 80, resetAt: iso(NOW + 86_400_000) }],
+    },
+  } as Snapshot["accounts"][number]);
+
+  const { overallWeekly } = quotaSummaries(snapshot, NOW);
+  assert.equal(overallWeekly?.remainingPercent, 73.5);
+  assert.equal(overallWeekly?.validCount, 2);
+  assert.equal(overallWeekly?.totalCount, 2);
+  assert.equal(overallWeekly?.cached, true);
+  assert.equal("staleReason" in (overallWeekly ?? {}), false, "a fresh sample in the primary group suppresses the stale reason");
+});
+
+test("quotaSummaries: only an account with no quota history at all yields null figures", () => {
+  const snapshot = makeSnapshot({
+    activeEmail: "active@example.test",
+    accounts: [{ id: "a1", email: "active@example.test", subscriptionTier: "PRO" }],
+  });
+  const { fiveHour, overallWeekly } = quotaSummaries(snapshot, NOW);
+  assert.equal(fiveHour?.remainingPercent, null);
+  assert.equal(overallWeekly?.remainingPercent, null);
 });
 
 test("quotaSummaries: empty pool yields nulls; accounts without active login still summarize weekly", () => {

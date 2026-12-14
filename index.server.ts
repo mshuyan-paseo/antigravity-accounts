@@ -19,7 +19,7 @@ import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaS
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry } from "./server/state.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
-import { createAntigravityUsageSource } from "./server/usage-source.ts";
+import { createAntigravityUsageSource, GENTLE_RECHECK_TIMEOUT_MS } from "./server/usage-source.ts";
 import { WinCredService } from "./server/wincred.ts";
 import { control, getSnapshot, resumeQuotaTurns, statusUpdates, type Snapshot } from "./shared/contracts.ts";
 
@@ -38,7 +38,8 @@ export function fallbackRefreshIntervalMs(degraded: boolean): number {
   return degraded ? DEGRADED_FALLBACK_REFRESH_MS : FALLBACK_REFRESH_MS;
 }
 const ACTIVE_POLL_IDLE_SESSIONS_MS = 10 * 60_000;
-const ACTIVE_POLL_NO_SESSIONS_MS = 30 * 60_000;
+// Must stay below BADGE_CACHE_MAX_AGE_MS (15min) with margin so idle hosts keep 5h readings fresh.
+const ACTIVE_POLL_NO_SESSIONS_MS = 12 * 60_000;
 const LOW_PREFETCH_SAMPLE_COOLDOWN_MS = 3 * 60_000;
 const WAIT_RESAMPLE_COOLDOWN_MS = 2 * 60_000;
 const KEEP_ALIVE_PUSH_MS = 15_000;
@@ -796,14 +797,14 @@ export default function contribute(server: PluginServerContext) {
   registerHooks();
 
   // Native usage panel source (plan A1): one fixed pool account backed by the in-memory quota
-  // snapshot. Automatic cycles add zero vendor requests; only a user-triggered manual refresh may
-  // run one bounded gentle recheck of the active account (never blocking the panel).
+  // snapshot. Automatic cycles add zero vendor requests; a user-triggered manual refresh and the
+  // first/stale-5h self-heal share one bounded single-account read (never blocking the panel).
   server.registerUsageSource(createAntigravityUsageSource({
     initialized,
     readSnapshot: () => buildSnapshot(false),
     activeAccount: () => {
       const acct = quotaStore.findAccountByEmail(activeEmail);
-      return acct ? { id: acct.id } : undefined;
+      return acct && !quotaStore.getUnavailability(acct.id) ? { id: acct.id } : undefined;
     },
     activeObservedAt: () => {
       const acct = quotaStore.findAccountByEmail(activeEmail);
@@ -811,7 +812,18 @@ export default function contribute(server: PluginServerContext) {
       return quota && quota.fetchedAt > 0 ? quota.fetchedAt : 0;
     },
     isBusy: () => exclusive || Boolean(authorization) || engine.inFlight,
-    recheckAccount: (accountId) => quotaStore.recheckAccount(accountId),
+    // Shared-read path: dedupes with refreshAll (so an in-flight refresh no longer yields
+    // `undefined` and a manual refresh bar), respects per-account read backoff, and aborts this
+    // caller's own wait on the usage-source timeout without cancelling the underlying read.
+    recheckAccount: (accountId, signal) => {
+      if (!quotaStore.getAccount(accountId) || quotaStore.getUnavailability(accountId)) return undefined;
+      return quotaStore.fetchAccountQuota(accountId, GENTLE_RECHECK_TIMEOUT_MS, {
+        signal,
+        respectReadBackoff: true,
+      }).then(() => {
+        notifySubscribers();
+      });
+    },
   }));
 
   function wakeTick() {

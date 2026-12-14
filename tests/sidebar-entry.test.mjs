@@ -94,6 +94,14 @@ function staleSnapshot() {
   return snapshot;
 }
 
+/** The account exists and is logged in, but no quota has ever been observed for it. */
+function noReadingSnapshot() {
+  const snapshot = liveSnapshot();
+  delete snapshot.accounts[0].quota;
+  delete snapshot.quotaMonitor;
+  return snapshot;
+}
+
 function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
   const source = readFileSync(entryFile, "utf8");
   const { outputText } = ts.transpileModule(source, {
@@ -533,14 +541,31 @@ test("with no configured accounts and no reading the row falls back to a compact
   assert.deepEqual(opened, [{ screenId: "accounts" }]);
 });
 
-test("stale or missing readings render zero-width bars with -- instead of a number", () => {
+test("cached readings keep their progress bars and numbers even two hours after the last refresh", () => {
   const { renderFooter } = loadFooter(staleSnapshot());
+  const tree = renderFooter({ currentScreen: null, openScreen: () => {}, theme });
+  const fills = fillStyles(tree);
+  assert.equal(fills.length, 2);
+  assert.deepEqual(fills.map((fill) => fill.width), ["36%", "67%"]);
+  for (const fill of fills) {
+    assert.equal(fill.backgroundColor, darkFill, "cached readings keep the same quiet fill");
+  }
+  const texts = findAll(tree, "Text").map(textContent);
+  assert.equal(texts.filter((text) => text === "36%").length, 1);
+  assert.equal(texts.filter((text) => text === "67%").length, 1);
+  assert.equal(texts.filter((text) => text === "--").length, 0);
+  assert.match(tree.props.accessibilityLabel, /5h 剩余 36%/);
+  assert.match(tree.props.accessibilityLabel, /wk 剩余 67%/);
+});
+
+test("an account with no quota history at all renders zero-width bars with -- placeholders", () => {
+  const { renderFooter } = loadFooter(noReadingSnapshot());
   const tree = renderFooter({ currentScreen: null, openScreen: () => {}, theme });
   const fills = fillStyles(tree);
   assert.equal(fills.length, 2);
   for (const fill of fills) {
     assert.equal(fill.width, "0%");
-    assert.equal(fill.backgroundColor, darkFill, "stale readings keep the same quiet fill");
+    assert.equal(fill.backgroundColor, darkFill);
   }
   const texts = findAll(tree, "Text").map(textContent);
   assert.equal(texts.filter((text) => text === "--").length, 2);

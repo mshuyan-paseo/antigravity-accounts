@@ -165,6 +165,164 @@ function groupSortPriority(key: string): number {
   return 2;
 }
 
+type ReadingWindow = { label: string; remaining: number | null; resetAt: string | null };
+type ReadingGroups = readonly { name: string; windows: readonly ReadingWindow[] }[];
+
+/** One accepted weekly reading; `stale` marks a cache fallback that outlived the freshness window. */
+type WeeklySampleRow = {
+  key: string;
+  label: string;
+  remaining: number;
+  fetchedAt?: string;
+  tier?: string;
+  live: boolean;
+  stale: boolean;
+};
+
+type WeeklyGroupBucket = { key: string; label: string; samples: WeeklySampleRow[] };
+
+function weeklyRow(
+  key: string, label: string, remaining: number, fetchedAt: string | null | undefined,
+  tier: string | undefined, live: boolean, stale: boolean,
+): WeeklySampleRow {
+  return {
+    key, label, remaining,
+    ...(fetchedAt ? { fetchedAt } : {}),
+    ...(tier ? { tier } : {}),
+    live, stale,
+  };
+}
+
+/** Fresh weekly rows from monitor groups: exactly one weekly window, inside the age/reset guard. */
+function freshWeeklyRowsFromGroups(
+  groups: ReadingGroups, checkedAt: string | undefined, tier: string | undefined, now: number,
+): WeeklySampleRow[] {
+  const rows: WeeklySampleRow[] = [];
+  for (const group of groups) {
+    const matching = group.windows.filter((window) => isWeeklyWindowToken(window.label));
+    if (matching.length !== 1) continue;
+    const window = matching[0]!;
+    if (!isValidWeeklySample(window.remaining, window.resetAt, checkedAt, now)) continue;
+    const display = group.name.trim() || "周额度";
+    rows.push(weeklyRow(display.toLowerCase(), display, window.remaining, checkedAt, tier, true, false));
+  }
+  return rows;
+}
+
+/** Fresh weekly rows from an account's flat windows, grouped exactly like the accounts screen does. */
+function freshWeeklyRowsFromAccountWindows(
+  windows: readonly ReadingWindow[], fetchedAt: string | undefined, tier: string | undefined, now: number,
+): WeeklySampleRow[] {
+  const perAccount = new Map<string, { label: string; windows: ReadingWindow[] }>();
+  for (const window of windows) {
+    const parsed = parseAccountWeeklyLabel(window.label);
+    if (!parsed) continue;
+    let entry = perAccount.get(parsed.key);
+    if (!entry) {
+      entry = { label: parsed.label, windows: [] };
+      perAccount.set(parsed.key, entry);
+    }
+    entry.windows.push(window);
+  }
+  const rows: WeeklySampleRow[] = [];
+  for (const [key, entry] of perAccount) {
+    if (entry.windows.length !== 1) continue;
+    const window = entry.windows[0]!;
+    if (!isValidWeeklySample(window.remaining, window.resetAt, fetchedAt, now)) continue;
+    rows.push(weeklyRow(key, entry.label, window.remaining, fetchedAt, tier, false, false));
+  }
+  return rows;
+}
+
+/** Cache weekly rows from monitor groups: any valid percentage survives, lowest reading is the bottleneck. */
+function cachedWeeklyRowsFromGroups(
+  groups: ReadingGroups, checkedAt: string | undefined, tier: string | undefined,
+): WeeklySampleRow[] {
+  const rows: WeeklySampleRow[] = [];
+  for (const group of groups) {
+    let value: number | null = null;
+    for (const window of group.windows) {
+      if (!isWeeklyWindowToken(window.label)) continue;
+      const val = remainingPercent(window.remaining);
+      if (val !== null && (value === null || val < value)) value = val;
+    }
+    if (value === null) continue;
+    const display = group.name.trim() || "周额度";
+    rows.push(weeklyRow(display.toLowerCase(), display, value, checkedAt, tier, false, true));
+  }
+  return rows;
+}
+
+/** Cache weekly rows from an account's flat windows; still grouped by the same label parser. */
+function cachedWeeklyRowsFromAccountWindows(
+  windows: readonly ReadingWindow[], fetchedAt: string | undefined, tier: string | undefined,
+): WeeklySampleRow[] {
+  const perAccount = new Map<string, { label: string; lowest: number }>();
+  for (const window of windows) {
+    const parsed = parseAccountWeeklyLabel(window.label);
+    if (!parsed) continue;
+    const val = remainingPercent(window.remaining);
+    if (val === null) continue;
+    const entry = perAccount.get(parsed.key);
+    if (!entry) perAccount.set(parsed.key, { label: parsed.label, lowest: val });
+    else entry.lowest = Math.min(entry.lowest, val);
+  }
+  return [...perAccount].map(([key, entry]) =>
+    weeklyRow(key, entry.label, entry.lowest, fetchedAt, tier, false, true));
+}
+
+function bucketWeeklyRows(rows: readonly WeeklySampleRow[]): WeeklyGroupBucket[] {
+  const byGroup = new Map<string, WeeklyGroupBucket>();
+  for (const row of rows) {
+    let bucket = byGroup.get(row.key);
+    if (!bucket) {
+      bucket = { key: row.key, label: row.label, samples: [] };
+      byGroup.set(row.key, bucket);
+    }
+    bucket.samples.push(row);
+  }
+  return [...byGroup.values()].sort((a, b) => {
+    const order = groupSortPriority(a.key) - groupSortPriority(b.key);
+    return order !== 0 ? order : a.label.localeCompare(b.label);
+  });
+}
+
+function summarizeWeeklyBuckets(
+  buckets: readonly WeeklyGroupBucket[], totalAccounts: number, excludedUnavailable: number,
+): WeeklyQuotaGroupSummary[] {
+  return buckets.map((bucket) => {
+    const count = bucket.samples.length;
+    const remainingSum = bucket.samples.reduce((sum, sample) => sum + sample.remaining, 0);
+    const consumedSum = bucket.samples.reduce((sum, sample) => sum + (100 - sample.remaining), 0);
+    const remainingVal = Math.min(100, Math.max(0, remainingSum / count));
+    const consumedVal = Math.min(100, Math.max(0, consumedSum / count));
+    const tiers = [...new Set(bucket.samples.map((sample) => sample.tier).filter((tier): tier is string => Boolean(tier)))]
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    let oldestFetchedAt: string | undefined;
+    let oldestMs = Number.POSITIVE_INFINITY;
+    for (const sample of bucket.samples) {
+      if (!sample.fetchedAt) continue;
+      const ms = Date.parse(sample.fetchedAt);
+      if (Number.isFinite(ms) && ms < oldestMs) {
+        oldestMs = ms;
+        oldestFetchedAt = sample.fetchedAt;
+      }
+    }
+    return {
+      key: bucket.key,
+      label: bucket.label,
+      consumedPercent: consumedVal,
+      remainingPercent: remainingVal,
+      includedAccounts: count,
+      excludedMissingOrStale: Math.max(0, totalAccounts - excludedUnavailable - count),
+      tiers,
+      hasMixedTiers: tiers.length > 1,
+      usesLiveActive: bucket.samples.some((sample) => sample.live),
+      ...(oldestFetchedAt ? { oldestFetchedAt } : {}),
+    };
+  });
+}
+
 export function weeklyQuotaSummaryPresentation(
   snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh">,
   now: number,
@@ -177,103 +335,22 @@ export function weeklyQuotaSummaryPresentation(
   const monitor = activeQuotaPresentation(snapshot, options);
   const liveMonitor = monitor?.state === "ready" ? monitor : null;
 
-  type Sample = { remaining: number; fetchedAt?: string; tier?: string; live: boolean };
-  const byGroup = new Map<string, { label: string; samples: Sample[] }>();
-  const pushSample = (key: string, label: string, sample: Sample) => {
-    let bucket = byGroup.get(key);
-    if (!bucket) {
-      bucket = { label, samples: [] };
-      byGroup.set(key, bucket);
-    }
-    bucket.samples.push(sample);
-  };
-
+  const rows: WeeklySampleRow[] = [];
   for (const account of snapshot.accounts) {
     if (displayedUnavailability(account)) continue;
     const tier = normalizeTierLabel(account.subscriptionTier);
     if (liveMonitor && liveMonitor.accountId === account.id) {
-      for (const group of liveMonitor.report.groups) {
-        const matching = group.windows.filter(window => isWeeklyWindowToken(window.label));
-        if (matching.length !== 1) continue;
-        const window = matching[0]!;
-        if (!isValidWeeklySample(window.remaining, window.resetAt, liveMonitor.report.checkedAt, now)) continue;
-        const display = group.name.trim() || "周额度";
-        pushSample(display.toLowerCase(), display, {
-          remaining: window.remaining,
-          fetchedAt: liveMonitor.report.checkedAt,
-          tier,
-          live: true,
-        });
-      }
+      rows.push(...freshWeeklyRowsFromGroups(liveMonitor.report.groups, liveMonitor.report.checkedAt, tier, now));
       continue;
     }
 
     const refresh = options.disconnected ? undefined : accountQuotaRefreshPresentation(account, snapshot.quotaRefresh, now);
     if (refresh?.status === "failed" && !refresh.previousAt) continue;
     if (!account.quota?.windows.length) continue;
-
-    type WindowReading = NonNullable<Snapshot["accounts"][number]["quota"]>["windows"][number];
-    const perAccount = new Map<string, { label: string; windows: WindowReading[] }>();
-    for (const window of account.quota.windows) {
-      const parsed = parseAccountWeeklyLabel(window.label);
-      if (!parsed) continue;
-      let entry = perAccount.get(parsed.key);
-      if (!entry) {
-        entry = { label: parsed.label, windows: [] };
-        perAccount.set(parsed.key, entry);
-      }
-      entry.windows.push(window);
-    }
-    for (const [key, entry] of perAccount) {
-      if (entry.windows.length !== 1) continue;
-      const window = entry.windows[0]!;
-      if (!isValidWeeklySample(window.remaining, window.resetAt, account.quota.fetchedAt, now)) continue;
-      pushSample(key, entry.label, {
-        remaining: window.remaining,
-        fetchedAt: account.quota.fetchedAt,
-        tier,
-        live: false,
-      });
-    }
+    rows.push(...freshWeeklyRowsFromAccountWindows(account.quota.windows, account.quota.fetchedAt, tier, now));
   }
 
-  const groups: WeeklyQuotaGroupSummary[] = [...byGroup.entries()]
-    .filter(([, group]) => group.samples.length > 0)
-    .sort(([keyA, groupA], [keyB, groupB]) => {
-      const order = groupSortPriority(keyA) - groupSortPriority(keyB);
-      return order !== 0 ? order : groupA.label.localeCompare(groupB.label);
-    })
-    .map(([key, group]) => {
-      const count = group.samples.length;
-      const remainingSum = group.samples.reduce((sum, sample) => sum + sample.remaining, 0);
-      const consumedSum = group.samples.reduce((sum, sample) => sum + (100 - sample.remaining), 0);
-      const remainingVal = Math.min(100, Math.max(0, remainingSum / count));
-      const consumedVal = Math.min(100, Math.max(0, consumedSum / count));
-      const tiers = [...new Set(group.samples.map(sample => sample.tier).filter((tier): tier is string => Boolean(tier)))]
-        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      let oldestFetchedAt: string | undefined;
-      let oldestMs = Number.POSITIVE_INFINITY;
-      for (const sample of group.samples) {
-        if (!sample.fetchedAt) continue;
-        const ms = Date.parse(sample.fetchedAt);
-        if (Number.isFinite(ms) && ms < oldestMs) {
-          oldestMs = ms;
-          oldestFetchedAt = sample.fetchedAt;
-        }
-      }
-      return {
-        key,
-        label: group.label,
-        consumedPercent: consumedVal,
-        remainingPercent: remainingVal,
-        includedAccounts: count,
-        excludedMissingOrStale: Math.max(0, totalAccounts - excludedUnavailable - count),
-        tiers,
-        hasMixedTiers: tiers.length > 1,
-        usesLiveActive: group.samples.some(sample => sample.live),
-        ...(oldestFetchedAt ? { oldestFetchedAt } : {}),
-      };
-    });
+  const groups = summarizeWeeklyBuckets(bucketWeeklyRows(rows), totalAccounts, excludedUnavailable);
 
   return {
     totalAccounts,
@@ -371,6 +448,28 @@ function badgeWindowUsable(window: BadgeWindow, observedMs: number | null, now: 
 function freshBadgeGroups(groups: BadgeQuotaGroups, observedMs: number | null, now: number): BadgeQuotaGroups {
   return groups
     .map((g) => ({ name: g.name, windows: g.windows.filter((w) => badgeWindowUsable(w, observedMs, now)) }))
+    .filter((g) => g.windows.length > 0);
+}
+
+/**
+ * Cache fallback for badges: unlike freshBadgeGroups it never drops a window for age (15min) or a
+ * crossed reset boundary, so a number that was once observed stays visible. Only a crossed/unknown
+ * reset time is cleared, preventing an already-elapsed countdown from being rendered as upcoming.
+ */
+function cachedBadgeGroups(groups: BadgeQuotaGroups, now: number): BadgeQuotaGroups {
+  return groups
+    .map((g) => ({
+      name: g.name,
+      windows: g.windows
+        .filter((w) => remainingPercent(w.remaining) !== null)
+        .map((w) => {
+          const resetMs = knownTimeMs(w.resetAt);
+          return {
+            ...w,
+            resetAt: resetMs !== null && resetMs > now ? (w.resetAt ?? null) : null,
+          };
+        }),
+    }))
     .filter((g) => g.windows.length > 0);
 }
 
@@ -630,16 +729,184 @@ function deriveFiveHourBadgeFromGroups(groups: BadgeQuotaGroups, preferredKeys?:
 }
 
 /**
+ * Five-hour summary for the structured quotaSummaries contract: fresh readings first (unchanged
+ * trust boundary), then — only for the SAME active account — the last observed number when the
+ * fresh path yielded none (refresh failure, offline, >15min idle, or a just-crossed reset point).
+ * The cached figure keeps `primary.staleReason` so the server can tell "showing stale cache" from
+ * "fresh" and run a bounded self-heal, while the UI never loses the 5h entry.
+ */
+function deriveFiveHourSummaryWithCacheFallback(
+  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "activeQuotaGroups">,
+  options: { disconnected?: boolean; suspended?: boolean },
+  now: number,
+): FiveHourQuotaSummary | null {
+  const primary = deriveActiveQuota(
+    snapshot,
+    deriveFiveHourSummaryFromGroups,
+    options,
+    (staleReason): FiveHourQuotaSummary => ({
+      remainingPercent: null, resetsAt: null, observedAt: null, groupLabel: null,
+      tone: "stale", cached: true, staleReason,
+    }),
+    now,
+  );
+  if (!primary || primary.remainingPercent !== null) return primary;
+
+  const activeAccount = snapshot.activeEmail
+    ? snapshot.accounts.find((a) => a.email.toLowerCase() === snapshot.activeEmail!.toLowerCase())
+    : undefined;
+  if (!activeAccount) return primary;
+
+  const live = activeQuotaPresentation(snapshot, options);
+  const preferred = snapshot.activeQuotaGroups;
+  const derive = (groups: BadgeQuotaGroups, observedAt: string | null): FiveHourQuotaSummary | null =>
+    deriveFiveHourSummaryFromGroups(cachedBadgeGroups(groups, now), preferred, { observedAt });
+
+  let fallback: FiveHourQuotaSummary | null = null;
+  if (live?.state === "ready" && live.report.groups.length > 0) {
+    fallback = derive(live.report.groups, live.report.checkedAt ?? null);
+  }
+  if ((!fallback || fallback.remainingPercent === null) && live?.state === "unavailable" && live.previous?.groups.length) {
+    const monitorMatches = !snapshot.quotaMonitor?.accountId || snapshot.quotaMonitor.accountId === activeAccount.id;
+    if (monitorMatches) fallback = derive(live.previous.groups, live.previous.checkedAt ?? null);
+  }
+  if ((!fallback || fallback.remainingPercent === null) && activeAccount.quota?.windows.length) {
+    fallback = derive(accountQuotaBadgeGroups(activeAccount.quota.windows), activeAccount.quota.fetchedAt ?? null);
+  }
+
+  if (!fallback || fallback.remainingPercent === null) return primary;
+  return {
+    ...fallback,
+    cached: true,
+    ...(primary.staleReason ? { staleReason: primary.staleReason } : {}),
+  };
+}
+
+type CachedWeeklyPool = {
+  totalAccounts: number;
+  excludedUnavailable: number;
+  buckets: WeeklyGroupBucket[];
+  groups: WeeklyQuotaGroupSummary[];
+};
+
+/**
+ * All-account weekly pool with cache fallback: each usable account contributes its fresh weekly
+ * samples when available and otherwise its own last observed numbers (never another account's).
+ * When every account is currently unavailable, cached readings from the monitor's previous report
+ * or each account's stored quota still keep the weekly figure visible.
+ */
+function deriveCachedWeeklyPool(
+  snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh" | "activeQuotaGroups">,
+  now: number,
+  options: { disconnected?: boolean; suspended?: boolean },
+): CachedWeeklyPool {
+  const totalAccounts = snapshot.accounts.length;
+  const excludedUnavailable = snapshot.accounts.filter((account) => displayedUnavailability(account)).length;
+  const monitor = activeQuotaPresentation(snapshot, options);
+  const liveMonitor = monitor?.state === "ready" ? monitor : null;
+  const previous = snapshot.quotaMonitor?.previous;
+  const previousMatches = (accountId: string) =>
+    Boolean(previous) && (!snapshot.quotaMonitor?.accountId || snapshot.quotaMonitor.accountId === accountId);
+  const rows: WeeklySampleRow[] = [];
+
+  for (const account of snapshot.accounts) {
+    if (displayedUnavailability(account)) continue;
+    const tier = normalizeTierLabel(account.subscriptionTier);
+    const fresh: WeeklySampleRow[] = [];
+    if (liveMonitor && liveMonitor.accountId === account.id) {
+      fresh.push(...freshWeeklyRowsFromGroups(liveMonitor.report.groups, liveMonitor.report.checkedAt, tier, now));
+    } else {
+      const refresh = options.disconnected ? undefined : accountQuotaRefreshPresentation(account, snapshot.quotaRefresh, now);
+      const failedWithoutPrevious = refresh?.status === "failed" && !refresh.previousAt;
+      if (!failedWithoutPrevious && account.quota?.windows.length) {
+        fresh.push(...freshWeeklyRowsFromAccountWindows(account.quota.windows, account.quota.fetchedAt, tier, now));
+      }
+    }
+
+    const cached: WeeklySampleRow[] = [];
+    if (liveMonitor && liveMonitor.accountId === account.id) {
+      cached.push(...cachedWeeklyRowsFromGroups(liveMonitor.report.groups, liveMonitor.report.checkedAt, tier));
+    }
+    if (previous && previousMatches(account.id)) {
+      cached.push(...cachedWeeklyRowsFromGroups(previous.groups, previous.checkedAt, tier));
+    }
+    if (account.quota?.windows.length) {
+      cached.push(...cachedWeeklyRowsFromAccountWindows(account.quota.windows, account.quota.fetchedAt, tier));
+    }
+
+    // Fresh wins per group; the account's own cache only fills groups that have no fresh sample.
+    const freshKeys = new Set(fresh.map((row) => row.key));
+    rows.push(...fresh, ...cached.filter((row) => !freshKeys.has(row.key)));
+  }
+
+  if (rows.length === 0) {
+    for (const account of snapshot.accounts) {
+      const tier = normalizeTierLabel(account.subscriptionTier);
+      if (previous && previousMatches(account.id)) {
+        rows.push(...cachedWeeklyRowsFromGroups(previous.groups, previous.checkedAt, tier));
+      }
+      if (account.quota?.windows.length) {
+        rows.push(...cachedWeeklyRowsFromAccountWindows(account.quota.windows, account.quota.fetchedAt, tier));
+      }
+    }
+  }
+
+  const buckets = bucketWeeklyRows(rows);
+  return {
+    totalAccounts,
+    excludedUnavailable,
+    buckets,
+    groups: summarizeWeeklyBuckets(buckets, totalAccounts, excludedUnavailable),
+  };
+}
+
+/**
  * Structured all-account weekly summary: the same primary-group figure as the accounts screen's
- *「全账号周剩余额度汇总」card, with sample counts for the usage panel details. When accounts
- * exist but none yields a valid weekly sample, a neutral stale summary replaces any number.
+ *「全账号周剩余额度汇总」card, with sample counts for the usage panel details. `allowStaleCache`
+ * is used by the structured contract that must never hide a known number; the legacy badge path
+ * keeps the strict 90-minute window. When accounts exist but no sample exists at all, a neutral
+ * stale summary replaces any number.
  */
 function deriveOverallWeeklySummary(
   snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh" | "activeQuotaGroups">,
   now: number,
   options: { disconnected?: boolean; suspended?: boolean },
+  allowStaleCache = false,
 ): OverallWeeklyQuotaSummary | null {
   if (snapshot.accounts.length === 0) return null;
+  if (allowStaleCache) {
+    const pool = deriveCachedWeeklyPool(snapshot, now, options);
+    const neutral = (total: number): OverallWeeklyQuotaSummary => ({
+      remainingPercent: null,
+      validCount: 0,
+      totalCount: total,
+      observedAt: null,
+      groupLabel: null,
+      tone: "stale",
+      cached: true,
+      staleReason: WEEKLY_BADGE_STALE_REASON,
+    });
+    if (pool.groups.length === 0) return neutral(pool.totalAccounts);
+    const primaryGroup = selectBadgeGroup(
+      pool.groups.map((group) => ({ name: group.label, group })),
+      snapshot.activeQuotaGroups,
+    )?.group ?? pool.groups[0]!;
+    const bucket = pool.buckets.find((item) => item.key === primaryGroup.key);
+    const anyStale = Boolean(bucket?.samples.some((sample) => sample.stale));
+    const hasFresh = Boolean(bucket?.samples.some((sample) => !sample.stale));
+    const value = primaryGroup.remainingPercent;
+    return {
+      remainingPercent: value,
+      validCount: primaryGroup.includedAccounts,
+      totalCount: pool.totalAccounts,
+      observedAt: primaryGroup.oldestFetchedAt ?? null,
+      groupLabel: primaryGroup.label,
+      tone: value <= 5 ? "exhausted" : value <= 20 ? "low" : "ok",
+      cached: Boolean(options.disconnected) || !primaryGroup.usesLiveActive || anyStale,
+      ...(hasFresh ? {} : { staleReason: WEEKLY_BADGE_STALE_REASON }),
+    };
+  }
+
   const summary = weeklyQuotaSummaryPresentation(snapshot, now, options);
   if (!summary || summary.groups.length === 0) {
     return {
@@ -688,10 +955,11 @@ function deriveOverallWeeklyBadge(
 
 /**
  * Structured quota summaries shared by the native UsageSource (server) and the sidebar
- * progress-bar entry (client). The five-hour figure reads through the active-account trust
- * boundary (live reading first, then identity-checked caches bounded by BADGE_CACHE_MAX_AGE_MS);
- * the weekly figure is the all-account arithmetic mean for the active model group bounded by
- * the 90-minute weekly sample window. Neither renders a stale or reset-crossed number.
+ * progress-bar entry (client). Fresh readings are preferred, then the last known numbers act as an
+ * unbounded cache fallback: the five-hour figure stays bound to the active account's own identity
+ * (live, monitor.previous, or stored quota) and the weekly figure keeps every account's cached
+ * weekly sample. A fallback keeps `staleReason` when the fresh path could not produce a reading, so
+ * the server can still run a bounded self-heal while the UI never loses an entry.
  */
 export function quotaSummaries(
   snapshot: Pick<Snapshot, "accounts" | "activeEmail" | "quotaMonitor" | "quotaRefresh" | "activeQuotaGroups"> | null,
@@ -700,17 +968,8 @@ export function quotaSummaries(
 ): QuotaSummaries {
   if (!snapshot) return { fiveHour: null, overallWeekly: null };
   return {
-    fiveHour: deriveActiveQuota(
-      snapshot,
-      deriveFiveHourSummaryFromGroups,
-      options,
-      (staleReason): FiveHourQuotaSummary => ({
-        remainingPercent: null, resetsAt: null, observedAt: null, groupLabel: null,
-        tone: "stale", cached: true, staleReason,
-      }),
-      now,
-    ),
-    overallWeekly: deriveOverallWeeklySummary(snapshot, now, options),
+    fiveHour: deriveFiveHourSummaryWithCacheFallback(snapshot, options, now),
+    overallWeekly: deriveOverallWeeklySummary(snapshot, now, options, true),
   };
 }
 

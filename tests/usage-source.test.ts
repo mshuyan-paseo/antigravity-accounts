@@ -3,7 +3,8 @@ import test from "node:test";
 import {
   ACTIVE_OBSERVATION_STALE_MS, AUTO_FETCH_MIN_GAP_MS, buildUsageReport,
   createAntigravityUsageSource, GENTLE_RECHECK_COOLDOWN_MS, GENTLE_RECHECK_TIMEOUT_MS,
-  POOL_ACCOUNT_KEY, USAGE_SOURCE_ID, type AntigravityUsageSourceDeps,
+  POOL_ACCOUNT_KEY, STALE_FIVE_HOUR_HEAL_COOLDOWN_MS, USAGE_SOURCE_ID,
+  type AntigravityUsageSourceDeps,
 } from "../server/usage-source.ts";
 import type { Snapshot } from "../shared/contracts.ts";
 
@@ -49,20 +50,38 @@ function liveSnapshot(remaining5h = 36, remainingWeekly = 67, reset5h: string | 
   });
 }
 
+/** Two-hour-old cached readings: outside the 15min/90min fresh windows, still displayable. */
+function staleSnapshot(): Snapshot {
+  return makeSnapshot({
+    activeEmail: "active@example.test",
+    activeQuotaGroups: ["gemini"],
+    accounts: [{
+      id: "a1", email: "active@example.test", subscriptionTier: "PRO",
+      quota: {
+        fetchedAt: iso(NOW - 2 * 3_600_000),
+        windows: [
+          { label: "Gemini Models · 5h", remaining: 36, resetAt: iso(NOW + 3_600_000) },
+          { label: "Gemini Models · weekly", remaining: 67, resetAt: iso(NOW + 86_400_000) },
+        ],
+      },
+    }],
+  });
+}
+
 interface HarnessOptions {
   snapshot?: Snapshot;
   activeId?: string | null;
   observedAt?: number;
   busy?: boolean;
   initialized?: Promise<unknown>;
-  recheck?: (accountId: string) => Promise<void> | undefined;
+  recheck?: (accountId: string, signal?: AbortSignal) => Promise<void> | undefined;
   readSnapshot?: () => Promise<Snapshot>;
 }
 
 function harness(options: HarnessOptions = {}) {
   let clock = NOW;
   let snapshot = options.snapshot ?? liveSnapshot();
-  const calls = { recheck: [] as string[], delay: [] as number[], snapshotReads: 0 };
+  const calls = { recheck: [] as string[], delay: [] as number[], snapshotReads: 0, signals: [] as (AbortSignal | undefined)[] };
   const deps: AntigravityUsageSourceDeps = {
     initialized: options.initialized ?? Promise.resolve(),
     readSnapshot: options.readSnapshot ?? (async () => { calls.snapshotReads += 1; return snapshot; }),
@@ -72,9 +91,10 @@ function harness(options: HarnessOptions = {}) {
     },
     activeObservedAt: () => options.observedAt ?? NOW - 60_000,
     isBusy: () => Boolean(options.busy),
-    recheckAccount: (accountId) => {
+    recheckAccount: (accountId, signal) => {
       calls.recheck.push(accountId);
-      return options.recheck ? options.recheck(accountId) : Promise.resolve();
+      calls.signals.push(signal);
+      return options.recheck ? options.recheck(accountId, signal) : Promise.resolve();
     },
     now: () => clock,
     delay: async (ms) => { calls.delay.push(ms); },
@@ -341,7 +361,7 @@ test("report: only the weekly window when there is no active login", () => {
   assert.equal((report.details ?? []).some((d) => d.id === "active_account"), false);
 });
 
-test("report: no valid readings return unavailable with the stale reason", () => {
+test("report: a two-hour-old cached reading keeps the five-hour window; only an empty pool is unavailable", () => {
   const stale = makeSnapshot({
     activeEmail: "active@example.test",
     accounts: [{
@@ -353,11 +373,12 @@ test("report: no valid readings return unavailable with the stale reason", () =>
     }],
   });
   const report = buildUsageReport(stale, NOW);
-  assert.equal(report.status, "unavailable");
-  if (report.status !== "unavailable") return;
-  assert.equal(report.problem.kind, "no_quota");
-  if (report.problem.kind !== "no_quota") return;
-  assert.equal(report.problem.detail, "暂无 15 分钟内的有效缓存读数，待核实");
+  assert.equal(report.status, "available");
+  if (report.status !== "available") return;
+  assert.deepEqual(report.windows.map((window) => window.id), ["active_five_hour"]);
+  assert.equal(report.windows[0]!.summary, true);
+  assert.equal(report.windows[0]!.remainingPct, 36);
+  assert.equal(report.windows[0]!.usedPct, 64);
 
   const empty = buildUsageReport(makeSnapshot(), NOW);
   assert.equal(empty.status, "unavailable");
@@ -365,4 +386,115 @@ test("report: no valid readings return unavailable with the stale reason", () =>
   assert.equal(empty.problem.kind, "no_quota");
   if (empty.problem.kind !== "no_quota") return;
   assert.equal(empty.problem.detail, "暂无有效额度读数，可在 Antigravity 账号页刷新");
+});
+
+test("fetch: the first fetch self-heals a stale 5h reading and returns the fresh double window", async () => {
+  let setSnapshot!: (next: Snapshot) => void;
+  const h = harness({
+    snapshot: staleSnapshot(),
+    observedAt: 0,
+    recheck: () => {
+      setSnapshot(liveSnapshot(48, 72));
+      return Promise.resolve();
+    },
+  });
+  setSnapshot = h.setSnapshot;
+
+  const report = await h.source.fetch({ mode: "pool" });
+  assert.deepEqual(h.calls.recheck, ["a1"], "the first fetch heals the cache-only 5h reading");
+  assert.equal(report.status, "available");
+  if (report.status !== "available") return;
+  assert.deepEqual(report.windows.map((window) => window.id), ["active_five_hour", "pool_weekly"]);
+  assert.equal(report.windows[0]!.remainingPct, 48);
+  assert.equal(report.windows[1]!.remainingPct, 72);
+  assert.equal(report.windows[0]!.summary, true);
+  assert.equal(report.windows[1]!.summary, true);
+  assert.equal(h.calls.signals[0]?.aborted, false);
+});
+
+test("fetch: a just-crossed 5h reset also triggers the stale self-heal", async () => {
+  const crossed = liveSnapshot();
+  crossed.quotaMonitor = undefined;
+  crossed.accounts[0]!.quota!.windows[0]!.resetAt = iso(NOW - 1_000);
+  const h = harness({ snapshot: crossed, observedAt: 0, recheck: () => Promise.resolve() });
+
+  const report = await h.source.fetch({ mode: "pool" });
+  assert.deepEqual(h.calls.recheck, ["a1"]);
+  assert.equal(report.status, "available");
+  if (report.status !== "available") return;
+  assert.deepEqual(report.windows.map((window) => window.id), ["active_five_hour", "pool_weekly"]);
+  assert.equal(report.windows[0]!.summary, true);
+});
+
+test("fetch: a failed self-heal still returns both cached windows", async () => {
+  const h = harness({ snapshot: staleSnapshot(), observedAt: 0, recheck: () => Promise.reject(new Error("upstream down")) });
+  const report = await h.source.fetch({ mode: "pool" });
+  assert.equal(report.status, "available");
+  if (report.status !== "available") return;
+  assert.deepEqual(report.windows.map((window) => window.id), ["active_five_hour", "pool_weekly"]);
+  assert.equal(report.windows[0]!.remainingPct, 36);
+  assert.equal(report.windows[1]!.remainingPct, 67);
+  assert.equal(report.windows[0]!.summary, true);
+  assert.equal(report.windows[1]!.summary, true);
+});
+
+test("fetch: a hanging self-heal is cut off at 8s and aborts its signal while the cache is still shown", async () => {
+  const h = harness({ snapshot: staleSnapshot(), observedAt: 0, recheck: () => new Promise<void>(() => {}) });
+  const report = await h.source.fetch({ mode: "pool" });
+  assert.equal(report.status, "available");
+  if (report.status !== "available") return;
+  assert.deepEqual(report.windows.map((window) => window.id), ["active_five_hour", "pool_weekly"]);
+  assert.deepEqual(h.calls.delay, [GENTLE_RECHECK_TIMEOUT_MS]);
+  assert.equal(h.calls.signals.length, 1);
+  assert.equal(h.calls.signals[0]?.aborted, true);
+});
+
+test("fetch: stale-five-hour self-heal honors its 120s cooldown", async () => {
+  const h = harness({ snapshot: staleSnapshot(), observedAt: 0, recheck: () => Promise.resolve() });
+  await h.source.fetch({ mode: "pool" });
+  assert.deepEqual(h.calls.recheck, ["a1"], "first fetch heals");
+  h.advance(60_000);
+  await h.source.fetch({ mode: "pool" });
+  assert.deepEqual(h.calls.recheck, ["a1"], "60s later the stale cooldown suppresses a second heal");
+  h.advance(60_000);
+  await h.source.fetch({ mode: "pool" });
+  assert.deepEqual(h.calls.recheck, ["a1", "a1"], "120s after the last heal another attempt is allowed");
+  assert.equal(STALE_FIVE_HOUR_HEAL_COOLDOWN_MS, 120_000);
+});
+
+test("fetch: busy, no active account, or no login never self-heals but keeps the cached figures", async () => {
+  const busy = harness({ snapshot: staleSnapshot(), observedAt: 0, busy: true, recheck: () => Promise.resolve() });
+  const busyReport = await busy.source.fetch({ mode: "pool" });
+  assert.deepEqual(busy.calls.recheck, []);
+  assert.equal(busyReport.status, "available");
+  if (busyReport.status === "available") {
+    assert.deepEqual(busyReport.windows.map((window) => window.id), ["active_five_hour", "pool_weekly"]);
+  }
+
+  const noActive = harness({ snapshot: staleSnapshot(), observedAt: 0, activeId: null, recheck: () => Promise.resolve() });
+  const noActiveReport = await noActive.source.fetch({ mode: "pool" });
+  assert.deepEqual(noActive.calls.recheck, []);
+  assert.equal(noActiveReport.status, "available");
+  if (noActiveReport.status === "available") {
+    assert.deepEqual(noActiveReport.windows.map((window) => window.id), ["active_five_hour", "pool_weekly"]);
+  }
+
+  const noLoginSnapshot = staleSnapshot();
+  noLoginSnapshot.activeEmail = null;
+  const noLogin = harness({ snapshot: noLoginSnapshot, observedAt: 0, recheck: () => Promise.resolve() });
+  const noLoginReport = await noLogin.source.fetch({ mode: "pool" });
+  assert.deepEqual(noLogin.calls.recheck, []);
+  assert.equal(noLoginReport.status, "available");
+  if (noLoginReport.status === "available") {
+    assert.deepEqual(noLoginReport.windows.map((window) => window.id), ["pool_weekly"]);
+  }
+});
+
+test("fetch: a fresh automatic cycle never self-heals", async () => {
+  const h = harness({ observedAt: 0 });
+  await h.source.fetch({ mode: "pool" });
+  h.advance(AUTO_FETCH_MIN_GAP_MS + 1_000);
+  await h.source.fetch({ mode: "pool" });
+  assert.deepEqual(h.calls.recheck, [], "a fresh 5h reading keeps automatic cycles free of vendor reads");
+  assert.deepEqual(h.calls.delay, []);
 });

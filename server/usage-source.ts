@@ -4,10 +4,15 @@
  * Pure logic + a thin injectable adapter so the whole source is unit-testable without the real
  * backend. One fixed account key ("antigravity-pool") survives automatic/manual account switches,
  * keeping the user's pinned usage state stable. Automatic fetch cycles NEVER add vendor requests:
- * they read the in-memory quota snapshot. Only a user-triggered manual refresh (a fetch arriving
- * sooner than the automatic cadence) may trigger ONE gentle single-account recheck, guarded by
- * observation freshness, plugin busy state, a 30s cooldown and an 8s wait cap; busy/timeout/failure
- * all fall back silently to the current snapshot so the usage panel is never blocked.
+ * they read the in-memory quota snapshot. A fetch arriving sooner than the automatic cadence is a
+ * user-triggered manual refresh and may run ONE gentle single-account recheck, guarded by
+ * observation freshness, plugin busy state, a 30s cooldown and an 8s wait cap. Separately, when the
+ * first fetch / an automatic cycle sees a missing or cache-only five-hour reading (startup race,
+ * >15min idle, crossed reset, earlier refresh failure), it runs ONE bounded stale-five-hour
+ * self-heal through the shared per-account read (55s+ cadence, its own 120s cooldown, 8s cap,
+ * abort on timeout). Busy/timeout/failure all fall back silently to the current snapshot, and
+ * `quotaSummaries` keeps serving the last known numbers, so the usage panel is never blocked and
+ * never loses the 5h/weekly entries.
  */
 import { z } from "zod";
 import {
@@ -30,6 +35,8 @@ export const ACTIVE_OBSERVATION_STALE_MS = 30_000;
 export const GENTLE_RECHECK_COOLDOWN_MS = 30_000;
 /** Upper bound for waiting on the gentle recheck; on timeout the current snapshot is used. */
 export const GENTLE_RECHECK_TIMEOUT_MS = 8_000;
+/** Minimum spacing between automatic stale-5h self-healing reads (bounds idle vendor polls). */
+export const STALE_FIVE_HOUR_HEAL_COOLDOWN_MS = 120_000;
 
 const usageInputSchema = z.object({ mode: z.literal("pool") }).strict();
 
@@ -44,16 +51,11 @@ export interface AntigravityUsageSourceDeps {
   activeObservedAt: () => number;
   /** True while an exclusive operation / authorization / switch transaction is running. */
   isBusy: () => boolean;
-  /** Gentle single-account refresh; undefined when the store already has a refresh in flight. */
-  recheckAccount: (accountId: string) => Promise<void> | undefined;
+  /** Gentle single-account refresh; undefined when no read could be started (locked/backoff/in-flight). */
+  recheckAccount: (accountId: string, signal?: AbortSignal) => Promise<void> | undefined;
   now?: () => number;
   delay?: (ms: number) => Promise<void>;
 }
-
-const defaultDelay = (ms: number): Promise<void> => new Promise<void>((resolve) => {
-  const timer = setTimeout(resolve, ms);
-  timer.unref();
-});
 
 const clamp0_100 = (value: number): number => Math.min(100, Math.max(0, value));
 
@@ -145,25 +147,57 @@ export function buildUsageReport(snapshot: Snapshot, now = Date.now()): UsageRep
 
 export function createAntigravityUsageSource(deps: AntigravityUsageSourceDeps): UsageSourceRegistration {
   const now = () => deps.now?.() ?? Date.now();
-  const delay = deps.delay ?? defaultDelay;
   let lastFetchAt = 0;
   let lastGentleRecheckAt = 0;
+  let lastStaleHealAt = 0;
 
-  /** One bounded, silent gentle recheck of the active account for user-triggered refreshes. */
-  async function gentleRecheck(current: number): Promise<void> {
+  /**
+   * Waits for a started read up to the gentle cap. The injected `delay` keeps the original test
+   * fixtures observing exactly one 8s delay; without it a real unref'd timer is always cleared so
+   * no handle outlives the wait. Returns true when the cap won (the caller aborts the read).
+   */
+  async function awaitWithTimeout(task: Promise<void>): Promise<boolean> {
+    const settled = task.then(() => "done" as const, () => "done" as const);
+    if (deps.delay) {
+      const timedOut = deps.delay(GENTLE_RECHECK_TIMEOUT_MS).then(() => "timeout" as const);
+      return (await Promise.race([settled, timedOut])) === "timeout";
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), GENTLE_RECHECK_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    try {
+      return (await Promise.race([settled, timedOut])) === "timeout";
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * One bounded, silent gentle recheck of the active account. `manual` keeps the observation
+   * freshness guard; `stale-five-hour` instead runs the first fetch / automatic cycle that found no
+   * fresh 5h reading, with its own longer cooldown so idle hosts cannot poll the vendor.
+   */
+  async function gentleRecheck(current: number, mode: "manual" | "stale-five-hour"): Promise<boolean> {
     const active = deps.activeAccount();
-    if (!active || deps.isBusy()) return;
-    const observedAt = deps.activeObservedAt();
-    if (observedAt > 0 && current - observedAt <= ACTIVE_OBSERVATION_STALE_MS) return;
-    if (current - lastGentleRecheckAt < GENTLE_RECHECK_COOLDOWN_MS) return;
-    const task = deps.recheckAccount(active.id);
-    if (!task) return;
+    if (!active || deps.isBusy()) return false;
+    if (current - lastGentleRecheckAt < GENTLE_RECHECK_COOLDOWN_MS) return false;
+    if (mode === "manual") {
+      const observedAt = deps.activeObservedAt();
+      if (observedAt > 0 && current - observedAt <= ACTIVE_OBSERVATION_STALE_MS) return false;
+    } else if (lastStaleHealAt > 0 && current - lastStaleHealAt < STALE_FIVE_HOUR_HEAL_COOLDOWN_MS) {
+      // `lastStaleHealAt === 0` must not block: the very first fetch may run on a low test clock.
+      return false;
+    }
+    const controller = new AbortController();
+    const task = deps.recheckAccount(active.id, controller.signal);
+    if (!task) return false;
     lastGentleRecheckAt = current;
-    // Timeout/failure never propagate: the report is always built from the current snapshot.
-    await Promise.race([
-      task.then(() => undefined, () => undefined),
-      delay(GENTLE_RECHECK_TIMEOUT_MS),
-    ]);
+    if (mode === "stale-five-hour") lastStaleHealAt = current;
+    const timedOut = await awaitWithTimeout(task);
+    if (timedOut) controller.abort();
+    return true;
   }
 
   return {
@@ -197,11 +231,21 @@ export function createAntigravityUsageSource(deps: AntigravityUsageSourceDeps): 
         }
         const current = now();
         // A fetch sooner than the automatic cadence means the user pressed Refresh.
-        const manual = current - lastFetchAt < AUTO_FETCH_MIN_GAP_MS;
+        const manual = lastFetchAt > 0 && current - lastFetchAt < AUTO_FETCH_MIN_GAP_MS;
         lastFetchAt = current;
-        if (manual) await gentleRecheck(current);
-        const snapshot = await deps.readSnapshot();
-        return buildUsageReport(snapshot, current);
+        let rechecked = false;
+        if (manual) rechecked = await gentleRecheck(current, "manual");
+        let snapshot = await deps.readSnapshot();
+        // First fetch and automatic cycles: when the active 5h reading is missing or only served
+        // from cache (startup race, >15min idle, crossed reset, earlier failure), heal once.
+        const checkedAt = now();
+        if (!rechecked) {
+          const initial = quotaSummaries(snapshot, checkedAt);
+          if (initial.fiveHour && (initial.fiveHour.remainingPercent === null || Boolean(initial.fiveHour.staleReason))) {
+            if (await gentleRecheck(checkedAt, "stale-five-hour")) snapshot = await deps.readSnapshot();
+          }
+        }
+        return buildUsageReport(snapshot, now());
       } catch {
         // The usage panel must never be blocked by an unexpected read failure.
         return unavailable({ kind: "no_quota", detail: "额度读取暂时不可用，可在 Antigravity 账号页刷新。" });
