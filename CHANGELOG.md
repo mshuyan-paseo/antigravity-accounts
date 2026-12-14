@@ -1,5 +1,34 @@
 # 更新日志
 
+## v0.7.0
+
+### 自动切号选举算法重构（批注 3，用户可见变化）
+
+- 选主优先级重排为三层：① 周额度重置时间档——重置时间比池中最早锚点早超过 24 小时的账号直接优先（`WEEKLY_RESET_TIER_TOLERANCE_MS`），同档（相差 ≤24 小时）不再互相挡路；② 同档内周剩余额度更多者优先（沿用动态 2% 容差、低于 10% 收缩）；③ 周档相同时 5 小时剩余额度更多者优先。
+- 新增 `WEEKLY_WINDOW_MS`（7 天）与 `effectiveWeeklyResetAt`：未启动的 100% 满血账号（无 `weeklyResetAt`）按 `now + 7d` 锚定——不会击败只剩 1~2 天重置且额度可用的账号，但会击败同样约 7 天后重置而额度更低的账号；部分额度且无重置读数的账号不参与重置档筛除，全池无锚点时退化为纯额度排序。
+- 同档平局决胜顺序统一为：更早周重置 → 更早 5h 重置 → 更多周剩余 → 更多 5h 剩余 → 最久未用 → accountId。`pickTopCandidate` / `rankEligibleCandidates` / `electAccount` / `previewStandbyCandidate` 共用同一排序并透传 `now`；`idle-soft` 前置准入阈值不变；`reasonCode` / `reasonText` / `previewText` 更新为反映「周重置早 → 周额度多 → 5h 额度多」的新词汇。
+
+### 安全与并发修复
+
+- `account-provider` 审计行不再出现明文邮箱：`#audit` 经仓库统一 `maskEmails` 脱敏（`[email-redacted]`），op/result/时间保留，凭据零日志契约不变。
+- `account-provider.refreshQuota` 改走 `QuotaStore.fetchAccountQuota` 注入委托：遵守单飞去重、单账号读退避与 HostHealth 熔断统计，不再裸调后台 `fetchQuota` 绕过三者；归一化读数按原窗口视图渲染，响应形状不变。
+
+### 底层性能优化（PC/移动端 UI 表现零变化）
+
+- `statusUpdates` 推送按稳定内容签名去重：排除 `revision` 计数、`checkedAt` 心跳与瞬时 `quotaRefresh` 进度，保留全部 UI 实际字段；首次连接与显式触发仍立即推送，15 秒保活定时器仅在内容真正变化时推送全量快照。
+- `reconcileLaunchMode` 收敛后缓存 bridge 文件与 `config.json` 的 mtime/size 身份：稳态 tick 只做两次 stat，不再每 30 秒读盘算 SHA-256、重读配置与重复遗留覆写扫描；启动、文件变更/缺失、手动刷新时强制完整重对账；未收敛（清理挂起/配置不可读）永不缓存，tick 重试语义不变。
+
+### 子进程原语统一
+
+- `paseo-client`（where.exe / which）、`bootstrap-tools`（msiexec / dpkg-deb）短命令迁移至 SDK `execCommand`（内置 windowsHide、超时与安全 argv 引号）。
+- `managed-backend` 常驻服务默认改用 SDK `spawnProcess` 启动，终止对接 SDK `terminateProcess`（Windows 进程树 taskkill /T /F）；terminate 可注入，测试假子进程不走真实 taskkill。
+- `wincred` 凭据助手保留 `promisify(execFile)`：写回放安全依赖 `child.pid` 判定「已启动/未启动」与 execFile 的 killed/code 错误分类，SDK `execCommand` 不暴露子进程句柄，已在源码显式说明边界。
+- `runtime/agy-bridge.mjs` 零依赖独立运行契约零改动（`git diff -- runtime/` 为空）。
+
+### 测试
+
+- 更新受旧排序影响的既有选举单测，新增批注 3 六组覆盖（>24h 重置优先、≤24h 同档周额度决胜、未启动满血锚定、5h 第三优先级、preview 与 elect 一致、全池无锚点退化）及常量/锚点规则断言；新增审计脱敏与单飞复用回归、快照签名易变字段排除与 UI 字段敏感回归；managed-backend 测试注入假 terminate 保持 402+ 单测语义。
+
 ## v0.6.2
 
 ### 5 小时与全账号周额度永不隐藏（用户可见变化）

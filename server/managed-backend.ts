@@ -1,11 +1,12 @@
 import { makeUnavailable, safeGoogleAccountUrl, type AccountUnavailability } from "../shared/account-health.ts";
 import { diagnoseAccountFieldText, diagnoseBackendResponse, normalizedEpoch, safeBackendReason, safeBanCode } from "./account-health.ts";
-import { spawn } from "node:child_process";
+import type { ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { spawnProcess as sdkSpawnProcess, terminateProcess as sdkTerminateProcess } from "@getpaseo/plugin/server";
 import { awaitWithAbort } from "./await-with-abort.ts";
 import {
   atomicWriteFile,
@@ -470,6 +471,13 @@ export class ManagedBackend {
   readonly #portWaitAttempts: number;
   readonly #portWaitIntervalMs: number;
   readonly #spawnProcess: typeof spawn;
+  /**
+   * v0.7.0: production termination goes through the SDK terminateProcess (Windows process-tree
+   * taskkill /T /F, POSIX SIGKILL) so a managed server behind a launcher can never leave orphan
+   * descendants. Injectable because test fakes are EventEmitter children without exitCode/pid
+   * semantics; they supply a kill-based fake instead of running real taskkill against fake pids.
+   */
+  readonly #terminateProcess: (child: ChildProcess) => Promise<void>;
   #config: ManagedToolsConfig | null = null;
   #child: ReturnType<typeof spawn> | null = null;
   #childRunning = false;
@@ -490,6 +498,7 @@ export class ManagedBackend {
       portWaitAttempts?: number;
       portWaitIntervalMs?: number;
       spawnProcess?: typeof spawn;
+      terminateProcess?: (child: ChildProcess) => Promise<void>;
     } = {},
   ) {
     this.paths = managedToolsPaths(pluginDataDir, options.platform);
@@ -499,7 +508,11 @@ export class ManagedBackend {
     this.#pickPort = options.pickPort ?? pickLoopbackPort;
     this.#portWaitAttempts = Math.max(1, options.portWaitAttempts ?? 15);
     this.#portWaitIntervalMs = Math.max(10, options.portWaitIntervalMs ?? 200);
-    this.#spawnProcess = options.spawnProcess ?? spawn;
+    // v0.7.0: the SDK spawnProcess adds Windows command-script handling + safe argv quoting and
+    // always hides the window; the resident-service contract (stdio ignore, close/error events,
+    // pid tracking) is unchanged.
+    this.#spawnProcess = options.spawnProcess ?? (sdkSpawnProcess as unknown as typeof spawn);
+    this.#terminateProcess = options.terminateProcess ?? ((child) => sdkTerminateProcess(child));
   }
 
   accountJsonPath(accountId: string): string {
@@ -538,7 +551,7 @@ export class ManagedBackend {
     const closed = new Promise<void>((resolve) => {
       child.once("close", () => resolve());
     });
-    try { child.kill(); } catch {}
+    void this.#terminateProcess(child).catch(() => {});
     await Promise.race([closed, sleep(3_000)]);
   }
 
@@ -782,7 +795,7 @@ export class ManagedBackend {
       }
       throw new BackendError("TIMEOUT");
     } catch (error) {
-      try { child.kill(); } catch {}
+      void this.#terminateProcess(child).catch(() => {});
       this.#childRunning = false;
       this.#child = null;
       throw error;

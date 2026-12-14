@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  canUseFastPathSwitch, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS, previewStandbyCandidate,
+  canUseFastPathSwitch, effectiveWeeklyResetAt, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS,
+  previewStandbyCandidate, WEEKLY_RESET_TIER_TOLERANCE_MS, WEEKLY_WINDOW_MS,
 } from "../server/election.ts";
 import { BackendError, ManagedBackend } from "../server/managed-backend.ts";
 import { QuotaStore, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "../server/quota-store.ts";
@@ -91,9 +92,9 @@ test("triggers switch only at 0%, warns at <= 10%, keeps above 10%", () => {
   assert.equal(exhausted.targetAccountId, "b");
 });
 
-test("prioritizes highest 5h remaining first, then highest weekly remaining among tied 5h, then earlier reset and LRU", () => {
-  // 1) Highest 5h wins even if weekly remaining is lower and reset is later
-  const by5h = electAccount({
+test("prioritizes earlier weekly-reset tier first, then weekly remaining, then 5h remaining, then reset/LRU tie-breaks (v0.7.0)", () => {
+  // 1) A weekly reset >24h earlier wins even against a higher 5h remaining on the later account.
+  const byResetTier = electAccount({
     now: NOW,
     currentAccountId: "cur",
     currentQuota: makeQuota(0, 0.5),
@@ -105,11 +106,12 @@ test("prioritizes highest 5h remaining first, then highest weekly remaining amon
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},
   });
-  assert.equal(by5h.action, "switch");
-  assert.equal(by5h.targetAccountId, "high5h-late-lowwk");
-  assert.equal(by5h.reasonCode, "highest-5h-remaining");
+  assert.equal(byResetTier.action, "switch");
+  assert.equal(byResetTier.targetAccountId, "low5h-early-highwk");
+  assert.equal(byResetTier.reasonCode, "earliest-weekly-reset");
 
-  // 2) Among accounts tied at max 5h (1.0), highest weekly remaining wins even if resets are later
+  // 2) Within the earliest weekly-reset tier (5h/10h apart <= 24h), highest weekly remaining
+  //    wins; the 72h-reset account is outside the tier even with a full 5h window.
   const byWeekly = electAccount({
     now: NOW,
     currentAccountId: "cur",
@@ -124,10 +126,11 @@ test("prioritizes highest 5h remaining first, then highest weekly remaining amon
     lastUsedAt: {},
   });
   assert.equal(byWeekly.action, "switch");
-  assert.equal(byWeekly.targetAccountId, "full5h-late-highwk");
-  assert.equal(byWeekly.reasonCode, "highest-weekly-among-max-5h");
+  assert.equal(byWeekly.targetAccountId, "partial5h-highwk");
+  assert.equal(byWeekly.reasonCode, "highest-weekly-among-earliest-reset");
 
-  // 3) When BOTH 5h and weekly are tied, earlier reset (5h -> weekly) wins; identical null resets fall back to LRU
+  // 3) Weekly resets 24h apart share one tier; with weekly AND 5h tied, the earlier weekly
+  //    reset wins the tie-break (then earlier 5h reset, then LRU).
   const byResetTiebreak = electAccount({
     now: NOW,
     currentAccountId: "cur",
@@ -142,7 +145,7 @@ test("prioritizes highest 5h remaining first, then highest weekly remaining amon
   });
   assert.equal(byResetTiebreak.action, "switch");
   assert.equal(byResetTiebreak.targetAccountId, "tied-early");
-  assert.equal(byResetTiebreak.reasonCode, "highest-5h-and-weekly-tiebreak");
+  assert.equal(byResetTiebreak.reasonCode, "weekly-reset-and-quota-tiebreak");
 
   const byLruTiebreak = electAccount({
     now: NOW,
@@ -158,11 +161,13 @@ test("prioritizes highest 5h remaining first, then highest weekly remaining amon
   });
   assert.equal(byLruTiebreak.action, "switch");
   assert.equal(byLruTiebreak.targetAccountId, "stale-lru");
-  assert.equal(byLruTiebreak.reasonCode, "highest-5h-and-weekly-tiebreak");
+  assert.equal(byLruTiebreak.reasonCode, "weekly-reset-and-quota-tiebreak");
 });
 
-test("handles missing resetAt gracefully without breaking highest-quota selection or tie-breaking", () => {
-  const higherWins = electAccount({
+test("handles missing resetAt gracefully: unstarted full accounts anchor at now+7d and lose to a 24h reset", () => {
+  // The unstarted 100% account anchors at now + 7d; the dated account resets in 24h, which is
+  // >24h earlier, so the reset tier wins even though the unstarted account has more quota.
+  const resetTierWins = electAccount({
     now: NOW,
     currentAccountId: "cur",
     currentQuota: makeQuota(0, 0.5, { rWeekly: null }),
@@ -174,9 +179,9 @@ test("handles missing resetAt gracefully without breaking highest-quota selectio
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},
   });
-  assert.equal(higherWins.action, "switch");
-  assert.equal(higherWins.targetAccountId, "undated");
-  assert.equal(higherWins.reasonCode, "highest-5h-remaining");
+  assert.equal(resetTierWins.action, "switch");
+  assert.equal(resetTierWins.targetAccountId, "dated");
+  assert.equal(resetTierWins.reasonCode, "earliest-weekly-reset");
 
   const datedWinsTie = electAccount({
     now: NOW,
@@ -192,7 +197,7 @@ test("handles missing resetAt gracefully without breaking highest-quota selectio
   });
   assert.equal(datedWinsTie.action, "switch");
   assert.equal(datedWinsTie.targetAccountId, "dated");
-  assert.equal(datedWinsTie.reasonCode, "highest-5h-and-weekly-tiebreak");
+  assert.equal(datedWinsTie.reasonCode, "earliest-weekly-reset");
 });
 
 test("breaks cooldown immediately on confirmed zero while blocking ping-pong back to departed source", () => {
@@ -331,7 +336,7 @@ test("QuotaStore falls back to valid recent cache on transient timeout and rejec
   assert.equal(decision.reasonCode, "no-eligible-account");
 });
 
-test("previewStandbyCandidate returns #1 standby purely from cached quota following 5h -> weekly rule and respects cooldown departed list", () => {
+test("previewStandbyCandidate returns #1 standby purely from cached quota following the weekly-reset -> weekly -> 5h rule and respects cooldown departed list", () => {
   const candidates = [
     standby("departed", makeQuota(1.0, 0.95, { r5h: NOW + 180 * MIN }), "cache"),
     standby("early", makeQuota(0.8, 0.7, { r5h: NOW + 30 * MIN }), "cache"),
@@ -347,7 +352,7 @@ test("previewStandbyCandidate returns #1 standby purely from cached quota follow
     lastUsedAt: {},
   });
   assert.equal(preview?.accountId, "late");
-  assert.equal(preview?.reasonCode, "highest-5h-remaining");
+  assert.equal(preview?.reasonCode, "highest-weekly-among-earliest-reset");
 
   const afterCooldown = previewStandbyCandidate({
     now: NOW + 120_000,
@@ -359,7 +364,7 @@ test("previewStandbyCandidate returns #1 standby purely from cached quota follow
     lastUsedAt: {},
   });
   assert.equal(afterCooldown?.accountId, "departed");
-  assert.equal(afterCooldown?.reasonCode, "highest-weekly-among-max-5h");
+  assert.equal(afterCooldown?.reasonCode, "highest-weekly-among-earliest-reset");
 });
 
 test("QuotaStore limits refresh concurrency to 7 with priority, auto-recovers transient failures in pass 2, and clears stale failures", async () => {
@@ -537,8 +542,10 @@ test("ignores unstarted 100% windows with null resetAt in another required group
   });
   assert.equal(decision.action, "keep");
   assert.equal(switched.action, "switch");
-  assert.equal(switched.reasonCode, "highest-5h-and-weekly-tiebreak");
-  assert.equal(switched.targetAccountId, "early");
+  // Weekly resets 12h vs 24h share one tier; quotas tie, so the earlier WEEKLY reset wins
+  // the v0.7.0 tie-break (before the 5h reset comparison).
+  assert.equal(switched.reasonCode, "weekly-reset-and-quota-tiebreak");
+  assert.equal(switched.targetAccountId, "late");
 
   // Full-group preview (no required models) must behave identically:
   const preview = previewStandbyCandidate({
@@ -553,10 +560,11 @@ test("ignores unstarted 100% windows with null resetAt in another required group
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},
   });
-  assert.equal(preview?.accountId, "early");
-  assert.equal(preview?.reasonCode, "highest-5h-and-weekly-tiebreak");
+  assert.equal(preview?.accountId, "late");
+  assert.equal(preview?.reasonCode, "weekly-reset-and-quota-tiebreak");
 
-  // Higher 5h/weekly candidate wins even with unstarted null-reset secondary group:
+  // v0.7.0: the weekly-reset tier outranks quota — the 24h-reset account beats the 72h-reset
+  // account (>24h gap) even though the latter has more 5h/weekly remaining.
   const higherSecondary = electAccount({
     now: NOW,
     currentAccountId: "cur",
@@ -570,8 +578,8 @@ test("ignores unstarted 100% windows with null resetAt in another required group
     lastUsedAt: {},
   });
   assert.equal(higherSecondary.action, "switch");
-  assert.equal(higherSecondary.targetAccountId, "fuller");
-  assert.equal(higherSecondary.reasonCode, "highest-5h-remaining");
+  assert.equal(higherSecondary.targetAccountId, "lower");
+  assert.equal(higherSecondary.reasonCode, "earliest-weekly-reset");
 
   // Sub-100% window missing resetAt must NOT be treated as unstarted (shortResetAt stays undefined -> sorts behind dated ties):
   const partialMissing = electAccount({
@@ -981,9 +989,10 @@ test("treats 100% and 98% as the same 2% tier (including IEEE 754 subtraction) w
   });
   assert.equal(sameTier.action, "switch");
   assert.equal(sameTier.targetAccountId, "a98");
-  assert.equal(sameTier.reasonCode, "highest-weekly-among-max-5h");
+  assert.equal(sameTier.reasonCode, "highest-weekly-among-earliest-reset");
 
-  // 2.1% gap (1.0 vs 0.979) exceeds the 2% tier -> strict highest 5h wins.
+  // 2.1% 5h gap (1.0 vs 0.979) exceeds the 2% tier, but v0.7.0 ranks WEEKLY first:
+  // the 100%-weekly account wins within the shared weekly-reset tier.
   const outsideTier = electAccount({
     now: NOW,
     currentAccountId: "cur",
@@ -997,8 +1006,8 @@ test("treats 100% and 98% as the same 2% tier (including IEEE 754 subtraction) w
     lastUsedAt: {},
   });
   assert.equal(outsideTier.action, "switch");
-  assert.equal(outsideTier.targetAccountId, "a100");
-  assert.equal(outsideTier.reasonCode, "highest-5h-remaining");
+  assert.equal(outsideTier.targetAccountId, "a979");
+  assert.equal(outsideTier.reasonCode, "highest-weekly-among-earliest-reset");
 });
 
 test("ignores upstream full-quota micro-noise and prefers truly full weekly account across electAccount and previewStandbyCandidate", () => {
@@ -1021,7 +1030,7 @@ test("ignores upstream full-quota micro-noise and prefers truly full weekly acco
   assert.equal(decision.action, "switch");
   assert.equal(decision.targetAccountId, "n04");
   assert.equal(decision.standbyAccountId, "shuyan");
-  assert.equal(decision.reasonCode, "highest-weekly-among-max-5h");
+  assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
 
   const preview = previewStandbyCandidate({
     now: NOW,
@@ -1033,7 +1042,7 @@ test("ignores upstream full-quota micro-noise and prefers truly full weekly acco
     lastUsedAt: {},
   });
   assert.equal(preview?.accountId, "n04");
-  assert.equal(preview?.reasonCode, "highest-weekly-among-max-5h");
+  assert.equal(preview?.reasonCode, "highest-weekly-among-earliest-reset");
 
   // Two noisy dual-full candidates must tiebreak by earlier reset / LRU instead of noise.
   const dualFull = electAccount({
@@ -1049,7 +1058,7 @@ test("ignores upstream full-quota micro-noise and prefers truly full weekly acco
     lastUsedAt: {},
   });
   assert.equal(dualFull.targetAccountId, "full-early");
-  assert.equal(dualFull.reasonCode, "highest-5h-and-weekly-tiebreak");
+  assert.equal(dualFull.reasonCode, "weekly-reset-and-quota-tiebreak");
 });
 
 test("prevents non-transitive chaining across all input permutations when ranking top bands", () => {
@@ -1070,9 +1079,11 @@ test("prevents non-transitive chaining across all input permutations when rankin
       cooldown: { until: 0, departedAccountIds: [] },
       lastUsedAt: {},
     });
-    assert.equal(decision.targetAccountId, "B");
-    assert.equal(decision.standbyAccountId, "A");
-    assert.equal(decision.reasonCode, "highest-weekly-among-max-5h");
+    // v0.7.0: all weekly resets share the 48h tier; C has the highest weekly remaining (0.99),
+    // then B (0.70) outranks A (0.50) for standby — independent of input order.
+    assert.equal(decision.targetAccountId, "C");
+    assert.equal(decision.standbyAccountId, "B");
+    assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
   }
 });
 
@@ -1089,8 +1100,9 @@ test("shrinks tier tolerance below 10% remaining so nearly-exhausted accounts ar
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},
   });
-  assert.equal(low5h.targetAccountId, "a2pct");
-  assert.equal(low5h.reasonCode, "highest-5h-remaining");
+  // v0.7.0: weekly ranks before 5h — the 100%-weekly account wins despite its 0.1% 5h.
+  assert.equal(low5h.targetAccountId, "b01pct");
+  assert.equal(low5h.reasonCode, "highest-weekly-among-earliest-reset");
 
   const lowWeekly = electAccount({
     now: NOW,
@@ -1105,7 +1117,7 @@ test("shrinks tier tolerance below 10% remaining so nearly-exhausted accounts ar
     lastUsedAt: {},
   });
   assert.equal(lowWeekly.targetAccountId, "wk2pct");
-  assert.equal(lowWeekly.reasonCode, "highest-weekly-among-max-5h");
+  assert.equal(lowWeekly.reasonCode, "highest-weekly-among-earliest-reset");
 });
 
 test("computes nextRecoveryAt from the latest exhausted window per candidate and omits blockedUntil if any zero window lacks resetAt", () => {
@@ -1155,4 +1167,197 @@ test("computes nextRecoveryAt from the latest exhausted window per candidate and
   });
   assert.equal(currentMissingWeekly.action, "wait");
   assert.equal(currentMissingWeekly.nextRecoveryAt, NOW + 36 * HOUR);
+});
+
+/* ------------------------- v0.7.0 批注 3 weekly-reset-first coverage ------------------------- */
+
+const DAY = 24 * HOUR;
+
+test("v0.7.0 constants and effectiveWeeklyResetAt anchor rules", () => {
+  assert.equal(WEEKLY_WINDOW_MS, 7 * 24 * 60 * 60_000);
+  assert.equal(WEEKLY_RESET_TIER_TOLERANCE_MS, 24 * 60 * 60_000);
+  // Finite reported reset is authoritative.
+  assert.equal(effectiveWeeklyResetAt({ weeklyResetAt: NOW + 3 * HOUR }, NOW), NOW + 3 * HOUR);
+  // Unstarted full account anchors one full weekly window away.
+  assert.equal(effectiveWeeklyResetAt({ weeklyResetAt: undefined, weeklyRemaining: 1 }, NOW), NOW + WEEKLY_WINDOW_MS);
+  assert.equal(effectiveWeeklyResetAt({ weeklyRemaining: 1 }, NOW), NOW + WEEKLY_WINDOW_MS);
+  // Partial quota without a reset reading has no trustworthy anchor.
+  assert.equal(effectiveWeeklyResetAt({ weeklyRemaining: 0.5 }, NOW), undefined);
+  assert.equal(effectiveWeeklyResetAt({}, NOW), undefined);
+  // Non-finite reported values fall back to the remaining-based rule.
+  assert.equal(effectiveWeeklyResetAt({ weeklyResetAt: Number.NaN, weeklyRemaining: 1 }, NOW), NOW + WEEKLY_WINDOW_MS);
+  assert.equal(effectiveWeeklyResetAt({ weeklyResetAt: Number.POSITIVE_INFINITY, weeklyRemaining: 0.4 }, NOW), undefined);
+});
+
+test("v0.7.0 ①: a weekly reset >24h earlier wins even when its weekly remaining is slightly lower", () => {
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("early-lowwk", makeQuota(0.9, 0.80, { rWeekly: NOW + 10 * HOUR })),
+      standby("late-highwk", makeQuota(0.9, 0.95, { rWeekly: NOW + 60 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "early-lowwk");
+  assert.equal(decision.reasonCode, "earliest-weekly-reset");
+});
+
+test("v0.7.0 ②: weekly resets <=24h apart share one tier and the higher weekly remaining wins", () => {
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("reset-10h-lowwk", makeQuota(0.9, 0.60, { rWeekly: NOW + 10 * HOUR })),
+      standby("reset-12h-highwk", makeQuota(0.9, 0.90, { rWeekly: NOW + 12 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "reset-12h-highwk");
+  assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
+
+  // Exactly 24h apart still shares the tier (boundary inclusive via FLOAT_EPS).
+  const boundary = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("reset-24h-lowwk", makeQuota(0.9, 0.60, { rWeekly: NOW + 24 * HOUR })),
+      standby("reset-48h-highwk", makeQuota(0.9, 0.90, { rWeekly: NOW + 48 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(boundary.targetAccountId, "reset-48h-highwk");
+  assert.equal(boundary.reasonCode, "highest-weekly-among-earliest-reset");
+});
+
+test("v0.7.0 ③: unstarted 100% accounts anchor at now+7d — lose to a 2d reset, beat a ~7d reset with less quota", () => {
+  const losesToTwoDayReset = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("unstarted-full", makeQuota(1, 1, { r5h: null, rWeekly: null })),
+      standby("two-day-reset", makeQuota(0.9, 0.9, { rWeekly: NOW + 2 * DAY })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(losesToTwoDayReset.action, "switch");
+  assert.equal(losesToTwoDayReset.targetAccountId, "two-day-reset");
+  assert.equal(losesToTwoDayReset.reasonCode, "earliest-weekly-reset");
+
+  const beatsSevenDayLowQuota = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("unstarted-full", makeQuota(1, 1, { r5h: null, rWeekly: null })),
+      standby("seven-day-lowwk", makeQuota(0.9, 0.5, { rWeekly: NOW + 7 * DAY })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(beatsSevenDayLowQuota.action, "switch");
+  assert.equal(beatsSevenDayLowQuota.targetAccountId, "unstarted-full");
+  assert.equal(beatsSevenDayLowQuota.reasonCode, "highest-weekly-among-earliest-reset");
+});
+
+test("v0.7.0 ④: with weekly-reset and weekly quota both tied, the higher 5h remaining wins", () => {
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("low5h", makeQuota(0.60, 0.80, { rWeekly: NOW + 24 * HOUR })),
+      standby("high5h", makeQuota(0.90, 0.80, { rWeekly: NOW + 30 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "high5h");
+  assert.equal(decision.reasonCode, "highest-5h-among-max-weekly");
+});
+
+test("v0.7.0 ⑤: previewStandbyCandidate and electAccount agree under the new ordering", () => {
+  const candidates = [
+    standby("early-lowwk", makeQuota(0.9, 0.80, { rWeekly: NOW + 10 * HOUR }), "cache"),
+    standby("late-highwk", makeQuota(0.9, 0.95, { rWeekly: NOW + 60 * HOUR }), "cache"),
+    standby("mid", makeQuota(0.9, 0.85, { rWeekly: NOW + 12 * HOUR }), "cache"),
+  ];
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates,
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  const preview = previewStandbyCandidate({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0.9, 0.9),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates,
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  // early(10h) and mid(12h) share the earliest reset tier; late(60h) is outside it.
+  // Within the tier, mid has the highest weekly remaining.
+  assert.equal(decision.targetAccountId, "mid");
+  assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
+  assert.equal(preview?.accountId, decision.targetAccountId);
+  assert.equal(preview?.reasonCode, decision.reasonCode);
+  assert.equal(preview?.reasonText, "周重置同档，周剩余最多");
+});
+
+test("v0.7.0 ⑥: a pool with no finite weekly reset anchors degrades to quota ranking without breaking", () => {
+  // Partial quotas without reset readings: no effective anchor anywhere -> whole pool stays.
+  const partialPool = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("p-lowwk", makeQuota(0.9, 0.5, { r5h: null, rWeekly: null })),
+      standby("p-highwk", makeQuota(0.8, 0.6, { r5h: null, rWeekly: null })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(partialPool.action, "switch");
+  assert.equal(partialPool.targetAccountId, "p-highwk");
+  assert.equal(partialPool.reasonCode, "highest-weekly-among-earliest-reset");
+
+  // All-unstarted full pool: every anchor is now+7d, quota tie-breaks still work.
+  const fullPool = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("full-a", makeQuota(0.7, 1, { r5h: null, rWeekly: null })),
+      standby("full-b", makeQuota(0.9, 1, { r5h: null, rWeekly: null })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(fullPool.action, "switch");
+  assert.equal(fullPool.targetAccountId, "full-b");
+  assert.equal(fullPool.reasonCode, "highest-5h-among-max-weekly");
 });

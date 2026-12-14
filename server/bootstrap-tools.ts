@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { access, chmod, copyFile, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -6,10 +5,8 @@ import { createServer } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
-import { promisify } from "node:util";
+import { execCommand } from "@getpaseo/plugin/server";
 import { BackendError, managedToolsPaths } from "./managed-backend.ts";
-
-const execFileAsync = promisify(execFile);
 
 export const MANAGED_TOOLS_VERSION = "5.0.4";
 export const MANAGED_TOOLS_MSI_URL =
@@ -126,9 +123,9 @@ async function defaultExtractMsi(msiPath: string, targetDir: string): Promise<vo
   await mkdir(targetDir, { recursive: true });
   const systemRoot = process.env.SystemRoot || "C:\\Windows";
   const msiexec = join(systemRoot, "System32", "msiexec.exe");
-  await execFileAsync(msiexec, ["/a", resolve(msiPath), "/qn", `TARGETDIR=${resolve(targetDir)}`], {
+  // v0.7.0: SDK execCommand keeps windowsHide/timeout semantics and quotes the TARGETDIR argv safely.
+  await execCommand(msiexec, ["/a", resolve(msiPath), "/qn", `TARGETDIR=${resolve(targetDir)}`], {
     cwd: resolve(targetDir),
-    windowsHide: true,
     timeout: 120_000,
   });
 }
@@ -136,7 +133,7 @@ async function defaultExtractMsi(msiPath: string, targetDir: string): Promise<vo
 async function defaultExtractDeb(debPath: string, targetDir: string): Promise<void> {
   await mkdir(targetDir, { recursive: true });
   // `dpkg-deb -x` extracts the package payload without root privileges or installation.
-  await execFileAsync("dpkg-deb", ["-x", resolve(debPath), resolve(targetDir)], {
+  await execCommand("dpkg-deb", ["-x", resolve(debPath), resolve(targetDir)], {
     cwd: resolve(targetDir),
     timeout: 120_000,
   });

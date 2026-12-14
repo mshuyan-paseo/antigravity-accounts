@@ -11,6 +11,10 @@ export const IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H = 0.20;
 export const IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY = 0.05;
 export const FAST_SWITCH_CACHE_MAX_AGE_MS = 5 * 60_000;
 export const QUOTA_TIER_TOLERANCE = 0.02;
+/** Full weekly window length: an unstarted 100% account resets at most one full window away. */
+export const WEEKLY_WINDOW_MS = 7 * 24 * 60 * 60_000;
+/** Weekly-reset tier tolerance: resets within 24h of the earliest count as the same tier. */
+export const WEEKLY_RESET_TIER_TOLERANCE_MS = 24 * 60 * 60_000;
 const LOW_QUOTA_TIER_RATIO = 0.2;
 const MIN_TIER_TOLERANCE = 1e-6;
 const FLOAT_EPS = 1e-9;
@@ -26,54 +30,96 @@ function compareNullableAsc(a?: number, b?: number): number {
   return a - b;
 }
 
+/**
+ * Effective weekly reset anchor for tiering (v0.7.0):
+ * - a finite reported weeklyResetAt is authoritative;
+ * - an unstarted full account (weeklyRemaining >= 100%, no reported reset) cannot reset for
+ *   up to one full weekly window, so it anchors at now + WEEKLY_WINDOW_MS;
+ * - anything else (partial quota without a reset reading) has no trustworthy anchor.
+ */
+export function effectiveWeeklyResetAt(
+  c: Pick<ElectionCandidateAudit, "weeklyResetAt" | "weeklyRemaining">,
+  now: number,
+): number | undefined {
+  if (typeof c.weeklyResetAt === "number" && Number.isFinite(c.weeklyResetAt)) return c.weeklyResetAt;
+  if ((c.weeklyRemaining ?? 0) >= 1 - FLOAT_EPS) return now + WEEKLY_WINDOW_MS;
+  return undefined;
+}
+
+/**
+ * Anchored top-band selection, v0.7.0 priority order (批注 3):
+ * 1) weekly reset time tier — resets "明显比其他号早很多" (> 24h earlier than the pool's
+ *    earliest effective anchor) win first; anchors within 24h share one tier so accounts
+ *    resetting minutes/hours apart never block a full-quota account;
+ * 2) weekly remaining highest within that tier (dynamic 2% tolerance, shrinking below 10%);
+ * 3) 5h remaining highest within the weekly tier (same tolerance);
+ * 4) tie-breaks: earlier weekly reset -> earlier 5h reset -> more weekly remaining ->
+ *    more 5h remaining -> least recently used -> accountId.
+ */
 function pickTopCandidate(
   pool: readonly ElectionCandidateAudit[],
   lastUsedAt: Readonly<Record<string, number>>,
+  now: number,
 ): {
   winner: ElectionCandidateAudit;
-  shortBandCount: number;
+  weeklyResetBandCount: number;
   weeklyBandCount: number;
+  shortBandCount: number;
 } {
-  let maxShort = -Infinity;
+  let earliestWeeklyReset = Infinity;
   for (const c of pool) {
-    const sr = c.shortRemaining ?? 0;
-    if (sr > maxShort) maxShort = sr;
+    const eff = effectiveWeeklyResetAt(c, now);
+    if (eff !== undefined && eff < earliestWeeklyReset) earliestWeeklyReset = eff;
   }
-  const shortTol = tierTolerance(Math.max(0, maxShort));
-  const shortBand = pool.filter((c) => maxShort - (c.shortRemaining ?? 0) <= shortTol + FLOAT_EPS);
+  const weeklyResetBand = Number.isFinite(earliestWeeklyReset)
+    ? pool.filter((c) => {
+        const eff = effectiveWeeklyResetAt(c, now);
+        return eff !== undefined && eff - earliestWeeklyReset <= WEEKLY_RESET_TIER_TOLERANCE_MS + FLOAT_EPS;
+      })
+    : [...pool];
 
   let maxWeekly = -Infinity;
-  for (const c of shortBand) {
+  for (const c of weeklyResetBand) {
     const wr = c.weeklyRemaining ?? 0;
     if (wr > maxWeekly) maxWeekly = wr;
   }
   const weeklyTol = tierTolerance(Math.max(0, maxWeekly));
-  const weeklyBand = shortBand.filter((c) => maxWeekly - (c.weeklyRemaining ?? 0) <= weeklyTol + FLOAT_EPS);
+  const weeklyBand = weeklyResetBand.filter((c) => maxWeekly - (c.weeklyRemaining ?? 0) <= weeklyTol + FLOAT_EPS);
 
-  const tiedOrdered = [...weeklyBand].sort((a, b) => {
-    const sr = compareNullableAsc(a.shortResetAt, b.shortResetAt);
-    if (sr !== 0) return sr;
+  let maxShort = -Infinity;
+  for (const c of weeklyBand) {
+    const sr = c.shortRemaining ?? 0;
+    if (sr > maxShort) maxShort = sr;
+  }
+  const shortTol = tierTolerance(Math.max(0, maxShort));
+  const shortBand = weeklyBand.filter((c) => maxShort - (c.shortRemaining ?? 0) <= shortTol + FLOAT_EPS);
+
+  const tiedOrdered = [...shortBand].sort((a, b) => {
     const wr = compareNullableAsc(a.weeklyResetAt, b.weeklyResetAt);
     if (wr !== 0) return wr;
-    const lu = (lastUsedAt[a.accountId] ?? 0) - (lastUsedAt[b.accountId] ?? 0);
-    if (lu !== 0) return lu;
-    const shortDiff = (b.shortRemaining ?? 0) - (a.shortRemaining ?? 0);
-    if (shortDiff !== 0) return shortDiff;
+    const sr = compareNullableAsc(a.shortResetAt, b.shortResetAt);
+    if (sr !== 0) return sr;
     const weeklyDiff = (b.weeklyRemaining ?? 0) - (a.weeklyRemaining ?? 0);
     if (weeklyDiff !== 0) return weeklyDiff;
+    const shortDiff = (b.shortRemaining ?? 0) - (a.shortRemaining ?? 0);
+    if (shortDiff !== 0) return shortDiff;
+    const lu = (lastUsedAt[a.accountId] ?? 0) - (lastUsedAt[b.accountId] ?? 0);
+    if (lu !== 0) return lu;
     return a.accountId.localeCompare(b.accountId);
   });
 
   return {
     winner: tiedOrdered[0]!,
-    shortBandCount: shortBand.length,
+    weeklyResetBandCount: weeklyResetBand.length,
     weeklyBandCount: weeklyBand.length,
+    shortBandCount: shortBand.length,
   };
 }
 
 function rankEligibleCandidates(
   eligible: readonly ElectionCandidateAudit[],
   lastUsedAt: Readonly<Record<string, number>>,
+  now: number,
 ): {
   ordered: ElectionCandidateAudit[];
   reasonCode: string;
@@ -82,41 +128,51 @@ function rankEligibleCandidates(
 } {
   const remaining = [...eligible];
   const ordered: ElectionCandidateAudit[] = [];
-  let firstShortBandCount = 0;
+  let firstWeeklyResetBandCount = 0;
   let firstWeeklyBandCount = 0;
+  let firstShortBandCount = 0;
 
   while (remaining.length > 0) {
-    const { winner, shortBandCount, weeklyBandCount } = pickTopCandidate(remaining, lastUsedAt);
+    const { winner, weeklyResetBandCount, weeklyBandCount, shortBandCount } = pickTopCandidate(remaining, lastUsedAt, now);
     if (ordered.length === 0) {
-      firstShortBandCount = shortBandCount;
+      firstWeeklyResetBandCount = weeklyResetBandCount;
       firstWeeklyBandCount = weeklyBandCount;
+      firstShortBandCount = shortBandCount;
     }
     ordered.push(winner);
     const idx = remaining.indexOf(winner);
     remaining.splice(idx, 1);
   }
 
-  if (firstShortBandCount === 1) {
+  if (firstWeeklyResetBandCount === 1) {
     return {
       ordered,
-      reasonCode: "highest-5h-remaining",
-      reasonText: "优先选择 5 小时剩余额度最多的可用账号。",
-      previewText: "5h 剩余最多",
+      reasonCode: "earliest-weekly-reset",
+      reasonText: "优先选择周额度重置时间明显更早的可用账号。",
+      previewText: "周重置明显更早",
     };
   }
   if (firstWeeklyBandCount === 1) {
     return {
       ordered,
-      reasonCode: "highest-weekly-among-max-5h",
-      reasonText: "5 小时剩余额度同为最高档，优先选择周剩余额度最多的可用账号。",
-      previewText: "5h 同为最高档，周剩余最多",
+      reasonCode: "highest-weekly-among-earliest-reset",
+      reasonText: "周重置时间同为最早档，优先选择周剩余额度最多的可用账号。",
+      previewText: "周重置同档，周剩余最多",
+    };
+  }
+  if (firstShortBandCount === 1) {
+    return {
+      ordered,
+      reasonCode: "highest-5h-among-max-weekly",
+      reasonText: "周重置与周剩余额度均同为最高档，优先选择 5 小时剩余额度最多的可用账号。",
+      previewText: "周档相同，5h 剩余最多",
     };
   }
   return {
     ordered,
-    reasonCode: "highest-5h-and-weekly-tiebreak",
-    reasonText: "5 小时与周剩余额度均同为最高档，按更早重置与最久未用选出可用账号。",
-    previewText: "5h 与周剩余均同为最高档",
+    reasonCode: "weekly-reset-and-quota-tiebreak",
+    reasonText: "周重置、周剩余与 5 小时剩余均同档，按更早重置与最久未用选出可用账号。",
+    previewText: "周重置与额度均同档",
   };
 }
 
@@ -252,11 +308,13 @@ function summarizeAccount(
 }
 
 /**
- * Pure deterministic quota election (anchored top-band selection):
- * 1) 5h remaining highest (within dynamic 2% tier tolerance, shrinking below 10%) ->
- * 2) weekly remaining highest (same tier tolerance) ->
- * 3) earlier reset (5h -> weekly) ->
- * 4) least recently used.
+ * Pure deterministic quota election (anchored top-band selection, v0.7.0 批注 3 order):
+ * 1) weekly reset time tier — a reset >24h earlier than the pool's earliest effective anchor
+ *    wins outright; unstarted full accounts anchor at now + 7d (see effectiveWeeklyResetAt);
+ * 2) weekly remaining highest within that tier (dynamic 2% tolerance, shrinking below 10%);
+ * 3) 5h remaining highest within the weekly tier (same tolerance);
+ * 4) tie-breaks: earlier weekly reset -> earlier 5h reset -> more weekly/5h remaining ->
+ *    least recently used -> accountId.
  */
 export function electAccount(input: ElectionInput): ElectionDecision {
   const { now, currentAccountId, currentQuota, requiredModelIds, candidates, cooldown, lastUsedAt } = input;
@@ -396,7 +454,7 @@ export function electAccount(input: ElectionInput): ElectionDecision {
       };
     }
 
-    const { ordered } = rankEligibleCandidates(softEligible, lastUsedAt);
+    const { ordered } = rankEligibleCandidates(softEligible, lastUsedAt, now);
     const target = ordered[0]!;
     const standby = ordered.find((a) => a.accountId !== target.accountId && a.accountId !== currentAccountId);
     return {
@@ -431,7 +489,7 @@ export function electAccount(input: ElectionInput): ElectionDecision {
     };
   }
 
-  const { ordered, reasonCode, reasonText } = rankEligibleCandidates(eligible, lastUsedAt);
+  const { ordered, reasonCode, reasonText } = rankEligibleCandidates(eligible, lastUsedAt, now);
 
   const target = ordered[0]!;
   const standby = ordered.find((a) => a.accountId !== target.accountId && a.accountId !== currentAccountId);
@@ -525,6 +583,6 @@ export function previewStandbyCandidate(input: {
   const eligible = audits.filter((a): a is ElectionCandidateAudit & { bottleneckRemaining?: number } => a.eligible);
   if (!eligible.length) return undefined;
 
-  const { ordered, reasonCode, previewText } = rankEligibleCandidates(eligible, lastUsedAt);
+  const { ordered, reasonCode, previewText } = rankEligibleCandidates(eligible, lastUsedAt, now);
   return ordered[0] ? { accountId: ordered[0].accountId, reasonCode, reasonText: previewText } : undefined;
 }

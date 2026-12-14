@@ -1,14 +1,10 @@
-import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, posix, resolve, win32 } from "node:path";
-import { promisify } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
-import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { ensureStableBridgeFile } from "./runtime-paths.ts";
-
-const execFileAsync = promisify(execFile);
 
 export type HostApi = PluginHandlerContext["paseo"];
 export type DaemonHostClient = ReturnType<typeof createHostClient>;
@@ -164,7 +160,8 @@ export async function resolveDefaultNodeExecutable(options?: {
       const systemRoot = env.SystemRoot || "C:\\Windows";
       const whereExe = join(systemRoot, "System32", "where.exe");
       try {
-        const { stdout } = await execFileAsync(whereExe, ["node.exe"], { cwd: systemRoot, env, windowsHide: true, timeout: 4_000 });
+        // v0.7.0: SDK execCommand keeps windowsHide/timeout semantics and adds safe Windows argv quoting.
+        const { stdout } = await execCommand(whereExe, ["node.exe"], { cwd: systemRoot, env, timeout: 4_000 });
         for (const line of stdout.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (trimmed) candidates.push(trimmed);
@@ -201,7 +198,7 @@ export async function resolveDefaultNodeExecutable(options?: {
     candidates.push(...options.whichPaths);
   } else {
     try {
-      const { stdout } = await execFileAsync("which", ["node"], { cwd: posix.sep, env, timeout: 4_000 });
+      const { stdout } = await execCommand("which", ["node"], { cwd: posix.sep, env, timeout: 4_000 });
       for (const line of stdout.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (trimmed) candidates.push(trimmed);

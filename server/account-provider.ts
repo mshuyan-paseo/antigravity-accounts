@@ -18,7 +18,9 @@ import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { formatAgyTokenFile, type AgyTokenFile } from "./agy-token-format.ts";
+import { maskEmails } from "./error-log.ts";
 import type { BackendAccount, BackendQuota } from "./managed-backend.ts";
+import type { NormalizedAccountQuota } from "./quota-store.ts";
 
 export const ACCOUNT_PROVIDER_CONTRACT_VERSION = 1;
 const MAX_FRAME = 64 * 1024;
@@ -43,10 +45,17 @@ export interface AccountProviderBackend {
 export interface AccountProviderOptions {
   dataDir: string;
   backend: AccountProviderBackend;
-  /** Audit sink; defaults to console.warn. Never receives token material. */
+  /** Audit sink; defaults to console.warn. Never receives token material or plaintext emails. */
   log?: (line: string) => void;
   perAccountBudgetMs?: number;
   totalBudgetMs?: number;
+  /**
+   * v0.7.0 single-flight refresh delegate, wired to QuotaStore.fetchAccountQuota by the plugin
+   * entry. When present, refreshQuota joins the store's shared read (in-flight dedup, per-account
+   * read backoff and HostHealth accounting) instead of issuing a raw backend fetch that bypasses
+   * all three. Absent (standalone/test use): the historical direct backend fetch is kept.
+   */
+  refreshQuotaShared?: (accountId: string, timeoutMs: number) => Promise<NormalizedAccountQuota>;
 }
 
 interface ProviderQuotaWindow { window: string; remainingFraction: number; resetTime: string }
@@ -99,6 +108,30 @@ function errorBody(code: AccountProviderErrorCode, message: string) {
   return { error: { code, message } };
 }
 
+/**
+ * Renders a store-normalized quota through the SAME provider window shape as quotaView, so
+ * refreshQuota responses stay byte-compatible whether they came from the shared store read or
+ * the legacy direct backend fetch. Null reset readings serialize as "" (the backend's own
+ * "no reset time" spelling), null remaining as 0.
+ */
+function providerQuotaFromNormalized(quota: NormalizedAccountQuota): ProviderQuota {
+  const windowView = (window: string, reading: { remaining: number | null; resetAt: number | null } | null) =>
+    reading
+      ? [{
+          window,
+          remainingFraction: reading.remaining ?? 0,
+          resetTime: reading.resetAt !== null ? new Date(reading.resetAt).toISOString() : "",
+        }]
+      : [];
+  return {
+    lastUpdated: quota.fetchedAt > 0 ? new Date(quota.fetchedAt).toISOString() : null,
+    groups: quota.groups.map((group) => ({
+      name: group.name,
+      windows: [...windowView("5h", group.w5h), ...windowView("weekly", group.weekly)],
+    })),
+  };
+}
+
 function pidExists(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
@@ -122,6 +155,7 @@ export class AccountProvider {
   readonly transport: "unix" | "pipe";
   readonly #backend: AccountProviderBackend;
   readonly #log: (line: string) => void;
+  readonly #refreshQuotaShared: AccountProviderOptions["refreshQuotaShared"];
   readonly #perAccountBudgetMs: number;
   readonly #totalBudgetMs: number;
   readonly #endpointFile: string;
@@ -133,6 +167,7 @@ export class AccountProvider {
     this.dataDir = options.dataDir;
     this.#backend = options.backend;
     this.#log = options.log ?? ((line) => console.warn(line));
+    this.#refreshQuotaShared = options.refreshQuotaShared;
     this.#perAccountBudgetMs = options.perAccountBudgetMs ?? DEFAULT_PER_ACCOUNT_BUDGET_MS;
     this.#totalBudgetMs = options.totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS;
     const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
@@ -222,8 +257,9 @@ export class AccountProvider {
   }
 
   #audit(op: string, email: string | null, result: string): void {
-    // Never log frames, tokens, or credential material — op / email / result / time only.
-    this.#log(`[antigravity-accounts] account-provider op=${op} email=${email ?? "-"} result=${result} at=${new Date().toISOString()}`);
+    // Never log frames, tokens, or credential material — op / result / time only, and the email
+    // is masked through the repo's shared redaction (v0.7.0: no plaintext email in audit lines).
+    this.#log(`[antigravity-accounts] account-provider op=${op} email=${email ? maskEmails(email) : "-"} result=${result} at=${new Date().toISOString()}`);
   }
 
   #accept(socket: Socket): void {
@@ -314,17 +350,24 @@ export class AccountProvider {
           let quota = account.quota ?? null;
           let stale = false;
           const budget = Math.min(this.#perAccountBudgetMs, deadline - Date.now());
+          let sharedQuota: NormalizedAccountQuota | null = null;
           if (budget <= 0) {
             stale = true;
           } else {
             try {
-              quota = await withTimeout(this.#backend.fetchQuota(id, budget), budget);
+              if (this.#refreshQuotaShared) {
+                // v0.7.0: join the store's single-flight shared read (dedup + read backoff +
+                // HostHealth accounting) instead of a raw backend fetch.
+                sharedQuota = await withTimeout(this.#refreshQuotaShared(id, budget), budget);
+              } else {
+                quota = await withTimeout(this.#backend.fetchQuota(id, budget), budget);
+              }
             } catch {
               stale = true;
             }
           }
           const view = accountView(account, currentAccountId);
-          const quotaViewValue = quotaView(quota);
+          const quotaViewValue = sharedQuota ? providerQuotaFromNormalized(sharedQuota) : quotaView(quota);
           refreshed.push({
             ...view,
             quota: quotaViewValue && stale ? { ...quotaViewValue, stale: true } : quotaViewValue,

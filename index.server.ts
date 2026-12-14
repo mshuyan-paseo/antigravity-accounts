@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   canUseFastPathSwitch, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS,
@@ -159,6 +161,19 @@ function formatElectionSummary(audit: ElectionAuditEntry | undefined, accounts: 
  */
 export function electionLogLine(summary: ElectionSampleSummary, reasonCode: string): string {
   return "[antigravity-accounts] election " + JSON.stringify({ ...summary, reasonCode });
+}
+
+/**
+ * v0.7.0 keep-alive push dedup: stable content signature of a snapshot. Excludes only volatile
+ * bookkeeping — the per-build `revision` counter, `checkedAt` heartbeat timestamps and the
+ * transient `quotaRefresh` progress view (refresh progress still reaches the UI through explicit
+ * notifySubscribers triggers). Every field the UI actually renders (accounts, statuses, quota
+ * windows, resets, titles, errors, automation state, sessions) participates, so any real content
+ * change produces a different signature.
+ */
+const SNAPSHOT_SIGNATURE_VOLATILE_KEYS = new Set(["revision", "checkedAt", "quotaRefresh"]);
+export function snapshotContentSignature(snapshot: Snapshot): string {
+  return JSON.stringify(snapshot, (key, value) => (SNAPSHOT_SIGNATURE_VOLATILE_KEYS.has(key) ? undefined : value));
 }
 
 /**
@@ -352,7 +367,14 @@ export default function contribute(server: PluginServerContext) {
 
   // account-provider v1 (P11): independent read-only endpoint + discovery file for local
   // authenticated callers (e.g. agent-evolver). Auxiliary: its failure never degrades the plugin.
-  const accountProvider = new AccountProvider({ dataDir, backend });
+  // v0.7.0: refreshQuota joins the QuotaStore single-flight shared read (dedup + per-account
+  // read backoff + HostHealth accounting) instead of bypassing it with a raw backend fetch.
+  const accountProvider = new AccountProvider({
+    dataDir,
+    backend,
+    refreshQuotaShared: (accountId, timeoutMs) =>
+      quotaStore.fetchAccountQuota(accountId, timeoutMs, { respectReadBackoff: true }),
+  });
 
   const broker = new RuntimeBroker(dataDir, {
     onChanged: notifySubscribers,
@@ -700,12 +722,39 @@ export default function contribute(server: PluginServerContext) {
   }
 
   /**
+   * v0.7.0 steady-state cache: once a reconcile fully settles (config readable, no pending legacy
+   * cleanup), remember the bridge file and config.json identities (mtime + size). Later ticks only
+   * stat both files; the full read + SHA-256 + config parse + legacy scan runs again only when a
+   * file changed/went missing, at startup, or on an explicit manual operation (force). Failed or
+   * pending reconciles never populate the cache, so their tick retry semantics are unchanged.
+   */
+  let launchReconcileCache: {
+    bridgeMtimeMs: number; bridgeSize: number; configMtimeMs: number; configSize: number;
+  } | null = null;
+
+  /**
    * Keeps launch management coherent: stage the stable bridge, resolve a genuine node executable,
    * clean any legacy config override through the official hot-applying patch, and enable the wrap
    * only for the standard agy ACP launch. Idempotent; retried by the tick until it succeeds.
    */
-  async function reconcileLaunchMode(api?: HostApi): Promise<void> {
+  async function reconcileLaunchMode(api?: HostApi, force = false): Promise<void> {
     try {
+      const configPath = join(paseoClient.home, "config.json");
+      if (!force && launchReconcileCache && wrapBridgePath) {
+        const [bridgeStat, configStat] = await Promise.all([
+          stat(wrapBridgePath).catch(() => null),
+          stat(configPath).catch(() => null),
+        ]);
+        if (
+          bridgeStat && configStat &&
+          bridgeStat.mtimeMs === launchReconcileCache.bridgeMtimeMs &&
+          bridgeStat.size === launchReconcileCache.bridgeSize &&
+          configStat.mtimeMs === launchReconcileCache.configMtimeMs &&
+          configStat.size === launchReconcileCache.configSize
+        ) {
+          return; // steady state: nothing changed, keep the cached wrap decision
+        }
+      }
       wrapBridgePath = await paseoClient.prepareBridge();
       wrapNodeExe ??= await paseoClient.resolveNodeExecutable();
       let command: string[] | null = null;
@@ -727,6 +776,7 @@ export default function contribute(server: PluginServerContext) {
           // The old override still manages sessions; returning wrap now would stack two bridges.
           legacyOverrideActive = true;
           wrapEnabled = false;
+          launchReconcileCache = null; // pending cleanup must keep its tick retry
           if (cleanup.error) console.warn("[antigravity-accounts] legacy launch cleanup pending: " + cleanup.error);
           return;
         }
@@ -743,6 +793,7 @@ export default function contribute(server: PluginServerContext) {
       }
       if (!configReadable) {
         wrapEnabled = false;
+        launchReconcileCache = null; // unreadable config must be retried, never cached as settled
         return;
       }
       const custom = Boolean(command) && !isStandardAgyLaunchCommand(command!, process.platform);
@@ -750,7 +801,19 @@ export default function contribute(server: PluginServerContext) {
       if (!wrapNodeExe) console.warn("[antigravity-accounts] no genuine node executable found; launch wrap disabled.");
       if (custom) console.warn("[antigravity-accounts] custom antigravity command detected; launch wrap disabled to preserve it.");
       lastBridgeFailureAt = -Infinity;
+      // Fully settled: record file identities so steady-state ticks skip read/hash/parse/scan.
+      const [bridgeStat, configStat] = await Promise.all([
+        stat(wrapBridgePath).catch(() => null),
+        stat(configPath).catch(() => null),
+      ]);
+      launchReconcileCache = bridgeStat && configStat
+        ? {
+            bridgeMtimeMs: bridgeStat.mtimeMs, bridgeSize: bridgeStat.size,
+            configMtimeMs: configStat.mtimeMs, configSize: configStat.size,
+          }
+        : null;
     } catch (error) {
+      launchReconcileCache = null;
       const now = Date.now();
       if (now - lastBridgeFailureAt < 5 * 60_000) return;
       lastBridgeFailureAt = now;
@@ -1496,32 +1559,45 @@ export default function contribute(server: PluginServerContext) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pushing = false;
     let queued = false;
-    const pushLoop = async () => {
+    let queuedForce = false;
+    // v0.7.0: the first connection and every explicit trigger() push unconditionally; the
+    // KEEP_ALIVE_PUSH_MS heartbeat only pushes when the snapshot content signature actually
+    // changed, so an idle dashboard no longer receives an identical full snapshot every 15s.
+    let lastSignature: string | null = null;
+    const pushLoop = async (force: boolean) => {
       if (pushing) {
         queued = true;
+        queuedForce = queuedForce || force;
         return;
       }
       pushing = true;
       try {
         do {
           queued = false;
+          const forcePush = force || queuedForce;
+          queuedForce = false;
           if (context.signal.aborted || disposed) return;
-          try { await context.push(await buildSnapshot(false)); } catch { /* disconnected */ }
+          const snapshot = await buildSnapshot(false);
+          const signature = snapshotContentSignature(snapshot);
+          if (forcePush || signature !== lastSignature) {
+            lastSignature = signature;
+            try { await context.push(snapshot); } catch { /* disconnected */ }
+          }
         } while (queued && !context.signal.aborted && !disposed);
       } finally {
         pushing = false;
         if (timer) { clearTimeout(timer); timer = undefined; }
         if (!context.signal.aborted && !disposed) {
-          timer = setTimeout(() => { void pushLoop(); }, KEEP_ALIVE_PUSH_MS);
+          timer = setTimeout(() => { void pushLoop(false); }, KEEP_ALIVE_PUSH_MS);
         }
       }
     };
     const trigger = () => {
       if (timer) { clearTimeout(timer); timer = undefined; }
-      void pushLoop();
+      void pushLoop(true);
     };
     pushSubscribers.add(trigger);
-    void pushLoop();
+    void pushLoop(true);
     context.signal.addEventListener("abort", () => {
       pushSubscribers.delete(trigger);
       if (timer) { clearTimeout(timer); timer = undefined; }
@@ -1590,6 +1666,9 @@ export default function contribute(server: PluginServerContext) {
     if (input.action === "refresh" || input.action === "recheck") {
       if (exclusive || authorization || engine.inFlight) throw new Error("请在当前操作完成后刷新额度。");
       const startedAt = performance.now();
+      // v0.7.0: an explicit manual refresh is one of the sanctioned full re-reconcile points
+      // (startup / config change / bridge anomaly / manual operation).
+      await reconcileLaunchMode(undefined, true).catch(() => undefined);
       await quotaStore.syncAccounts(REFRESH_ACCOUNT_SYNC_TIMEOUT_MS).catch(() => undefined);
       const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
       const task = input.action === "recheck"

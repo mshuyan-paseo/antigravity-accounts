@@ -30,6 +30,14 @@ class CredentialProcessError extends Error {
   }
 }
 
+/**
+ * v0.7.0 SDK-migration boundary (explicitly retained): the SDK `execCommand` does NOT expose the
+ * ChildProcess handle, and this runner's write-replay safety depends on observing `child.pid`
+ * (started vs never-started) plus execFile's `killed`/`code` error fields to classify
+ * start/timeout/exit failures. Rebuilding those semantics on `spawnProcess` would re-implement
+ * execFile's buffering/maxBuffer/timeout contract around credential writes — a regression risk
+ * the dispatch forbids. Short-lived helper invocations therefore keep promisify(execFile).
+ */
 async function runCredentialProcess(
   action: Operation | "compile",
   executable: string,

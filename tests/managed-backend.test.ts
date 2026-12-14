@@ -121,7 +121,13 @@ function createFakeSpawn(options: {
     );
   };
 
-  return { spawnProcess, cleanup };
+  // v0.7.0: fake children are EventEmitters without exitCode/pid semantics; inject a kill-based
+  // terminate so production's SDK terminateProcess (real taskkill) never runs against fake pids.
+  const terminate = async (child: { kill: () => boolean }) => {
+    child.kill();
+  };
+
+  return { spawnProcess, terminate, cleanup };
 }
 
 test("ManagedBackend starts on preferred port when free and keeps gui_config.json intact", async () => {
@@ -137,6 +143,7 @@ test("ManagedBackend starts on preferred port when free and keeps gui_config.jso
   const backend = new ManagedBackend(dir, {
     autoProvision: false,
     spawnProcess: fake.spawnProcess,
+    terminateProcess: fake.terminate,
   });
 
   try {
@@ -183,6 +190,7 @@ test("ManagedBackend falls back to a free port and updates gui_config.json when 
     portWaitAttempts: 2,
     portWaitIntervalMs: 15,
     spawnProcess: fake.spawnProcess,
+    terminateProcess: fake.terminate,
   });
 
   try {
@@ -238,6 +246,7 @@ test("ManagedBackend detects silent non-HTTP TCP listener on preferred port and 
     portWaitAttempts: 2,
     portWaitIntervalMs: 15,
     spawnProcess: fake.spawnProcess,
+    terminateProcess: fake.terminate,
   });
 
   try {
@@ -276,6 +285,7 @@ test("ManagedBackend reuses preferred port if transient reload holder releases w
       return await pickLoopbackPort([preferredPort]);
     },
     spawnProcess: fake.spawnProcess,
+    terminateProcess: fake.terminate,
   });
 
   const releaseTimer = setTimeout(() => {
@@ -391,6 +401,7 @@ test("ManagedBackend starts a Linux-named deployment via injected spawn and keep
     platform: "linux",
     autoProvision: false,
     spawnProcess: fake.spawnProcess,
+    terminateProcess: fake.terminate,
   });
 
   try {
@@ -607,7 +618,7 @@ test("a crashed managed-server child is respawned on the next request (P2-F blin
     children.push(child);
     return child;
   }) as unknown as NonNullable<ConstructorParameters<typeof ManagedBackend>[1]>["spawnProcess"];
-  const backend = new ManagedBackend(dir, { autoProvision: false, spawnProcess });
+  const backend = new ManagedBackend(dir, { autoProvision: false, spawnProcess, terminateProcess: fake.terminate });
   try {
     const first = await backend.listAccounts();
     assert.equal(first[0]?.id, "acct-respawn");

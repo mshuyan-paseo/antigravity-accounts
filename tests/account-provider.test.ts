@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { AccountProvider } from "../server/account-provider.ts";
 import { formatAgyTokenFile } from "../server/agy-token-format.ts";
+import { QuotaStore } from "../server/quota-store.ts";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ID = "11111111-1111-1111-1111-111111111111";
@@ -81,6 +82,7 @@ async function startProvider(t: any, opts: any = {}) {
     dataDir: dir, backend, log: (line) => logs.push(line),
     perAccountBudgetMs: opts.perAccountBudgetMs ?? 8000,
     totalBudgetMs: opts.totalBudgetMs ?? 20000,
+    refreshQuotaShared: opts.refreshQuotaShared,
   });
   await provider.start();
   t.after(async () => { await provider.dispose(); await rm(dir, { recursive: true, force: true }); });
@@ -255,7 +257,7 @@ test("refreshQuota: unknown id NOT_FOUND; success refreshes; timeout keeps old q
   socket.destroy();
 });
 
-test("audit log: op/email/result recorded; fake token markers never appear", async (t) => {
+test("audit log: op/result recorded with masked email; fake token markers and plaintext emails never appear", async (t) => {
   const { provider, accountsDir, logs } = await startProvider(t);
   await writeFile(join(accountsDir, `${ID}.json`), accountFileFixture());
   const socket = await dial(provider.address);
@@ -268,8 +270,61 @@ test("audit log: op/email/result recorded; fake token markers never appear", asy
   assert.ok(!joined.includes(ACCESS), "access token marker must never be logged");
   assert.ok(!joined.includes(REFRESH), "refresh token marker must never be logged");
   assert.ok(!joined.includes(provider.token), "endpoint token must never be logged");
-  assert.match(joined, /op=issueAgyCredential email=user@example\.test result=ok/);
+  // v0.7.0: the audit email is redacted through the shared maskEmails redaction.
+  assert.ok(!joined.includes("user@example.test"), "plaintext email must never reach the audit log");
+  assert.match(joined, /op=issueAgyCredential email=\[email-redacted\] result=ok/);
   assert.match(joined, /op=listAccounts email=- result=ok/);
+});
+
+test("v0.7.0: refreshQuota joins the QuotaStore single-flight shared read and renders the normalized quota", async (t) => {
+  let fetchCalls = 0;
+  const backendQuota = {
+    lastUpdated: 1700000100, subscriptionTier: "PRO", forbidden: false,
+    groups: [{ name: "Gemini Models", buckets: [
+      { id: "b1", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-13T00:00:00Z" },
+      { id: "b2", window: "weekly", remainingFraction: 0.7, resetTime: "2026-12-15T00:00:00Z" },
+    ] }],
+    models: [],
+  };
+  const store = new QuotaStore({
+    async listAccounts() {
+      return [{ id: ID, email: "user@example.test", name: null, disabled: false, quota: null }];
+    },
+    async fetchQuota() {
+      fetchCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      return backendQuota;
+    },
+  }, { sleep: async () => {} });
+  await store.syncAccounts();
+  fetchCalls = 0;
+  const { provider } = await startProvider(t, {
+    refreshQuotaShared: (id: string, ms: number) => store.fetchAccountQuota(id, ms, { retries: 0 }),
+  });
+  // Two concurrent connections refresh the SAME account: the store must dedup them into ONE
+  // underlying backend read (single-flight), and both responses render the normalized quota.
+  const s1 = await dial(provider.address);
+  const r1 = reader(s1);
+  await hello(s1, r1, provider.token);
+  const s2 = await dial(provider.address);
+  const r2 = reader(s2);
+  await hello(s2, r2, provider.token);
+  const [resp1, resp2] = await Promise.all([
+    call(s1, r1, { op: "refreshQuota", ids: [ID] }),
+    call(s2, r2, { op: "refreshQuota", ids: [ID] }),
+  ]);
+  assert.equal(fetchCalls, 1, "concurrent refreshQuota requests must join one shared backend read");
+  for (const resp of [resp1, resp2]) {
+    const acct = resp.accounts.find((a: any) => a.id === ID);
+    assert.equal(acct.quota.stale, undefined);
+    assert.equal(acct.quota.groups[0].windows[0].window, "5h");
+    assert.equal(acct.quota.groups[0].windows[0].remainingFraction, 0.5);
+    assert.equal(acct.quota.groups[0].windows[1].window, "weekly");
+    assert.equal(acct.quota.groups[0].windows[1].remainingFraction, 0.7);
+    assert.ok(!Number.isNaN(Date.parse(acct.quota.lastUpdated)));
+  }
+  s1.destroy();
+  s2.destroy();
 });
 
 test("discovery file: contract fields, permissions, and deletion on dispose", async (t) => {
