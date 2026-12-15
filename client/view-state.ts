@@ -19,9 +19,11 @@ type Versioned = { epoch: string; revision: number };
 
 /**
  * Single authority for phase labels (transaction phases + Paseo session statuses).
- * Session statuses come from the public Paseo agent enum (0.21.3: initializing / idle /
- * running / error / closed); `waiting_permission` is kept as defensive coverage for hosts
- * that surface a permission-wait status. Unknown keys fall back to “待确认”.
+ * Session statuses come from the public Paseo agent enum (initializing / idle / running /
+ * error / closed). v0.7.9: the dead `waiting_permission` label was removed — it never was a
+ * lifecycle status; on the 0.21.4 baseline a pending approval arrives as
+ * `attentionReason === "permission"` (handled by isSessionBusy), never as a status string.
+ * Unknown keys fall back to “待确认”.
  */
 export const phaseLabels: Record<string, string> = {
   idle: "待命", ready: "就绪", waiting: "正在收尾", draining: "正在收尾",
@@ -31,7 +33,7 @@ export const phaseLabels: Record<string, string> = {
   canceled: "已取消", unavailable: "暂不可用",
   running: "运行中", verifying: "核验中", closed: "已关闭", error: "异常",
   incomplete: "待核验", failed: "失败", loaded: "已加载", unmanaged: "未接入", paused: "已暂停",
-  initializing: "初始化中", waiting_permission: "等待权限审批",
+  initializing: "初始化中",
 };
 
 export function phaseLabel(phase: string): string {

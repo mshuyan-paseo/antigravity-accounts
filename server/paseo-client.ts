@@ -1,11 +1,16 @@
 import { constants } from "node:fs";
 import { access, readFile } from "node:fs/promises";
+import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
 import { join, posix, resolve, win32 } from "node:path";
+import { WebSocket as NodeWebSocket } from "ws";
+import { createWebSocketTransportFactory } from "@getpaseo/client/internal/daemon-client-websocket-transport";
 // v0.7.2: the public lean node entry parses protocol envelopes without evaluating the
 // 11.5 MB AOT validator, the full Zod message schemas or the relay E2EE code upfront.
 // Everything this plugin calls lives on DaemonClientCore, so behavior is unchanged.
-import { createLeanHostClient } from "@getpaseo/client/node/lean";
+// v0.7.9 (#13415): createHostTransportFactory is the public per-attempt dialer (TCP loopback,
+// Unix socket and Windows named pipe); DaemonTransport types the deferred attempt wrapper.
+import { createLeanHostClient, createHostTransportFactory, type DaemonTransport } from "@getpaseo/client/node/lean";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { ensureStableBridgeFile } from "./runtime-paths.ts";
 
@@ -359,6 +364,240 @@ export function resolvePaseoHome(env: NodeJS.ProcessEnv = process.env): string {
   return resolve(expanded);
 }
 
+// ---------------------------------------------------------------------------
+// v0.7.9 (#13415): unified local daemon endpoint resolution (owner IPC first).
+// Authority: artifacts/paseo-0214-full-fix-20261215/IPC-CONTRACT.md.
+// ---------------------------------------------------------------------------
+
+/** A validated local IPC endpoint: Windows named pipe or absolute POSIX Unix socket. */
+export interface LocalIpcEndpoint {
+  kind: "pipe" | "unix";
+  /** Normalized OS socket path dialable by net.connect (pipe: `\\.\pipe\<name>`). */
+  socketPath: string;
+}
+
+/**
+ * Strict local-IPC validation (security boundary, never relaxed):
+ * - Windows pipe: `\\.\pipe\<name>` or `pipe://\\.\pipe\<name>`; the name must be a single
+ *   non-empty segment (no `\`/`/`, no `.`/`..` traversal). Remote UNC hosts such as
+ *   `\\other-host\pipe\...` are rejected because only the local `\\.\pipe\` namespace matches.
+ * - Unix socket: absolute POSIX path `/...` or `unix:///...`; `..` segments are rejected.
+ * Control characters, empty values and every other form (relative paths, `~`, drive paths,
+ * TCP/URL forms) return null. TCP loopback validation stays in selectLoopbackDaemonAddress.
+ */
+export function normalizeLocalIpcEndpoint(value: unknown): LocalIpcEndpoint | null {
+  if (typeof value !== "string") return null;
+  let raw = value.trim();
+  if (!raw) return null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return null;
+  }
+  if (raw.startsWith("pipe://")) raw = raw.slice("pipe://".length);
+  else if (raw.startsWith("unix://")) raw = raw.slice("unix://".length);
+  // Local pipe namespace prefix (two backslashes, dot, backslash, "pipe", backslash),
+  // built from char codes so no escape-sequence ambiguity exists in this source file.
+  const bs = String.fromCharCode(92);
+  const pipePrefix = bs + bs + "." + bs + "pipe" + bs;
+  if (raw.toLowerCase().startsWith(pipePrefix)) {
+    const name = raw.slice(pipePrefix.length);
+    if (!name || name === "." || name === "..") return null;
+    if (name.includes("\\") || name.includes("/")) return null;
+    return { kind: "pipe", socketPath: pipePrefix + name };
+  }
+  if (raw.startsWith("/")) {
+    if (raw === "/" || raw.split("/").some((segment) => segment === "..")) return null;
+    return { kind: "unix", socketPath: raw };
+  }
+  return null;
+}
+
+/** The dual-track resolution result consumed by the dialer and the hello-auth boundary. */
+export interface ResolvedLocalDaemonEndpoint {
+  /** Connection string for createLeanHostClient / createHostTransportFactory. */
+  endpoint: string;
+  /** True when dialing the daemon's private owner IPC: hello must NOT carry localCredential. */
+  isOwnerIpc: boolean;
+  /** Normalized OS socket path (IPC endpoints only). */
+  socketPath?: string;
+  /** Validated loopback TCP fallback used once when a stale ownerEndpoint is unreachable. */
+  fallbackListen?: string;
+}
+
+/** JSON file read that never throws: missing, unreadable or malformed files become null. */
+async function readJsonFileSafe(path: string): Promise<Record<string, unknown> | null> {
+  try {
+    const raw = await readFile(path, "utf8");
+    const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * v0.7.9 (#13415): the ONLY place that reads `local-credential`, and only for the non-owner
+ * TCP fallback track. Missing file (ENOENT), empty or unreadable content returns undefined —
+ * never throws — so hello simply omits `auth` on credential-less old daemons.
+ * MIGRATION(#13415): on the next @getpaseo/client, DaemonClientConfig.localCredential becomes
+ * `legacyLocalCredential`; this reader stays unchanged and only the config field name at the
+ * single dial boundary in #connectInternal moves. HostTransportOptions.localCredential must
+ * never be used.
+ */
+export async function readLocalCredentialSafe(home: string): Promise<string | undefined> {
+  try {
+    const token = (await readFile(join(home, "local-credential"), "utf8")).trim();
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Dual-track local endpoint resolution (IPC-CONTRACT section 2):
+ * 1. `<home>/paseo.pid` `ownerEndpoint` when it is a valid local IPC endpoint → owner IPC
+ *    (no local-credential read, no localCredential hello);
+ * 2. otherwise `paseo.pid.listen` → `config.json daemon.listen` → `127.0.0.1:6767`, each
+ *    validated as loopback TCP. Remote addresses are never accepted.
+ * A valid ownerEndpoint also exposes the validated loopback fallback (when present) so a
+ * stale pipe/socket can downgrade once without relaxing the local-only boundary.
+ */
+export async function resolveLocalDaemonEndpoint(home: string): Promise<ResolvedLocalDaemonEndpoint> {
+  const pid = await readJsonFileSafe(join(home, "paseo.pid"));
+  const cfg = (await readJsonFileSafe(join(home, "config.json"))) as LoadedHostConfig | null;
+  const fallbackListen =
+    selectLoopbackDaemonAddress(pid?.listen) ??
+    selectLoopbackDaemonAddress(cfg?.daemon?.listen ?? "127.0.0.1:6767");
+  const owner = normalizeLocalIpcEndpoint(pid?.ownerEndpoint);
+  if (owner) {
+    return {
+      endpoint: owner.socketPath,
+      isOwnerIpc: true,
+      socketPath: owner.socketPath,
+      ...(fallbackListen ? { fallbackListen } : {}),
+    };
+  }
+  if (!fallbackListen) throw new Error("仅允许连接本机 Paseo 守护进程。");
+  return { endpoint: fallbackListen, isOwnerIpc: false };
+}
+
+/**
+ * One connection attempt whose endpoint resolution is async: handlers attach immediately,
+ * the real dial starts after `paseo.pid` was re-read (mirrors the SDK's deferred transport).
+ * `onOutcome` reports open/failure so the owner can arm the stale-endpoint fallback.
+ */
+function createDeferredEndpointTransport(
+  resolution: Promise<ResolvedLocalDaemonEndpoint>,
+  attemptOptions: { url: string; headers?: Record<string, string>; protocols?: string[] },
+  onOutcome: (outcome: { endpoint: ResolvedLocalDaemonEndpoint | null; opened: boolean; errorCode?: string }) => void,
+): DaemonTransport {
+  const opens = new Set<() => void>();
+  const closes = new Set<(event?: unknown) => void>();
+  const errors = new Set<(event?: unknown) => void>();
+  const messages = new Set<(data: unknown, isBinary: boolean) => void>();
+  const cleanups: Array<() => void> = [];
+  let inner: DaemonTransport | null = null;
+  let closed = false;
+  let closeEvent: unknown;
+  const runCleanups = () => {
+    for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+  };
+  const close = (code?: number, reason?: string) => {
+    if (closed) return;
+    closed = true;
+    try {
+      inner?.close(code, reason);
+    } finally {
+      runCleanups();
+      for (const handler of closes) handler(closeEvent);
+    }
+  };
+  void resolution
+    .then((resolved) => {
+      if (closed) return;
+      // Owner IPC dials the upstream 21b2705 shape: fixed ws://localhost/ws URL plus
+      // createConnection: () => net.connect(socketPath). Real named-pipe probing on this
+      // host proved the ws `socketPath` option alone is unstable on Windows (ECONNREFUSED),
+      // while createConnection handshakes reliably on both pipes and Unix sockets.
+      // Loopback TCP keeps the SDK's default host transport factory.
+      const socketPath = resolved.socketPath ?? resolved.endpoint;
+      const transport = resolved.isOwnerIpc
+        ? createWebSocketTransportFactory((_url, options) =>
+            new NodeWebSocket("ws://localhost/ws", options?.protocols, {
+              headers: options?.headers,
+              createConnection: () => netConnect(socketPath),
+              maxPayload: 100 * 1024 * 1024,
+            }))(attemptOptions)
+        : createHostTransportFactory(resolved.endpoint)(attemptOptions);
+      inner = transport;
+      cleanups.push(transport.onOpen(() => {
+        onOutcome({ endpoint: resolved, opened: true });
+        if (!closed) for (const handler of opens) handler();
+      }));
+      cleanups.push(transport.onClose((event) => {
+        closeEvent = event;
+        close();
+      }));
+      cleanups.push(transport.onError((error) => {
+        if (closed) return;
+        // The SDK binds ws handlers via WHATWG addEventListener, which wraps failures in
+        // an ErrorEvent: the raw errno error (with .code ENOENT/ECONNREFUSED) is .error.
+        const raw = (error as { error?: unknown } | null)?.error ?? error;
+        const errorCode = (raw as NodeJS.ErrnoException | null)?.code;
+        onOutcome({
+          endpoint: resolved,
+          opened: false,
+          ...(typeof errorCode === "string" ? { errorCode } : {}),
+        });
+        for (const handler of errors) handler(error);
+        close();
+      }));
+      cleanups.push(transport.onMessage((data, isBinary) => {
+        if (!closed) for (const handler of messages) handler(data, isBinary);
+      }));
+    })
+    .catch((error) => {
+      if (closed) return;
+      onOutcome({ endpoint: null, opened: false });
+      for (const handler of errors) handler(error);
+      close();
+    });
+  return {
+    get supportsDrain() {
+      return inner?.supportsDrain;
+    },
+    get maxFrameBytes() {
+      return inner?.maxFrameBytes;
+    },
+    // Every endpoint this factory accepts is local by construction (IPC or loopback TCP).
+    local: true,
+    send(data) {
+      if (closed || !inner) throw new Error("Host transport is unavailable");
+      return inner.send(data);
+    },
+    close,
+    onOpen(handler) {
+      opens.add(handler);
+      return () => opens.delete(handler);
+    },
+    onClose(handler) {
+      closes.add(handler);
+      return () => closes.delete(handler);
+    },
+    onError(handler) {
+      errors.add(handler);
+      return () => errors.delete(handler);
+    },
+    onMessage(handler) {
+      messages.add(handler);
+      return () => messages.delete(handler);
+    },
+  };
+}
+
 export class PaseoLocalClient {
   readonly home: string;
   readonly dataDir: string;
@@ -371,6 +610,19 @@ export class PaseoLocalClient {
   #connecting: Promise<DaemonHostClient> | null = null;
   #preparingBridge: Promise<string> | null = null;
   #disposed = false;
+  /**
+   * v0.7.9 (#13415): the endpoint resolution of the CURRENT connection attempt. The SDK
+   * resolves hello auth (localCredential) first and then calls transportFactory within the
+   * same attempt, so both share one fresh `paseo.pid` read — hello auth and dial can never
+   * disagree about owner IPC vs TCP fallback.
+   */
+  #attemptEndpoint: Promise<ResolvedLocalDaemonEndpoint> | null = null;
+  /**
+   * The ownerEndpoint value whose last attempt failed with ENOENT/ECONNREFUSED. The next
+   * attempt downgrades once to the validated loopback fallback (IPC-CONTRACT section 2.4);
+   * a successful open or a changed pipe name clears it.
+   */
+  #staleOwnerEndpoint: string | null = null;
 
   constructor(options: {
     platform?: NodeJS.Platform;
@@ -571,22 +823,70 @@ export class PaseoLocalClient {
     }
   }
 
+  /**
+   * v0.7.9 (#13415): re-read `paseo.pid` for EVERY connection attempt (initial connect and
+   * every SDK reconnect backoff). Windows daemons publish a NEW random named pipe on each
+   * restart, so reusing a cached pipe name would reconnect into a dead endpoint forever.
+   * When the previous owner-IPC attempt failed unreachable (ENOENT/ECONNREFUSED) and a
+   * loopback fallback exists, this attempt downgrades to it exactly once.
+   */
+  #resolveAttempt(): Promise<ResolvedLocalDaemonEndpoint> {
+    const pending = (async () => {
+      const resolved = await resolveLocalDaemonEndpoint(this.home);
+      if (
+        resolved.isOwnerIpc &&
+        resolved.fallbackListen &&
+        this.#staleOwnerEndpoint === resolved.socketPath
+      ) {
+        this.#staleOwnerEndpoint = null;
+        return { endpoint: resolved.fallbackListen, isOwnerIpc: false };
+      }
+      return resolved;
+    })();
+    this.#attemptEndpoint = pending;
+    return pending;
+  }
+
   async #connectInternal(): Promise<DaemonHostClient> {
     if (this.#client) {
       await this.#client.close().catch(() => undefined);
       this.#client = null;
     }
-    const cfg = await this.loadConfig();
-    const listen = selectLoopbackDaemonAddress(cfg.daemon?.listen ?? "127.0.0.1:6767");
-    if (!listen) {
-      throw new Error("仅允许连接本机 Paseo 守护进程。");
-    }
-    const client = createLeanHostClient(listen, {
+    const initial = await this.#resolveAttempt();
+    const client = createLeanHostClient(initial.endpoint, {
       clientId: "antigravity-accounts-v2",
       clientType: "cli",
       connectTimeoutMs: 4_000,
       reconnect: { enabled: true, baseDelayMs: 500, maxDelayMs: 5_000 },
-      localCredential: async () => (await readFile(join(this.home, "local-credential"), "utf8")).trim(),
+      // MIGRATION(#13415): single localCredential boundary. On the next @getpaseo/client this
+      // DaemonClientConfig field becomes `legacyLocalCredential`; the owner-IPC track always
+      // resolves undefined so hello never carries a file token to the private owner socket.
+      // HostTransportOptions.localCredential (removed upstream) must never be used.
+      localCredential: async () => {
+        const resolved = await this.#resolveAttempt();
+        if (resolved.isOwnerIpc) return undefined;
+        return readLocalCredentialSafe(this.home);
+      },
+      // Every attempt (including reconnects) dials the freshly resolved endpoint. The SDK
+      // calls localCredential first, so the factory consumes that same attempt resolution.
+      transportFactory: (attemptOptions) => {
+        const pending = this.#attemptEndpoint ?? this.#resolveAttempt();
+        this.#attemptEndpoint = null;
+        return createDeferredEndpointTransport(pending, attemptOptions, (outcome) => {
+          if (outcome.opened) {
+            this.#staleOwnerEndpoint = null;
+            return;
+          }
+          const endpoint = outcome.endpoint;
+          if (
+            endpoint?.isOwnerIpc &&
+            endpoint.fallbackListen &&
+            (outcome.errorCode === "ENOENT" || outcome.errorCode === "ECONNREFUSED")
+          ) {
+            this.#staleOwnerEndpoint = endpoint.socketPath ?? null;
+          }
+        });
+      },
     });
     await client.connect();
     this.#client = client;

@@ -1408,14 +1408,17 @@ test('panel weekly summary excludes samples older than the 90min bound and keeps
 
 test('P2-C: phase labels cover every public Paseo session status and keep the unknown fallback', async () => {
   const { phaseLabel, phaseLabels } = await import('../client/view-state.ts');
-  // Public agent status enum of Paseo 0.21.3 (@getpaseo/protocol AgentSnapshotPayload):
-  // initializing / idle / running / error / closed. waiting_permission is defensive coverage.
-  for (const status of ['initializing', 'idle', 'running', 'error', 'closed', 'waiting_permission']) {
+  // Public agent status enum of Paseo (@getpaseo/protocol AgentSnapshotPayload):
+  // initializing / idle / running / error / closed. v0.7.9: waiting_permission is NOT a
+  // lifecycle status (approvals arrive as attentionReason "permission"); the dead label
+  // was removed and the string must now hit the unknown fallback.
+  for (const status of ['initializing', 'idle', 'running', 'error', 'closed']) {
     assert.ok(Object.hasOwn(phaseLabels, status), `missing label for session status ${status}`);
     assert.notEqual(phaseLabel(status), '待确认', status);
   }
   assert.equal(phaseLabel('initializing'), '初始化中');
-  assert.equal(phaseLabel('waiting_permission'), '等待权限审批');
+  assert.equal(Object.hasOwn(phaseLabels, 'waiting_permission'), false);
+  assert.equal(phaseLabel('waiting_permission'), '待确认');
   assert.equal(phaseLabel('running'), '运行中');
   assert.equal(phaseLabel('some-unknown-phase'), '待确认');
   // Transaction phases keep their labels.
