@@ -235,14 +235,22 @@ test("v0.7.4 G4: new prompt during backoff aborts the continuation and proceeds 
   assert.ok(h.frames.indexOf(outer) < h.frames.indexOf(next), "outer settles before the new turn results");
 });
 
-test("v0.7.4 G4/G5(b): gate block aborts continuation; spool registers only genuine Paseo rejections", async (t) => {
+test("v0.7.5 R1: gate block docks the held turn (no settlement, no inner); transaction-style cancel settles cancelled; spool stays clean", async (t) => {
   const h = await setup(t, { AGY_AUTO_CONTINUE_BACKOFF_MS: "600,600,600" });
   await h.ready();
   h.send({ id: 3, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(3) } });
   await waitFor(() => h.notices().length >= 1);
   h.broker.setGate(true);
+  // 停靠发生在退避定时器到期时（闸门关闭不立即结算）。
+  await waitFor(() => h.stderr.some((l) => l.includes('"event":"dock"')));
+  // 新契约：闸门不结算外层、不发内层；外层仍扣住（busy=true），等事务 interrupt。
+  assert.equal(h.frames.some((f) => f.id === 3 && (f.result || f.error)), false, "outer still held under gate");
+  assert.equal(h.broker.snapshot().some((b) => b.agentId === "agent-1" && b.busy), true);
+  assert.equal(h.chunkTexts().some((text) => text.includes("已继续完成任务。")), false, "no inner prompt under gate");
+  // drain 的 cancelAgent 等价物：Paseo cancel → user-cancel 路径 cancelled 结算。
+  h.send({ method: "session/cancel", params: { sessionId: "native-1" } });
   const res = await h.waitFrame(3, 2_000);
-  assert.equal(res.result?.stopReason, "cancelled", "gate abort settles cancelled");
+  assert.equal(res.result?.stopReason, "cancelled");
   await waitFor(() => !h.broker.snapshot().some((b) => b.busy));
   // 闸门期间真正的 Paseo prompt 仍按 v0.7.3 拒绝并登记。
   h.send({ id: 9, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "真实用户消息" }] } });
@@ -255,6 +263,60 @@ test("v0.7.4 G4/G5(b): gate block aborts continuation; spool registers only genu
   h.broker.setGate(false);
 });
 
+test("v0.7.5 R2: gate block during the inner prompt does not cancel it; drain-style cancel settles cancelled exactly once", async (t) => {
+  const h = await setup(t, { AGY_AUTO_CONTINUE_BACKOFF_MS: "10,10,10", TEST_RUNTIME_INNER_DELAY_MS: "600" });
+  await h.ready();
+  h.send({ id: 3, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(3) } });
+  await waitFor(() => h.stderr.some((l) => l.includes('"event":"inner"')));
+  h.broker.setGate(true);
+  await sleep(200);
+  assert.equal(h.frames.some((f) => f.id === 3 && (f.result || f.error)), false, "inner continues under gate, bridge does not cancel");
+  assert.equal(h.broker.snapshot().some((b) => b.busy), true);
+  h.send({ method: "session/cancel", params: { sessionId: "native-1" } });
+  const res = await h.waitFrame(3, 3_000);
+  assert.equal(res.result?.stopReason, "cancelled");
+  await sleep(150);
+  assert.equal(h.frames.filter((f) => f.id === 3 && (f.result || f.error)).length, 1, "exactly one settlement");
+  assert.equal(h.chunkTexts().some((text) => text.includes("已继续完成任务。")), false);
+  await waitFor(() => !h.broker.snapshot().some((b) => b.busy));
+});
+
+test("v0.7.5 R3: detection while the gate is already closed holds and docks instead of releasing the error turn", async (t) => {
+  const h = await setup(t, { AGY_AUTO_CONTINUE_BACKOFF_MS: "600,600,600" });
+  await h.ready();
+  // prompt 在闸门关闭前送达 agy；其 end_turn 在闸门关闭后到达（延迟结算构造）。
+  h.send({ id: 3, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(3).slice(0, 2), testResultDelayMs: 300 } });
+  await sleep(80);
+  h.broker.setGate(true);
+  await waitFor(() => h.notices().length >= 1);
+  assert.match(h.notices()[0]!, /已停靠/, "dock notice injected");
+  assert.equal(h.frames.some((f) => f.id === 3 && (f.result || f.error)), false, "error turn not released under gate");
+  assert.equal(h.broker.snapshot().some((b) => b.busy), true);
+  assert.ok(h.stderr.some((l) => l.includes('"event":"dock"')));
+  h.send({ method: "session/cancel", params: { sessionId: "native-1" } });
+  const res = await h.waitFrame(3, 2_000);
+  assert.equal(res.result?.stopReason, "cancelled");
+});
+
+test("v0.7.5 R4: gate reopen resumes a docked continuation from where it stopped, with correct counting", async (t) => {
+  const h = await setup(t, { AGY_AUTO_CONTINUE_BACKOFF_MS: "600,600,600" });
+  await h.ready();
+  h.send({ id: 3, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(3) } });
+  await waitFor(() => h.notices().length >= 1);
+  h.broker.setGate(true);
+  await waitFor(() => h.stderr.some((l) => l.includes('"event":"dock"')));
+  await sleep(200);
+  assert.equal(h.frames.some((f) => f.id === 3 && (f.result || f.error)), false);
+  assert.equal(h.stderr.some((l) => l.includes('"event":"inner"')), false, "no inner while docked");
+  h.broker.setGate(false);
+  const res = await h.waitFrame(3, 3_000);
+  assert.equal(res.result?.stopReason, "end_turn", "docked continuation completes after reopen");
+  assert.ok(h.chunkTexts().some((text) => text.includes("已继续完成任务。")));
+  assert.equal(h.notices().filter((n) => /自动续跑 1\/3/.test(n)).length, 2, "backoff notice + dock notice, count stays 1");
+  assert.ok(h.stderr.some((l) => l.includes('"event":"inner"')));
+  assert.equal((await h.spoolFiles()).length, 0);
+});
+
 test("v0.7.4 G4: closing aborts continuation and the bridge survives for the reload handover", async (t) => {
   const h = await setup(t, { AGY_AUTO_CONTINUE_BACKOFF_MS: "600,600,600" });
   await h.ready();
@@ -263,6 +325,8 @@ test("v0.7.4 G4: closing aborts continuation and the bridge survives for the rel
   await h.broker.closeAll(5_000);
   const res = await h.waitFrame(3, 2_000);
   assert.equal(res.result?.stopReason, "cancelled");
+  // v0.7.5：closing 兜底中止输出 warn 级结构化日志 reason=closing-while-held。
+  assert.ok(h.stderr.some((l) => l.includes('"reason":"closing-while-held"')));
   assert.equal(h.bridge.exitCode, null, "bridge holds stdio for intentional reload");
   h.bridge.stdin!.end();
   await waitFor(() => h.bridge.exitCode === 0);

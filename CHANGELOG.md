@@ -1,12 +1,26 @@
 # 更新日志
 
+## v0.7.5
+
+### 契约修复：切号闸门期间的自动续跑统一走事务 interrupt 权威路径（返工 v0.7.4 G4 规格缺陷）
+
+- **缺陷**（错误在 v0.7.4 派单的 G4 规格）：gate(blocked:true) 时 bridge 抢先把被扣住的外层回合按 cancelled 结算，绕过了 v0.7.3 契约中切号续上的唯一登记入口 `#interruptBusySessions`——drain 看到会话已空闲便不中断、不登记 interruptedIds 与 switch resume，切号完成后会话悄无声息停住；检测时 blocked 直接放行错误回合同理。
+- **修复**（往前修，不改写已发布历史）：
+  - 删除 gate 分支的 `abortAllContinuations`。闸门关闭时被扣住的外层回合继续扣住、保留在 parentRequests（busy=true），drain 经 `hasTurnInFlight` 看到在途 → `cancelAgent` → bridge 既有 user-cancel 路径按 cancelled 结算 → 事务登记 interruptedIds 与 switch resume，切号结算后恰好续上一次。
+  - 新增**停靠态（docked）**：退避定时器到期时若 blocked，不发内层 prompt，注入停靠提示并等待；闸门重开（软切提交前放弃/回滚等）自动从停靠处发出内层 prompt 继续原流程。停靠期间 cancel、新 prompt/steer、closing 照常中止。
+  - 检测时若闸门已关闭：不再放行错误回合，同样扣住并停靠（计入次数与熔断），交给事务 interrupt 或闸门重开处理。G2 额度/鉴权/noticeExcluded 互斥优先级不变。
+  - closing 与父断开保留自行中止兜底（正常流程 drain 就绪后才 closing），closing 兜底输出 warn 级结构化日志 `reason=closing-while-held` 便于发现竞态。
+- **前提核实**（停止条件第一条，隔离实测）：被扣住回合在 Paseo 侧 activeTurn 持续存在——同一 turnId 横跨退避+内层+结算共 15.997s 不变（证据 v075-held-activeturn.json），`#interruptBusySessions` 的 `activeTurn` 前提满足。
+- **测试**：新增 R1（进程级停靠+cancel 结算+spool 零误登记；引擎级 interruptedIds 登记+switch resume 恰好一次）、R2（内层在途闸门关闭不被 bridge 取消）、R3（闸门已关时检测扣住停靠不放行）、R4（停靠后闸门重开自动恢复、计数正确）；v0.7.4 原"gate 立即中止"断言按返工单第二节新契约重写（依据契约变更，非放宽）；G1–G6 其余断言全部保持。隔离补测用测试控制通道直接给 bridge 发 gate（真实 agy + 故障 shim）：停靠不结算不发内层、busy=true、重开恢复 end_turn、无幽灵气泡（证据 v075-dock-report.txt）。
+- 门禁：446/446 测试、typecheck、build:check（host=0.21.3）、release-selftest 8/8 全绿。
+
 ## v0.7.4
 
 ### 生成重试耗尽时，回合内透明自动续跑（方案 A，用户可见变化）
 
 - **这是对闭源 agy 组件缺陷的受控缓解，不是根治**：agy（尤其 Orchestrator/Neon 执行子模型）在生成重试耗尽后把 executor 错误当作普通 `agent_message_chunk` 文本输出并以 `stopReason:"end_turn"` 正常结算 `session/prompt`，Paseo 因此认为回合正常结束（question-push 会误推"已完成"），用户手动发"继续"才能恢复。本协议事实已用真实 agy acp 探针实测确认（正常 end_turn 流形态、实时流不回显 user_message_chunk、session/load 逐条回放 user_message_chunk、session/cancel 以 cancelled 结算）。
 - `runtime/agy-bridge.mjs` 复用既有 end_turn 尾文本观测框架（noticeText 累积 + 代码块围栏纪律）新增两行尾特征检测（`⚠ agent executor error: generating and executing: A response attempt was discarded due to a generation error` + `Output retries exhausted after \d+ attempts`）。命中后扣住外层响应，注入轻量提示，退避 3s→8s→15s 后用私有字符串 JSON-RPC id 向同一 sessionId 发内层 `session/prompt("继续"+固定标记)`；内层 update 透传进同一外层回合，内层结果结算外层请求；内层再命中则按护栏继续或放行。
-- 护栏：G1 严格尾文本+围栏外匹配（围栏内引用、"> " 前缀、正文讨论、后续文本一律不触发，有测试）；G2 额度错误/额度 notice/鉴权/用户 cancel（noticeExcluded）/blocked/closing 任一命中不续跑，额度与切号优先级始终更高；G3 单外层回合最多 3 次、每会话 10 分钟滑动窗口超 6 次熔断，耗尽/熔断放行 end_turn 并注入"已停止自动续跑，请手动处理"；G4 退避/内层期间 Paseo cancel、新 prompt/steer、gate(blocked)、closing、父断开任一发生立即让出（内层在途先向 agy 发 session/cancel），外层按 cancelled 结算——与 v0.7.3 兼容：退避期外层请求保留在 parentRequests（busy=true，hasTurnInFlight 视为在途，drain 可中断不卡），内层 prompt 走专用路径不经过闸门拒绝路径（gate-blocked spool 零登记），cancelled 结算不产生"被拒消息"补发；G5 开关默认开启，maxPerTurn/breakerMax 经设置开关行与 set-auto-continue RPC 热更新（broker 控制消息推送，hello 同步），每次续跑输出结构化日志（控制通道转发到插件日志，仅 agentId/native sessionId/次数/退避/结果，无凭据邮箱）。
+- 护栏：G1 严格尾文本+围栏外匹配（围栏内引用、"> " 前缀、正文讨论、后续文本一律不触发，有测试）；G2 额度错误/额度 notice/鉴权/用户 cancel（noticeExcluded）/blocked/closing 任一命中不续跑，额度与切号优先级始终更高；G3 单外层回合最多 3 次、每会话 10 分钟滑动窗口超 6 次熔断，耗尽/熔断放行 end_turn 并注入"已停止自动续跑，请手动处理"；G4 退避/内层期间 Paseo cancel、新 prompt/steer、closing、父断开任一发生立即让出（内层在途先向 agy 发 session/cancel），外层按 cancelled 结算——与 v0.7.3 兼容：退避期外层请求保留在 parentRequests（busy=true，hasTurnInFlight 视为在途，drain 可中断不卡），内层 prompt 走专用路径不经过闸门拒绝路径（gate-blocked spool 零登记），cancelled 结算不产生"被拒消息"补发；**注：原 G4 规格中"gate(blocked) 立即中止"与 v0.7.3 事务 interrupt 唯一登记入口契约冲突，已由 v0.7.5 改为闸门停靠、中断统一走事务路径**；G5 开关默认开启，maxPerTurn/breakerMax 经设置开关行与 set-auto-continue RPC 热更新（broker 控制消息推送，hello 同步），每次续跑输出结构化日志（控制通道转发到插件日志，仅 agentId/native sessionId/次数/退避/结果，无凭据邮箱）。
 - G6 重载回放无幽灵继续：内层 prompt 携带固定标记 `<!-- paseo-agy-auto-continue:v1 -->`，实时流与 session/load 回放中含标记的 user_message_chunk 整条确定性丢弃（不做内容猜测）；用户自发消息不受影响（实测回放后时间线无幽灵气泡、原消息完好）。对照实验证明：无续跑的普通 antigravity 会话重载同样出现宿主固有 `provider_history.diverged`（回放 prompt id 与活体提交 id 不匹配，0.21.4 实测），续跑不加剧该现象。
 - 修复：退避 env 覆盖解析空串时 `Number('')===0` 会把生产默认退避塌缩为 0（真实链路首轮暴露）——先过滤空串，新增回归断言默认"3 秒"。测试 shim 子进程退出后释放 stdin/readline 句柄，避免宿主版本探测挂起。
 - 新增 `tests/agy-fault-injection-shim.mjs`（仅测试用故障注入，透明转发真实 agy acp，前 N 个 end_turn 前追加两行错误文本；绝不进入生产路径）与 `tests/auto-continue.test.ts` 12 个进程级测试（G1–G6、额度并发、配置热更、空串退避回归）；`tests/runtime-fake-acp.mjs` 增标记 prompt/cancel 结算/延迟结算/回放注入能力。

@@ -325,7 +325,8 @@ async function runAcp(resolvedPath) {
   // agent_message_chunk 文本输出并以 stopReason end_turn 正常结算 session/prompt，Paseo
   // 因此认为回合已结束。bridge 检测到精确的两行尾文本特征后扣住外层响应，退避后用私有
   // JSON-RPC id 向同一 sessionId 发内层 session/prompt（"继续"+固定标记）；内层 update
-  // 透传进同一外层回合，内层结果结算外层请求。额度/鉴权/切号闸门优先级始终高于续跑。
+  // 透传进同一外层回合，内层结果结算外层请求。额度/鉴权优先级始终高于续跑；切号闸门
+  // 关闭时续跑停靠（不结算、不发内层），中断与续上统一走事务 interrupt 权威路径（v0.7.5）。
   const AUTO_CONTINUE_MARKER = '<!-- paseo-agy-auto-continue:v1 -->';
   const AUTO_CONTINUE_INNER_TEXT = `继续\n${AUTO_CONTINUE_MARKER}`;
   const GEN_RETRY_LINE1 = /^(?:\u26a0\uFE0F?\s*)?agent executor error: generating and executing: A response attempt was discarded due to a generation error\.?$/i;
@@ -409,8 +410,10 @@ async function runAcp(resolvedPath) {
     publish();
   }
 
-  // G4：任何中断事件都立即让出。退避中直接按 cancelled 结算外层；内层在途时先向 agy
-  // 发 session/cancel，由内层 cancelled 回包结算外层（3 秒兜底防 agy 不回包）。
+  // G4（v0.7.5 契约）：中断事件 = Paseo cancel、新 prompt/steer、closing、父断开；
+  // 闸门关闭不是中断事件（改为停靠，中断权威属于事务 interrupt 路径）。
+  // 退避/停靠中直接按 cancelled 结算外层；内层在途时先向 agy 发 session/cancel，
+  // 由内层 cancelled 回包结算外层（3 秒兜底防 agy 不回包）。
   // 按 cancelled 结算（而非 BLOCKED_MSG）：消息已送达 agy，不是闸门拒绝，v0.7.3 spool
   // 不登记、不补发；Paseo 记 turn_canceled，switch 续跑由 settleTurnOutcome(canceled) 确认。
   function abortContinuation(sid, reason) {
@@ -439,13 +442,34 @@ async function runAcp(resolvedPath) {
     ctx.timer = setTimeout(() => {
       ctx.timer = null;
       if (ctx.settled) return;
-      if (ended || closing || blocked) {
+      if (ended || closing) {
         settleOuter(ctx, { result: { stopReason: 'cancelled' } });
+        return;
+      }
+      // v0.7.5：闸门关闭时不发内层 prompt，进入停靠；中断权威属于事务 interrupt 路径。
+      if (blocked) {
+        enterDocked(ctx);
         return;
       }
       sendInnerPrompt(ctx);
     }, delay);
     ctx.timer.unref?.();
+  }
+
+  // v0.7.5：停靠态——外层继续扣住（busy=true），不发内层；drain 看到在途回合后经
+  // cancelAgent → user-cancel 路径中断并登记 switch resume；闸门重开则从停靠处继续。
+  function enterDocked(ctx) {
+    ctx.phase = 'docked';
+    injectNotice(ctx.sessionId, `\n\n> [自动续跑 ${ctx.count}/${autoContinueConfig.maxPerTurn}] 检测到生成重试耗尽，切号闸门关闭中，已停靠等待事务中断或闸门重开…\n`);
+    autoContinueLog('dock', { sessionId: ctx.sessionId, count: ctx.count, reason: 'gate-blocked' });
+  }
+
+  function resumeDockedContinuations() {
+    for (const ctx of [...continuations.values()]) {
+      if (ctx.phase === 'docked' && !ctx.settled && !ended && !closing) {
+        sendInnerPrompt(ctx);
+      }
+    }
   }
 
   function sendInnerPrompt(ctx) {
@@ -473,8 +497,9 @@ async function runAcp(resolvedPath) {
   function maybeContinueOnEndTurn(req, frame, reqKey) {
     const sid = req.quotaSessionId;
     if (!sid || req.isInner) return false;
-    // G2：额度/鉴权/用户 cancel/闸门/closing 任一命中都不续跑（额度检测已先于本函数执行）。
-    if (!autoContinueConfig.enabled || blocked || closing || ended) return false;
+    // G2：额度/鉴权/用户 cancel/closing 任一命中都不续跑（额度检测已先于本函数执行）。
+    // v0.7.5：blocked 不再放行错误回合——同样扣住并停靠，交给事务 interrupt 或闸门重开。
+    if (!autoContinueConfig.enabled || closing || ended) return false;
     if (req.noticeExcluded || req.noticeOverflow) return false;
     if (isQuotaError(frame) || isQuotaNotice(frame, req)) return false;
     if (!isGenRetryExhausted(req.noticeText)) return false;
@@ -495,7 +520,8 @@ async function runAcp(resolvedPath) {
     // G4(a)：响应分支已把外层请求摘除；扣住期间必须放回，保持 busy=true，
     // 让 hasTurnInFlight/drain 视为在途回合，并让 cancel 的 noticeExcluded 标记可达。
     parentRequests.set(reqKey, req);
-    startBackoff(ctx, sid);
+    if (blocked) enterDocked(ctx);
+    else startBackoff(ctx, sid);
     return true;
   }
 
@@ -528,7 +554,8 @@ async function runAcp(resolvedPath) {
       }
       ctx.count += 1;
       continuationWindow.get(ctx.sessionId).push(Date.now());
-      startBackoff(ctx, ctx.sessionId);
+      if (blocked) enterDocked(ctx);
+      else startBackoff(ctx, ctx.sessionId);
       return;
     }
     autoContinueLog('settle', { sessionId: ctx.sessionId, count: ctx.count, result: stopReason ?? 'unknown' });
@@ -597,8 +624,9 @@ async function runAcp(resolvedPath) {
     if (typeof expiresAt === 'number' && Date.now() >= expiresAt) return;
     closing = true;
     blocked = true;
-    // v0.7.4 G4：closing 立即中止续跑（child stdin 即将结束，直接 cancelled 结算）。
-    abortAllContinuations('closing');
+    // v0.7.5：closing 保留自行中止作为兜底（正常流程 drain 就绪后才 closing，不应还有
+    // 扣住的回合）；万一出现按 cancelled 结算并输出 warn 级结构化日志便于发现竞态。
+    abortAllContinuations('closing-while-held');
     sendControl({ type: 'closing' });
     try { child.stdin.end(); } catch {}
     forceKillTimer = setTimeout(() => {
@@ -659,8 +687,10 @@ async function runAcp(resolvedPath) {
           const msg = JSON.parse(line);
           if (msg.type === 'gate') {
             blocked = msg.blocked === true;
-            // v0.7.4 G4：闸门关闭立即中止续跑让出（切号优先级高于续跑）。
-            if (blocked) abortAllContinuations('gate-blocked');
+            // v0.7.5：闸门关闭不中止续跑——中断权威属于事务 interrupt 路径（drain 看到
+            // busy → cancelAgent → user-cancel 结算并登记 switch resume）。闸门重开时
+            // 从停靠态恢复内层续跑（软切提交前放弃/回滚等场景）。
+            if (!blocked) resumeDockedContinuations();
           } else if (msg.type === 'close') {
             beginClose(msg.expiresAt);
           } else if (msg.type === 'auto-continue-config') {

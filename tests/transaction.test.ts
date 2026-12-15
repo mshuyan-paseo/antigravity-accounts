@@ -2647,3 +2647,29 @@ test("v0.7.3 scenario 3: hard switch still interrupts real in-flight turns (runn
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("v0.7.5 R1 (engine): a held auto-continue turn is interrupted via the transaction path and its switch resume dispatches exactly once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-held-continue-"));
+  try {
+    const h = makeHarness(dir);
+    // Paseo 侧被扣住回合的实测表现：status running + activeTurn 持续存在 + bridge busy
+    //（v0.7.5 隔离实测 activeTurn 横跨退避+内层+结算 15.997s 不变）。
+    h.addAgent("s1", "running", "native-s1", "gemini-4-neon", "t-held");
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, allowInterrupt: true, requiredGroups: ["gemini"] });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.deepEqual(h.cancelCalls, ["s1"], "drain interrupts the held turn via cancelAgent");
+    assert.deepEqual(tx?.interruptedIds, ["s1"], "interruptedIds registered by #interruptBusySessions");
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1, "switch resume dispatches exactly once");
+    assert.equal(h.sentMessages[0]?.agentId, "s1");
+    assert.equal(h.sentMessages[0]?.text, CONTINUATION_PROMPT);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+    assert.equal(h.state.current.pendingResumes.filter((r) => r.origin === "gate-blocked").length, 0, "no gate-blocked entry for an interrupted held turn");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
