@@ -264,7 +264,7 @@ test("v0.7.5 R1: gate block docks the held turn (no settlement, no inner); trans
 });
 
 test("v0.7.5 R2: gate block during the inner prompt does not cancel it; drain-style cancel settles cancelled exactly once", async (t) => {
-  const h = await setup(t, { AGY_AUTO_CONTINUE_BACKOFF_MS: "10,10,10", TEST_RUNTIME_INNER_DELAY_MS: "600" });
+  const h = await setup(t, { AGY_AUTO_CONTINUE_BACKOFF_MS: "10,10,10", TEST_RUNTIME_INNER_DELAY_MS: "1500" });
   await h.ready();
   h.send({ id: 3, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(3) } });
   await waitFor(() => h.stderr.some((l) => l.includes('"event":"inner"')));
@@ -284,11 +284,12 @@ test("v0.7.5 R2: gate block during the inner prompt does not cancel it; drain-st
 test("v0.7.5 R3: detection while the gate is already closed holds and docks instead of releasing the error turn", async (t) => {
   const h = await setup(t, { AGY_AUTO_CONTINUE_BACKOFF_MS: "600,600,600" });
   await h.ready();
-  // prompt 在闸门关闭前送达 agy；其 end_turn 在闸门关闭后到达（延迟结算构造）。
-  h.send({ id: 3, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(3).slice(0, 2), testResultDelayMs: 300 } });
-  await sleep(80);
+  // prompt 在闸门关闭前送达 agy；其 end_turn 在闸门关闭后到达。用 chunk 到达事件同步
+  // 关闸门时机（固定 sleep 在负载下会与延迟结算倒置），延迟结算留足裕量。
+  h.send({ id: 3, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(3).slice(0, 2), testResultDelayMs: 1500 } });
+  await waitFor(() => h.frames.some((f) => f.method === "session/update" && f.params?.update?.sessionUpdate === "agent_message_chunk"));
   h.broker.setGate(true);
-  await waitFor(() => h.notices().length >= 1);
+  await waitFor(() => h.notices().length >= 1, 5_000);
   assert.match(h.notices()[0]!, /已停靠/, "dock notice injected");
   assert.equal(h.frames.some((f) => f.id === 3 && (f.result || f.error)), false, "error turn not released under gate");
   assert.equal(h.broker.snapshot().some((b) => b.busy), true);
