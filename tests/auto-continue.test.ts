@@ -293,7 +293,8 @@ test("v0.7.5 R3: detection while the gate is already closed holds and docks inst
   assert.match(h.notices()[0]!, /已停靠/, "dock notice injected");
   assert.equal(h.frames.some((f) => f.id === 3 && (f.result || f.error)), false, "error turn not released under gate");
   assert.equal(h.broker.snapshot().some((b) => b.busy), true);
-  assert.ok(h.stderr.some((l) => l.includes('"event":"dock"')));
+  // dock 日志与提示背靠背写入，stderr readline 投递可能晚一个 tick，用 waitFor 观测。
+  await waitFor(() => h.stderr.some((l) => l.includes('"event":"dock"')));
   h.send({ method: "session/cancel", params: { sessionId: "native-1" } });
   const res = await h.waitFrame(3, 2_000);
   assert.equal(res.result?.stopReason, "cancelled");
