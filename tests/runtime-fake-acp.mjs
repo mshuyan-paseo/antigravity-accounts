@@ -10,12 +10,69 @@ if (process.env.TEST_RUNTIME_LINGER_AFTER_INPUT === 'true') {
   input.once('close', () => setTimeout(() => {}, 14_000));
 }
 let runningPrompt;
+// v0.7.4 continuation tests: the bridge's inner "继续" carries a fixed marker; respond with a
+// clean end_turn (or, for the first TEST_RUNTIME_INNER_ERROR_ROUNDS marked prompts, with the
+// generation-retry-exhausted tail again to exercise multi-round continuation).
+const AUTO_CONTINUE_MARKER = '<!-- paseo-agy-auto-continue:v1 -->';
+const genErrorTail = (sessionId) => [
+  { method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ agent executor error: generating and executing: A response attempt was discarded due to a generation error\n' } } } },
+  { method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Output retries exhausted after 4 attempts' } } } },
+];
+let markedPromptCount = 0;
+const innerErrorRounds = Number(process.env.TEST_RUNTIME_INNER_ERROR_ROUNDS ?? '0') || 0;
+const innerDelayMs = Number(process.env.TEST_RUNTIME_INNER_DELAY_MS ?? '0') || 0;
+const delayedResults = new Map();
+const cancelPrompt = (id) => {
+  const timer = delayedResults.get(id);
+  if (timer) { clearTimeout(timer); delayedResults.delete(id); }
+  output({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+  if (runningPrompt === id) runningPrompt = undefined;
+};
 input.on('line', (line) => {
   const message = JSON.parse(line);
   if (message.method === 'session/load' || message.method === 'initialize') {
+    // v0.7.4 G6 tests: optional replay frames emitted before the load result.
+    if (Array.isArray(message.params?.testReplayFrames)) {
+      for (const frame of message.params.testReplayFrames) output({ jsonrpc: '2.0', ...frame });
+    }
     output({ jsonrpc: '2.0', id: message.id, result: {} });
   } else if (['session/prompt', 'session/cancel'].includes(message.method) && Array.isArray(message.params?.testFrames)) {
     for (const frame of message.params.testFrames) output({ jsonrpc: '2.0', ...frame });
+    // v0.7.4 G2 tests: optionally settle this prompt with end_turn later (noticeExcluded shaping).
+    const delay = Number(message.params?.testResultDelayMs ?? '0') || 0;
+    if (delay > 0 && message.method === 'session/prompt') {
+      runningPrompt = message.id;
+      const timer = setTimeout(() => {
+        delayedResults.delete(message.id);
+        if (runningPrompt === message.id) runningPrompt = undefined;
+        output({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } });
+      }, delay);
+      timer.unref?.();
+      delayedResults.set(message.id, timer);
+    }
+  } else if (message.method === 'session/cancel' && message.id === undefined) {
+    // v0.7.4 G4 tests: a cancel notification settles the running prompt as cancelled.
+    if (runningPrompt !== undefined) cancelPrompt(runningPrompt);
+  } else if (message.method === 'session/prompt' && JSON.stringify(message.params?.prompt ?? []).includes(AUTO_CONTINUE_MARKER)) {
+    markedPromptCount += 1;
+    const respond = () => {
+      if (runningPrompt !== message.id) return; // cancelled meanwhile
+      if (markedPromptCount <= innerErrorRounds) {
+        for (const frame of genErrorTail(message.params?.sessionId ?? 'preserved-native-id')) output({ jsonrpc: '2.0', ...frame });
+      } else {
+        output({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: message.params?.sessionId ?? 'preserved-native-id', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已继续完成任务。' } } } });
+      }
+      output({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } });
+      runningPrompt = undefined;
+    };
+    if (innerDelayMs > 0) {
+      runningPrompt = message.id;
+      const timer = setTimeout(respond, innerDelayMs);
+      timer.unref?.();
+    } else {
+      runningPrompt = message.id;
+      respond();
+    }
   } else if (message.method === 'session/prompt') {
     runningPrompt = message.id;
     output({ jsonrpc: '2.0', id: 'permission', method: 'session/request_permission', params: {} });

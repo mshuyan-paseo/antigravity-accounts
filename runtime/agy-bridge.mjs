@@ -320,6 +320,221 @@ async function runAcp(resolvedPath) {
     sendControl({ type: 'blocked-prompt', agentId, blockedId: record.blockedId, at: record.at });
   }
 
+  // ===== v0.7.4 方案 A：生成重试耗尽时，在回合内透明自动续跑 =====
+  // 这是对外部闭源组件（agy）缺陷的受控缓解，不是根治：agy 把 executor 错误当作普通
+  // agent_message_chunk 文本输出并以 stopReason end_turn 正常结算 session/prompt，Paseo
+  // 因此认为回合已结束。bridge 检测到精确的两行尾文本特征后扣住外层响应，退避后用私有
+  // JSON-RPC id 向同一 sessionId 发内层 session/prompt（"继续"+固定标记）；内层 update
+  // 透传进同一外层回合，内层结果结算外层请求。额度/鉴权/切号闸门优先级始终高于续跑。
+  const AUTO_CONTINUE_MARKER = '<!-- paseo-agy-auto-continue:v1 -->';
+  const AUTO_CONTINUE_INNER_TEXT = `继续\n${AUTO_CONTINUE_MARKER}`;
+  const GEN_RETRY_LINE1 = /^(?:\u26a0\uFE0F?\s*)?agent executor error: generating and executing: A response attempt was discarded due to a generation error\.?$/i;
+  const GEN_RETRY_LINE2 = /^Output retries exhausted after \d+ attempts\.?$/i;
+  function clampInt(raw, fallback, min, max) {
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+  }
+  const autoContinueConfig = {
+    enabled: readEnvIgnoreCase(process.env, 'AGY_AUTO_CONTINUE_ENABLED') !== 'false',
+    maxPerTurn: clampInt(readEnvIgnoreCase(process.env, 'AGY_AUTO_CONTINUE_MAX_PER_TURN'), 3, 0, 10),
+    breakerMax: clampInt(readEnvIgnoreCase(process.env, 'AGY_AUTO_CONTINUE_BREAKER_MAX'), 6, 1, 100),
+    // 生产默认 3s→8s→15s；env 覆盖仅供进程级测试加速（生产启动包装不设置该变量）。
+    // 注意：空串必须先过滤，Number('') === 0 会把默认退避误置为 0。
+    backoffMs: (() => {
+      const env = (readEnvIgnoreCase(process.env, 'AGY_AUTO_CONTINUE_BACKOFF_MS') ?? '')
+        .split(',').map((s) => s.trim()).filter((s) => s.length > 0)
+        .map((s) => Number(s)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 60_000);
+      return env.length ? env : [3_000, 8_000, 15_000];
+    })(),
+    breakerWindowMs: 600_000,
+  };
+  const continuations = new Map(); // sessionId -> 续跑上下文（每会话至多一个）
+  const continuationWindow = new Map(); // sessionId -> 滑动窗口内的续跑起始时间戳
+  let innerIdSeq = 0;
+
+  function autoContinueLog(event, fields) {
+    // 结构化日志：仅 agentId/native sessionId/次数/退避/结果，不含凭据与邮箱。
+    // provider stderr 不被宿主捕获，同时经控制通道转发给插件服务端写入插件日志。
+    const payload = { agentId, event, ...fields };
+    try {
+      process.stderr.write(`[agy-bridge] auto-continue ${JSON.stringify(payload)}\n`);
+    } catch {}
+    sendControl({ type: 'auto-continue-event', ...payload });
+  }
+
+  // G1：与 isQuotaNotice 相同的代码块围栏纪律。末尾两个非空行（围栏外、原文精确匹配）
+  // 必须依次为 executor 错误行与重试耗尽行；围栏内引用、"> " 前缀、正文中部讨论、
+  // 其后还有任何文本，一律不触发。
+  function isGenRetryExhausted(text) {
+    if (!text) return false;
+    const lines = text.trimEnd().split(/\r?\n/u);
+    let fence = null;
+    for (const line of lines) {
+      const match = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+      if (!match) continue;
+      if (!fence) fence = match[1];
+      else if (match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) fence = null;
+    }
+    if (fence) return false;
+    let last = null;
+    let prev = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i].trim()) continue;
+      if (last === null) { last = lines[i]; continue; }
+      prev = lines[i];
+      break;
+    }
+    return last !== null && prev !== null && GEN_RETRY_LINE2.test(last) && GEN_RETRY_LINE1.test(prev);
+  }
+
+  function injectNotice(sessionId, text) {
+    output({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+  }
+
+  function windowAllows(sid, now) {
+    const arr = (continuationWindow.get(sid) ?? []).filter((t) => now - t < autoContinueConfig.breakerWindowMs);
+    continuationWindow.set(sid, arr);
+    return arr.length < autoContinueConfig.breakerMax;
+  }
+
+  function settleOuter(ctx, frame) {
+    if (ctx.settled) return;
+    ctx.settled = true;
+    if (ctx.timer) { clearTimeout(ctx.timer); ctx.timer = null; }
+    if (ctx.abortTimer) { clearTimeout(ctx.abortTimer); ctx.abortTimer = null; }
+    parentRequests.delete(ctx.outerKey);
+    if (ctx.innerKey) parentRequests.delete(ctx.innerKey);
+    continuations.delete(ctx.sessionId);
+    output({ jsonrpc: '2.0', id: ctx.outerId, ...(frame.error ? { error: frame.error } : { result: frame.result }) });
+    publish();
+  }
+
+  // G4：任何中断事件都立即让出。退避中直接按 cancelled 结算外层；内层在途时先向 agy
+  // 发 session/cancel，由内层 cancelled 回包结算外层（3 秒兜底防 agy 不回包）。
+  // 按 cancelled 结算（而非 BLOCKED_MSG）：消息已送达 agy，不是闸门拒绝，v0.7.3 spool
+  // 不登记、不补发；Paseo 记 turn_canceled，switch 续跑由 settleTurnOutcome(canceled) 确认。
+  function abortContinuation(sid, reason) {
+    const ctx = continuations.get(sid);
+    if (!ctx || ctx.settled) return;
+    autoContinueLog('abort', { sessionId: sid, count: ctx.count, phase: ctx.phase, reason });
+    if (ctx.phase === 'inner' && !ended && !closing) {
+      ctx.aborted = true;
+      writeChild(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } })}\n`);
+      ctx.abortTimer = setTimeout(() => settleOuter(ctx, { result: { stopReason: 'cancelled' } }), 3_000);
+      ctx.abortTimer.unref?.();
+      return;
+    }
+    settleOuter(ctx, { result: { stopReason: 'cancelled' } });
+  }
+
+  function abortAllContinuations(reason) {
+    for (const sid of [...continuations.keys()]) abortContinuation(sid, reason);
+  }
+
+  function startBackoff(ctx, sid) {
+    ctx.phase = 'backoff';
+    const delay = autoContinueConfig.backoffMs[Math.min(ctx.count - 1, autoContinueConfig.backoffMs.length - 1)];
+    injectNotice(sid, `\n\n> [自动续跑 ${ctx.count}/${autoContinueConfig.maxPerTurn}] 检测到生成重试耗尽，${Math.round(delay / 1000)} 秒后自动继续…\n`);
+    autoContinueLog('backoff', { sessionId: sid, count: ctx.count, backoffMs: delay });
+    ctx.timer = setTimeout(() => {
+      ctx.timer = null;
+      if (ctx.settled) return;
+      if (ended || closing || blocked) {
+        settleOuter(ctx, { result: { stopReason: 'cancelled' } });
+        return;
+      }
+      sendInnerPrompt(ctx);
+    }, delay);
+    ctx.timer.unref?.();
+  }
+
+  function sendInnerPrompt(ctx) {
+    const sid = ctx.sessionId;
+    ctx.phase = 'inner';
+    // 私有字符串 id：keyOf 按类型区分，永远不会与 Paseo 的数字 id 冲突。
+    ctx.innerId = `ac:${++innerIdSeq}:${randomUUID()}`;
+    ctx.innerKey = keyOf(ctx.innerId);
+    parentRequests.set(ctx.innerKey, {
+      method: 'session/prompt',
+      sessionId: sid,
+      quotaSessionId: sid,
+      noticeText: '',
+      noticeOverflow: false,
+      noticeExcluded: false,
+      recoveryConfig: undefined,
+      isInner: true,
+    });
+    writeChild(`${JSON.stringify({ jsonrpc: '2.0', id: ctx.innerId, method: 'session/prompt', params: { sessionId: sid, prompt: [{ type: 'text', text: AUTO_CONTINUE_INNER_TEXT }] } })}\n`);
+    autoContinueLog('inner', { sessionId: sid, count: ctx.count });
+    publish();
+  }
+
+  // 外层 end_turn 到达时的续跑判定。返回 true 表示响应被扣住（由续跑状态机负责结算）。
+  function maybeContinueOnEndTurn(req, frame, reqKey) {
+    const sid = req.quotaSessionId;
+    if (!sid || req.isInner) return false;
+    // G2：额度/鉴权/用户 cancel/闸门/closing 任一命中都不续跑（额度检测已先于本函数执行）。
+    if (!autoContinueConfig.enabled || blocked || closing || ended) return false;
+    if (req.noticeExcluded || req.noticeOverflow) return false;
+    if (isQuotaError(frame) || isQuotaNotice(frame, req)) return false;
+    if (!isGenRetryExhausted(req.noticeText)) return false;
+    if (continuations.has(sid)) return false;
+    const now = Date.now();
+    if (!windowAllows(sid, now)) {
+      injectNotice(sid, '\n\n> [自动续跑] 已停止自动续跑（10 分钟内续跑次数超过熔断阈值），请手动处理。\n');
+      autoContinueLog('breaker', { sessionId: sid });
+      return false;
+    }
+    const ctx = {
+      sessionId: sid, outerKey: reqKey, outerId: frame.id,
+      count: 1, phase: 'backoff', timer: null, abortTimer: null,
+      innerKey: null, innerId: null, settled: false, aborted: false,
+    };
+    continuationWindow.get(sid).push(now);
+    continuations.set(sid, ctx);
+    // G4(a)：响应分支已把外层请求摘除；扣住期间必须放回，保持 busy=true，
+    // 让 hasTurnInFlight/drain 视为在途回合，并让 cancel 的 noticeExcluded 标记可达。
+    parentRequests.set(reqKey, req);
+    startBackoff(ctx, sid);
+    return true;
+  }
+
+  function handleInnerResponse(ctx, req, frame) {
+    if (ctx.settled) return;
+    if (ctx.aborted) {
+      settleOuter(ctx, { result: { stopReason: 'cancelled' } });
+      return;
+    }
+    if (frame.error) {
+      // 内层额度/鉴权错误：原样以错误结算外层，额度机制（v0.7.3）接管。
+      autoContinueLog('settle', { sessionId: ctx.sessionId, count: ctx.count, result: 'error' });
+      settleOuter(ctx, frame);
+      return;
+    }
+    const stopReason = frame.result?.stopReason;
+    if (stopReason === 'end_turn' && !req.noticeExcluded && !blocked && !closing &&
+        isGenRetryExhausted(req.noticeText)) {
+      if (ctx.count >= autoContinueConfig.maxPerTurn) {
+        injectNotice(ctx.sessionId, `\n\n> [自动续跑] 已停止自动续跑（已达单回合上限 ${autoContinueConfig.maxPerTurn} 次），请手动处理。\n`);
+        autoContinueLog('stop', { sessionId: ctx.sessionId, count: ctx.count, reason: 'max-per-turn' });
+        settleOuter(ctx, frame);
+        return;
+      }
+      if (!windowAllows(ctx.sessionId, Date.now())) {
+        injectNotice(ctx.sessionId, '\n\n> [自动续跑] 已停止自动续跑（10 分钟内续跑次数超过熔断阈值），请手动处理。\n');
+        autoContinueLog('stop', { sessionId: ctx.sessionId, count: ctx.count, reason: 'breaker' });
+        settleOuter(ctx, frame);
+        return;
+      }
+      ctx.count += 1;
+      continuationWindow.get(ctx.sessionId).push(Date.now());
+      startBackoff(ctx, ctx.sessionId);
+      return;
+    }
+    autoContinueLog('settle', { sessionId: ctx.sessionId, count: ctx.count, result: stopReason ?? 'unknown' });
+    settleOuter(ctx, frame);
+  }
+
   const launchArgs = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--log-file') i++;
@@ -382,6 +597,8 @@ async function runAcp(resolvedPath) {
     if (typeof expiresAt === 'number' && Date.now() >= expiresAt) return;
     closing = true;
     blocked = true;
+    // v0.7.4 G4：closing 立即中止续跑（child stdin 即将结束，直接 cancelled 结算）。
+    abortAllContinuations('closing');
     sendControl({ type: 'closing' });
     try { child.stdin.end(); } catch {}
     forceKillTimer = setTimeout(() => {
@@ -442,8 +659,14 @@ async function runAcp(resolvedPath) {
           const msg = JSON.parse(line);
           if (msg.type === 'gate') {
             blocked = msg.blocked === true;
+            // v0.7.4 G4：闸门关闭立即中止续跑让出（切号优先级高于续跑）。
+            if (blocked) abortAllContinuations('gate-blocked');
           } else if (msg.type === 'close') {
             beginClose(msg.expiresAt);
+          } else if (msg.type === 'auto-continue-config') {
+            if (typeof msg.enabled === 'boolean') autoContinueConfig.enabled = msg.enabled;
+            autoContinueConfig.maxPerTurn = clampInt(msg.maxPerTurn, autoContinueConfig.maxPerTurn, 0, 10);
+            autoContinueConfig.breakerMax = clampInt(msg.breakerMax, autoContinueConfig.breakerMax, 1, 100);
           }
         } catch {
           conn.destroy();
@@ -476,6 +699,8 @@ async function runAcp(resolvedPath) {
     if (parentEnded) return;
     parentEnded = true;
     resolveParentClosed();
+    // v0.7.4 G4：父进程断开时清理续跑（外层传输已不可用，仅清定时器与状态）。
+    abortAllContinuations('parent-disconnected');
     if (!ended) {
       try { child.stdin.end(); } catch {}
     }
@@ -511,6 +736,8 @@ async function runAcp(resolvedPath) {
       for (const req of parentRequests.values()) {
         if (!sid || req.sessionId === sid) req.noticeExcluded = true;
       }
+      // v0.7.4 G4：用户取消立即中止续跑并按 cancelled 结算外层。
+      if (sid) abortContinuation(sid, 'user-cancel');
       if (frame.id === undefined) {
         if (!closing) writeChild(`${line}\n`);
         return;
@@ -536,6 +763,10 @@ async function runAcp(resolvedPath) {
 
     const reqKey = keyOf(frame.id);
     const sessionId = typeof frame.params?.sessionId === 'string' ? frame.params.sessionId : undefined;
+    // v0.7.4 G4：同会话的新 prompt/steer 或会话打开/重载到达时，先中止续跑让出。
+    if (sessionId && (isPrompt || SESSION_OPEN.has(frame.method)) && continuations.has(sessionId)) {
+      abortContinuation(sessionId, isPrompt ? 'new-prompt' : 'session-open');
+    }
     const req = {
       method: frame.method,
       sessionId,
@@ -574,6 +805,14 @@ async function runAcp(resolvedPath) {
       } else if (frame.method === 'session/update') {
         const sid = frame.params?.sessionId;
         const update = frame.params?.update;
+        // v0.7.4 G6：bridge 自己的内层"继续"带固定标记；实时回显与 session/load 回放
+        // 中凡含该标记的 user_message_chunk 整条丢弃，避免幽灵气泡与历史 diverged。
+        // 用户自发消息不含标记，不受影响（确定性识别，不做内容猜测）。
+        if (update?.sessionUpdate === 'user_message_chunk' &&
+            typeof update.content?.text === 'string' &&
+            update.content.text.includes(AUTO_CONTINUE_MARKER)) {
+          return;
+        }
         if (typeof sid === 'string' && isObj(update)) {
           if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
             const tid = update.toolCallId;
@@ -622,6 +861,20 @@ async function runAcp(resolvedPath) {
       else if (isQuotaNotice(frame, req)) emitQuotaStop(req.quotaSessionId, 'notice');
     }
 
+    // v0.7.4：内层续跑响应由续跑状态机结算外层；外层 end_turn 命中特征时扣住响应。
+    if (req?.isInner) {
+      const ctx = continuations.get(req.sessionId);
+      if (ctx && ctx.innerKey === reqKey) handleInnerResponse(ctx, req, frame);
+      // ctx 已结算（中止兜底先到）时丢弃迟到的内层响应：私有 id 从未暴露给 Paseo。
+      publish();
+      return;
+    }
+    if (req?.method === 'session/prompt' && !frame.error && frame.result?.stopReason === 'end_turn' &&
+        maybeContinueOnEndTurn(req, frame, reqKey)) {
+      publish();
+      return;
+    }
+
     let outLine = line;
     if (req && RECOVERY_METHODS.has(req.method) && req.recoveryConfig && !frame.error && isObj(frame.result)) {
       const cfg = frame.result.configOptions;
@@ -653,6 +906,8 @@ async function runAcp(resolvedPath) {
   clearInterval(pollTimer);
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (forceKillTimer) clearTimeout(forceKillTimer);
+  // v0.7.4 G4：子进程退出时清理续跑定时器并按 cancelled 结算仍挂起的外层。
+  abortAllContinuations('child-exited');
   for (let i = 0; i < 3; i++) {
     try { await unlink(logPath); break; } catch { if (i < 2) await delay(50); }
   }

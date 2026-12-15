@@ -404,6 +404,11 @@ export default function contribute(server: PluginServerContext) {
       notifySubscribers();
       wakeTick();
     },
+    onAutoContinueEvent: (event) => {
+      // v0.7.4 G5：provider stderr 不被宿主捕获，续跑可观测性经控制通道落到插件日志。
+      // 字段仅 agentId/native sessionId/次数/退避/结果/原因，不含凭据与邮箱。
+      console.warn("[antigravity-accounts] auto-continue " + JSON.stringify(event));
+    },
     onPokeQuotaCheck: (event) => {
       if (disposed || !launchManaged()) return;
       const now = Date.now();
@@ -866,6 +871,8 @@ export default function contribute(server: PluginServerContext) {
         console.warn("[antigravity-accounts] account-provider start failed: " + (error instanceof Error ? error.message : String(error)));
       });
       await engine.initialize();
+      // v0.7.4 G5：把持久化的自动续跑配置同步给已连接/将重连的桥接层。
+      broker.setAutoContinueConfig(stateStore.current.autoContinue);
       await reconcileLaunchMode();
     } catch (error) {
       hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
@@ -1514,6 +1521,7 @@ export default function contribute(server: PluginServerContext) {
       skipRecoveryAllowed: Boolean(tx?.phase === "recovery" && !engine.inFlight && sameEmail(activeEmail, tx.targetEmail) && !tx.excludedAccountIds?.includes(tx.accountId)),
       operationId: authorization?.id ?? tx?.id ?? null,
       quotaMonitor: activeMonitor,
+      autoContinue: state.autoContinue,
       quotaAutomation: {
         enabled: autoEnabled,
         status: autoStatus,
@@ -1729,6 +1737,18 @@ export default function contribute(server: PluginServerContext) {
       if (!input.enabled) clearDecision(true);
       notifySubscribers();
       if (input.enabled) wakeTick();
+      return { snapshot: await buildSnapshot(false) };
+    }
+
+    if (input.action === "set-auto-continue") {
+      // v0.7.4 G5：开关与阈值热更新（无需重启会话）；数值越界由契约 zod 校验拒绝。
+      await stateStore.update((draft) => {
+        if (typeof input.enabled === "boolean") draft.autoContinue.enabled = input.enabled;
+        if (typeof input.maxPerTurn === "number") draft.autoContinue.maxPerTurn = input.maxPerTurn;
+        if (typeof input.breakerMax === "number") draft.autoContinue.breakerMax = input.breakerMax;
+      });
+      broker.setAutoContinueConfig(stateStore.current.autoContinue);
+      notifySubscribers();
       return { snapshot: await buildSnapshot(false) };
     }
 

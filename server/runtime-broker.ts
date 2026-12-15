@@ -35,6 +35,18 @@ export interface BlockedPromptEvent {
   at: number;
 }
 
+/** v0.7.4 G5: structured auto-continue observability event forwarded from the bridge. */
+export interface AutoContinueEvent {
+  agentId: string | null;
+  event: string;
+  sessionId?: string;
+  count?: number;
+  backoffMs?: number;
+  phase?: string;
+  reason?: string;
+  result?: string;
+}
+
 interface ConnectionState extends BridgeSnapshot {
   socket: Socket;
   authenticated: boolean;
@@ -83,9 +95,11 @@ export class RuntimeBroker {
   readonly #onQuotaStop?: (event: BridgeQuotaStop) => void;
   readonly #onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
   readonly #onBlockedPrompt?: (event: BlockedPromptEvent) => void;
+  readonly #onAutoContinueEvent?: (event: AutoContinueEvent) => void;
   #server: Server | null = null;
   #blocked = false;
   readonly #allowedAgentIds = new Set<string>();
+  #autoContinueConfig: { enabled: boolean; maxPerTurn: number; breakerMax: number } | null = null;
   #disposed = false;
 
   constructor(
@@ -95,6 +109,7 @@ export class RuntimeBroker {
       onQuotaStop?: (event: BridgeQuotaStop) => void;
       onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
       onBlockedPrompt?: (event: BlockedPromptEvent) => void;
+      onAutoContinueEvent?: (event: AutoContinueEvent) => void;
     } = {},
   ) {
     this.dataDir = dataDir;
@@ -102,6 +117,7 @@ export class RuntimeBroker {
     this.#onQuotaStop = options.onQuotaStop;
     this.#onPokeQuotaCheck = options.onPokeQuotaCheck;
     this.#onBlockedPrompt = options.onBlockedPrompt;
+    this.#onAutoContinueEvent = options.onAutoContinueEvent;
     const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
     this.address = process.platform === "win32"
       ? `\\\\.\\pipe\\paseo-agy-${suffix}`
@@ -192,6 +208,19 @@ export class RuntimeBroker {
 
   isBlocked(): boolean {
     return this.#blocked;
+  }
+
+  /**
+   * v0.7.4 G5: hot-push the auto-continue configuration to every connected bridge; bridges
+   * also receive it right after hello, so a reconnecting bridge never runs stale settings.
+   */
+  setAutoContinueConfig(config: { enabled: boolean; maxPerTurn: number; breakerMax: number }): void {
+    this.#autoContinueConfig = { ...config };
+    for (const entry of this.#connections.values()) {
+      if (entry.authenticated && !entry.exited) {
+        writeJson(entry.socket, { type: "auto-continue-config", ...this.#autoContinueConfig });
+      }
+    }
   }
 
   isAgentBlocked(agentId: string): boolean {
@@ -358,6 +387,9 @@ export class RuntimeBroker {
       };
       this.#connections.set(socket, state);
       writeJson(socket, { type: "gate", blocked: this.#isConnectionBlocked(state) });
+      if (this.#autoContinueConfig) {
+        writeJson(socket, { type: "auto-continue-config", ...this.#autoContinueConfig });
+      }
       this.#onChanged?.();
       return;
     }
@@ -401,6 +433,21 @@ export class RuntimeBroker {
             agentId: existing.agentId,
             blockedId: msg.blockedId,
             at: typeof msg.at === "number" && Number.isFinite(msg.at) ? msg.at : Date.now(),
+          });
+        }
+        return;
+      }
+      case "auto-continue-event": {
+        if (typeof msg.event === "string" && msg.event.length <= 32) {
+          this.#onAutoContinueEvent?.({
+            agentId: existing.agentId,
+            event: msg.event,
+            ...(typeof msg.sessionId === "string" && msg.sessionId.length <= 128 ? { sessionId: msg.sessionId } : {}),
+            ...(typeof msg.count === "number" && Number.isFinite(msg.count) ? { count: msg.count } : {}),
+            ...(typeof msg.backoffMs === "number" && Number.isFinite(msg.backoffMs) ? { backoffMs: msg.backoffMs } : {}),
+            ...(typeof msg.phase === "string" && msg.phase.length <= 16 ? { phase: msg.phase } : {}),
+            ...(typeof msg.reason === "string" && msg.reason.length <= 64 ? { reason: msg.reason } : {}),
+            ...(typeof msg.result === "string" && msg.result.length <= 32 ? { result: msg.result } : {}),
           });
         }
         return;

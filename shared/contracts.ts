@@ -115,6 +115,12 @@ export const snapshotSchema = z.object({
   })),
   operationId: z.string().nullable(),
   ready: z.boolean(),
+  /** v0.7.4 G5：生成重试耗尽自动续跑配置（默认开启；数值配置经 set-auto-continue 调整）。 */
+  autoContinue: z.object({
+    enabled: z.boolean(),
+    maxPerTurn: z.number().int(),
+    breakerMax: z.number().int(),
+  }).optional(),
   switchAllowed: z.boolean().optional(),
   cancelAllowed: z.boolean().optional(),
   skipRecoveryAllowed: z.boolean().optional(),
@@ -130,7 +136,7 @@ const operationSchema = z.object({
   action: z.enum([
     "refresh", "recheck", "switch", "cancel", "retry", "authorize",
     "submit-authorization", "complete-authorization", "cancel-authorization",
-    "remove", "set-auto-switch", "retry-resume", "skip-recovery",
+    "remove", "set-auto-switch", "set-auto-continue", "retry-resume", "skip-recovery",
     "reload-session",
   ]),
   accountId: z.string().min(1).max(160).optional(),
@@ -139,6 +145,10 @@ const operationSchema = z.object({
   code: z.string().min(1).max(4096).optional(),
   authorizationClaim: z.string().min(1).max(160).optional(),
   enabled: z.boolean().optional(),
+  /** v0.7.4 set-auto-continue：单外层回合续跑上限（0–10）。 */
+  maxPerTurn: z.number().int().min(0).max(10).optional(),
+  /** v0.7.4 set-auto-continue：每会话 10 分钟滑动窗口熔断阈值（1–100）。 */
+  breakerMax: z.number().int().min(1).max(100).optional(),
 });
 
 export type Account = z.infer<typeof accountSchema>;

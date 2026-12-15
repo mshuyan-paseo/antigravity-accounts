@@ -171,6 +171,8 @@ function HostAccounts({ theme, host, layout, navigation }: PluginSurfaceProps) {
       }
       if (input.action === "set-auto-switch") {
         toast.show(input.enabled ? "已开启自动切号" : "已关闭自动切号", { variant: "info" });
+      } else if (input.action === "set-auto-continue") {
+        toast.show(input.enabled ? "已开启生成错误自动续跑" : "已关闭生成错误自动续跑", { variant: "info" });
       } else if (input.action === "cancel") {
         toast.show("已请求取消切换", { variant: "info" });
       } else if (input.action === "retry-resume") {
@@ -598,6 +600,10 @@ function HostAccounts({ theme, host, layout, navigation }: PluginSurfaceProps) {
                       if (quotaAutomation.enabled) void run({ action: "set-auto-switch", enabled: false });
                       else setConfirmation({ action: "enable-auto-switch" });
                     }}
+                    autoContinue={snapshot.autoContinue}
+                    onToggleAutoContinue={() => {
+                      void run({ action: "set-auto-continue", enabled: !(snapshot.autoContinue?.enabled ?? true) });
+                    }}
                     onAuthorize={() => { if (activeAccount) void run({ action: "authorize", accountId: activeAccount.id }); }}
                     onRecheck={() => { if (activeAccount && !quotaRefresh.refreshing) void run({ action: "recheck", accountId: activeAccount.id }); }}
                     recheckDisabled={quotaRefresh.refreshing}
@@ -794,7 +800,7 @@ function AccountHealthNotice({
 
 function ActiveHeroCard({
   styles, theme, now, activeEmail, activeAccount, monitor, automation, activeRefresh,
-  canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onToggleAuto, onAuthorize, onRecheck, recheckDisabled, onSwitch,
+  canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onToggleAuto, autoContinue, onToggleAutoContinue, onAuthorize, onRecheck, recheckDisabled, onSwitch,
 }: {
   styles: Styles;
   theme: Theme;
@@ -809,6 +815,8 @@ function ActiveHeroCard({
   hasVerifiedDrift: boolean;
   onCopyEmail(email: string): void;
   onToggleAuto(): void;
+  autoContinue?: { enabled: boolean; maxPerTurn: number; breakerMax: number };
+  onToggleAutoContinue(): void;
   onAuthorize(): void;
   onRecheck(): void;
   recheckDisabled: boolean;
@@ -1007,6 +1015,32 @@ function ActiveHeroCard({
               </Text>
             </Pressable>
           </View>
+          {autoContinue && (
+            <View style={styles.autoRow}>
+              <View style={styles.autoInfo}>
+                <View style={styles.cardTitleGroup}>
+                  <View style={[styles.dot, { backgroundColor: autoContinue.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted }]} />
+                  <Text style={styles.autoTitle}>生成错误自动续跑</Text>
+                </View>
+                <Text style={styles.muted} numberOfLines={2}>
+                  {autoContinue.enabled
+                    ? `生成重试耗尽时在回合内自动继续（每回合最多 ${autoContinue.maxPerTurn} 次，10 分钟超 ${autoContinue.breakerMax} 次熔断）`
+                    : "开启后生成重试耗尽将自动继续，无需手动发“继续”"}
+                </Text>
+              </View>
+              <Pressable
+                onPress={onToggleAutoContinue}
+                style={({ pressed }) => [
+                  styles.autoSwitchBtn,
+                  autoContinue.enabled ? styles.autoSwitchBtnOn : styles.autoSwitchBtnOff,
+                  pressed && styles.pressed,
+                ]}>
+                <Text style={autoContinue.enabled ? styles.autoSwitchTextOn : styles.autoSwitchTextOff}>
+                  {autoContinue.enabled ? "已开启" : "已关闭"}
+                </Text>
+              </Pressable>
+            </View>
+          )}
         </View>
       )}
     </View>

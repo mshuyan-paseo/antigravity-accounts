@@ -111,6 +111,15 @@ export type ElectionAuditEntry = z.infer<typeof electionAuditSchema>;
 export const pluginStateSchema = z.object({
   version: z.literal(2),
   autoSwitchEnabled: z.boolean(),
+  /**
+   * v0.7.4 方案 A：生成重试耗尽自动续跑配置。默认开启；maxPerTurn 为单外层回合上限，
+   * breakerMax 为每会话 10 分钟滑动窗口熔断阈值。旧 state 缺省该字段时按默认值解析。
+   */
+  autoContinue: z.object({
+    enabled: z.boolean(),
+    maxPerTurn: z.number().int().min(0).max(10),
+    breakerMax: z.number().int().min(1).max(100),
+  }).default({ enabled: true, maxPerTurn: 3, breakerMax: 6 }),
   cooldown: z.object({
     until: z.number().nonnegative(),
     departedAccountIds: z.array(z.string()),
@@ -128,6 +137,7 @@ export function emptyState(): PluginState {
   return {
     version: 2,
     autoSwitchEnabled: false,
+    autoContinue: { enabled: true, maxPerTurn: 3, breakerMax: 6 },
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},
     pendingResumes: [],
