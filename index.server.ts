@@ -409,6 +409,12 @@ export default function contribute(server: PluginServerContext) {
       // 字段仅 agentId/native sessionId/次数/退避/结果/原因，不含凭据与邮箱。
       console.warn("[antigravity-accounts] auto-continue " + JSON.stringify(event));
     },
+    onOpenRetryEvent: (event) => {
+      // A4：初始 open 降级重试的可观测性经控制通道落到插件日志。
+      // 字段仅 agentId/event/method/attempt/maxAttempts/backoffMs/elapsedMs/retryable/reason，
+      // reason 已由桥接层严格脱敏，不含凭据与邮箱。
+      console.warn("[antigravity-accounts] open-retry " + JSON.stringify(event));
+    },
     onPokeQuotaCheck: (event) => {
       if (disposed || !launchManaged()) return;
       const now = Date.now();

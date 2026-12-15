@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants as fsConstants, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, open, readFile, unlink } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, stat, unlink } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -202,6 +202,14 @@ function validConfigOptions(options) {
   return models === 1 && JSON.stringify(options).length <= 256 * 1024 ? options : undefined;
 }
 
+// A1: a session open/load response is only healthy when it exposes a non-empty model select.
+// agy caches transient loadCodeAssist failures and answers with configOptions: [mode] only.
+function hasModelConfig(options) {
+  return Array.isArray(options) && options.some(
+    (opt) => isObj(opt) && opt.category === 'model' && opt.type === 'select' && Array.isArray(opt.options) && opt.options.length > 0,
+  );
+}
+
 async function readEmailFromLog(logPath, previous) {
   if (previous) return previous;
   let handle;
@@ -218,6 +226,75 @@ async function readEmailFromLog(logPath, previous) {
     return previous;
   } finally {
     await handle?.close().catch(() => {});
+  }
+}
+
+// A2: strict redaction for any diagnostic text surfaced to Paseo or the plugin log.
+function redactDiagnostic(text) {
+  return text
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
+    .replace(/ya29\.[A-Za-z0-9._-]+/g, '<redacted>')
+    .replace(/1\/\/[A-Za-z0-9._-]+/g, '<redacted>')
+    .replace(/Bearer\s+\S+/g, '<redacted>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+const MODEL_CONFIG_FAILURE_PATTERNS = [
+  /failed to get model config:\s*(.+)/,
+  /Failed to poll FetchAvailableModels:\s*(.+)/,
+  /Cache\((?:availableModels|loadCodeAssistResponse)\): Singleflight refresh failed:\s*(.+)/,
+];
+
+/**
+ * A2: bounded (last 64 KiB) diagnostic reader for the agy runtime log. Returns the most
+ * specific model-config/upstream failure reason (last non-"context canceled" match),
+ * redacted and length-capped, plus a retryable classification. null when nothing matched.
+ */
+async function readModelConfigFailureFromLog(logPath) {
+  if (!logPath) return null;
+  let handle;
+  try {
+    handle = await open(logPath, 'r');
+    const { size } = await handle.stat();
+    const start = Math.max(0, size - 64 * 1024);
+    const buf = Buffer.alloc(size - start);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, start);
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    const authenticated = /OAuth: authenticated successfully as /m.test(text);
+    let reason = null;
+    for (const line of text.split(/\r?\n/)) {
+      for (const pattern of MODEL_CONFIG_FAILURE_PATTERNS) {
+        const match = pattern.exec(line);
+        if (match && !/context canceled/i.test(match[1])) {
+          reason = match[1];
+          break;
+        }
+      }
+    }
+    if (reason === null) return null;
+    const redacted = redactDiagnostic(reason);
+    const retryable = !(
+      (!authenticated && /not logged into Antigravity|not logged in|UNAUTHENTICATED|invalid_grant|unauthorized|\b401\b|\b403\b|forbidden|ACCOUNT_BANNED|validation_required/i.test(reason)) ||
+      /invalid_grant|UNAUTHENTICATED|\b401\b|\b403\b|PERMISSION_DENIED|ACCOUNT_BANNED/i.test(reason)
+    );
+    return { reason: redacted, retryable };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+// A3: liveness probe for stale-log ownership; EPERM means the PID exists but is owned by
+// another user, so it must NOT be treated as dead.
+function pidExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
   }
 }
 
@@ -245,6 +322,7 @@ async function runAcp(resolvedPath) {
   let reconnectDelay = 400;
   let pendingQuotaStop = null;
   let forceKillTimer = null;
+  let signalReceived = false;
 
   const parentRequests = new Map();
   const childRequests = new Map();
@@ -254,7 +332,13 @@ async function runAcp(resolvedPath) {
 
   const logDir = join(directory, 'agy-runtime-logs');
   await mkdir(logDir, { recursive: true, mode: 0o700 });
-  const logPath = join(logDir, `${process.pid}-${randomUUID()}.log`);
+  // A3: the active child/log are respawnable; logPath always names the CURRENT child's log.
+  let logPath = null;
+  let childGen = 0;
+  let child = null;
+  let childReader = null;
+  let childGoneHandled = false;
+  let childLineQueue = Promise.resolve();
 
   // v0.7.3 defect B: durable spool of gate-rejected prompts/steers. The control socket is NOT
   // reliable for registration (after closeAll the bridge ends it while the ACP stdio keeps
@@ -562,22 +646,361 @@ async function runAcp(resolvedPath) {
     settleOuter(ctx, frame);
   }
 
+  // ===== A4：初始 SESSION_OPEN 降级（缺失 model 配置）时的透明换新子进程重试 =====
+  // agy 把 loadCodeAssist 的瞬时失败缓存在进程内，session/new|load 仍"成功"返回但
+  // configOptions 只剩 [mode]，Paseo applyInitialConfig 因此抛 "ACP session does not
+  // expose model configuration"。bridge 扣住外层 open 响应，按有界退避重启全新 agy
+  // 子进程并重放 initialize/前置通知/open；成功则以原始外层 id 结算健康响应，失败则
+  // 转译为清晰、脱敏的 JSON-RPC 错误。预算上限低于 Paseo 60s 会话 RPC 超时。
+  const OPEN_BUFFER_MAX_BYTES = 16 * 1024 * 1024;
+  const openRetryConfig = {
+    enabled: readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_ENABLED') !== 'false',
+    maxRetries: clampInt(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_MAX'), 2, 0, 5),
+    budgetMs: clampInt(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_BUDGET_MS'), 40_000, 1_000, 55_000),
+    // 空串必须先过滤：Number('') === 0 会把默认退避误置为 0（与自动续跑同一纪律）。
+    backoffMs: (() => {
+      const env = (readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_BACKOFF_MS') ?? '')
+        .split(',').map((s) => s.trim()).filter((s) => s.length > 0)
+        .map((s) => Number(s)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 30_000);
+      return env.length ? env : [1_000, 2_000];
+    })(),
+    initTimeoutMs: clampInt(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_INIT_TIMEOUT_MS'), 10_000, 500, 30_000),
+  };
+  let openRetryState = null;
+  let savedInitParams = null;
+  let savedInitSeen = false;
+  const savedPreOpenNotifications = [];
+  // 取消/放弃后迟到的私有或外层响应按 key 丢弃，避免二次结算或泄漏私有 id。
+  const droppedResponseKeys = new Set();
+
+  function openRetryLog(event, fields) {
+    // 结构化日志：仅 agentId/event/method/attempt/maxAttempts/backoffMs/elapsedMs/retryable/reason，
+    // reason 已经过严格脱敏与长度截断，不含邮箱与凭据。
+    const payload = { agentId, event, ...fields };
+    try {
+      process.stderr.write(`[agy-bridge] open-retry ${JSON.stringify(payload)}\n`);
+    } catch {}
+    sendControl({ type: 'open-retry-event', ...payload });
+  }
+
+  function openFailureMessage(retryable, attempts, detail) {
+    return retryable
+      ? `Antigravity 启动会话时未能获取模型列表（已尝试 ${attempts} 次）：${detail}。请检查网络或代理节点后重试。`
+      : `Antigravity 未能加载模型配置（登录无效或已过期）：${detail}`;
+  }
+
+  function flushOpenRetryBuffer() {
+    const st = openRetryState;
+    if (!st) return;
+    for (const buffered of st.bufferedLines) process.stdout.write(`${buffered}\n`);
+    st.bufferedLines = [];
+    st.bufferedBytes = 0;
+  }
+
+  function clearOpenRetryState() {
+    const st = openRetryState;
+    if (!st) return;
+    if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+    if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
+    parentRequests.delete(st.outerKey);
+    if (st.innerInitKey) parentRequests.delete(st.innerInitKey);
+    if (st.innerOpenKey) parentRequests.delete(st.innerOpenKey);
+    openRetryState = null;
+  }
+
+  // 放弃在途私有请求时登记丢弃 key：迟到的私有响应绝不能透传给 Paseo。
+  function abandonPrivateKeys(st) {
+    if (st.innerInitKey) { droppedResponseKeys.add(st.innerInitKey); parentRequests.delete(st.innerInitKey); st.innerInitKey = null; }
+    if (st.innerOpenKey) { droppedResponseKeys.add(st.innerOpenKey); parentRequests.delete(st.innerOpenKey); st.innerOpenKey = null; }
+  }
+
+  function openRetryCanRetry(st, retryable) {
+    return openRetryConfig.enabled && st.eligible && retryable && !closing && !ended && !parentEnded &&
+      st.attempt <= openRetryConfig.maxRetries && (Date.now() - st.startedAt) < openRetryConfig.budgetMs;
+  }
+
+  function startOpenRetryBackoff(st, reason) {
+    const waitMs = openRetryConfig.backoffMs[Math.min(st.attempt - 1, openRetryConfig.backoffMs.length - 1)];
+    openRetryLog('retry', {
+      method: st.method, attempt: st.attempt, maxAttempts: openRetryConfig.maxRetries + 1,
+      backoffMs: waitMs, reason,
+    });
+    const oldChild = child;
+    const oldLogPath = logPath;
+    // 先推进代号再终止旧子进程：旧子进程的 close/ stdout 一律按过期代号忽略。
+    childGen += 1;
+    terminateChild(oldChild, oldLogPath);
+    st.attempt += 1;
+    st.phase = 'backoff';
+    st.bufferedLines = [];
+    st.bufferedBytes = 0;
+    // 外层请求保持 busy=true（drain/hasTurnInFlight 视为在途），但退出 recoveryConfig 捕获，
+    // 让重试期间的 config_option_update 唯一落到新的私有 open 请求上。
+    const outerReq = parentRequests.get(st.outerKey);
+    if (outerReq) outerReq.openRetryHeld = true;
+    st.timer = setTimeout(() => {
+      st.timer = null;
+      if (ended || closing || parentEnded || !openRetryState || openRetryState !== st) return;
+      spawnAgyChild();
+      st.phase = 'reinit';
+      const initId = `or-init:${childGen}:${randomUUID()}`;
+      st.innerInitKey = keyOf(initId);
+      parentRequests.set(st.innerInitKey, {
+        method: 'initialize',
+        sessionId: undefined,
+        quotaSessionId: undefined,
+        noticeText: '',
+        noticeOverflow: false,
+        noticeExcluded: false,
+        recoveryConfig: undefined,
+        isOpenRetryPrivate: true,
+      });
+      writeChild(`${JSON.stringify({ jsonrpc: '2.0', id: initId, method: 'initialize', params: savedInitParams ?? {} })}\n`);
+      st.initTimer = setTimeout(() => {
+        st.initTimer = null;
+        void failOpenRetryAttempt('initialize-timeout');
+      }, openRetryConfig.initTimeoutMs);
+      st.initTimer.unref?.();
+      publish();
+    }, waitMs);
+    st.timer.unref?.();
+    publish();
+  }
+
+  function settleOpenRetryFailure(st, retryable, reason) {
+    openRetryLog('failed', {
+      method: st.method, attempt: st.attempt, maxAttempts: openRetryConfig.maxRetries + 1,
+      elapsedMs: Date.now() - st.startedAt, retryable, reason,
+    });
+    const outerId = st.outerId;
+    const attempts = st.attempt;
+    clearOpenRetryState();
+    output({ jsonrpc: '2.0', id: outerId, error: { code: -32000, message: openFailureMessage(retryable, attempts, reason) } });
+    publish();
+  }
+
+  // 初始 open 响应（第 1 次经 outerKey，重试经 innerOpenKey）的统一处理。
+  async function handleOpenRetryResponse(frame, req) {
+    const st = openRetryState;
+    if (!st) return;
+    // A1：先应用升级后的 recoveryConfig 补丁，补丁后的响应参与健康判定。
+    let healthyFrame = frame;
+    if (req && RECOVERY_METHODS.has(req.method) && req.recoveryConfig && !frame.error && isObj(frame.result) &&
+        !hasModelConfig(frame.result.configOptions)) {
+      const patched = { ...frame, result: { ...frame.result, configOptions: req.recoveryConfig } };
+      if (JSON.stringify(patched).length <= MAX_FRAME) healthyFrame = patched;
+    }
+    if (isObj(healthyFrame.result) && typeof healthyFrame.result.sessionId === 'string' && healthyFrame.result.sessionId) {
+      st.sessionId = healthyFrame.result.sessionId;
+    }
+    if (healthyFrame.error) {
+      flushOpenRetryBuffer();
+      const outerId = st.outerId;
+      clearOpenRetryState();
+      output({ jsonrpc: '2.0', id: outerId, error: healthyFrame.error });
+      publish();
+      return;
+    }
+    if (!isObj(healthyFrame.result) || hasModelConfig(healthyFrame.result.configOptions)) {
+      // 健康（或无法判定的非对象结果）：按到达顺序回放缓冲，再以原始外层 id 结算。
+      flushOpenRetryBuffer();
+      const sid = isObj(healthyFrame.result) ? (healthyFrame.result.sessionId ?? st.sessionId) : st.sessionId;
+      if (typeof sid === 'string' && sid) sessions.add(sid);
+      const outerId = st.outerId;
+      const attempt = st.attempt;
+      const method = st.method;
+      const startedAt = st.startedAt;
+      clearOpenRetryState();
+      output({ jsonrpc: '2.0', id: outerId, result: healthyFrame.result });
+      if (attempt > 1) {
+        openRetryLog('recovered', { method, attempt, maxAttempts: openRetryConfig.maxRetries + 1, elapsedMs: Date.now() - startedAt });
+      }
+      publish();
+      return;
+    }
+    const logFailure = await readModelConfigFailureFromLog(logPath);
+    // await 之后必须复查：期间可能 closing / 父断开 / 用户取消 / bridge 已结束。
+    if (closing || ended || parentEnded || !openRetryState || openRetryState !== st) return;
+    const isDegraded = Array.isArray(healthyFrame.result.configOptions) || Boolean(logFailure);
+    if (!isDegraded) {
+      // 向后兼容：result 无 configOptions 且日志无失败（如 runtime-fake-acp.mjs 的 {}），原样放行。
+      flushOpenRetryBuffer();
+      const sid = healthyFrame.result.sessionId ?? st.sessionId;
+      if (typeof sid === 'string' && sid) sessions.add(sid);
+      const outerId = st.outerId;
+      clearOpenRetryState();
+      output({ jsonrpc: '2.0', id: outerId, result: healthyFrame.result });
+      publish();
+      return;
+    }
+    // 降级：失败尝试的回放更新绝不能泄漏给 Paseo（避免历史 diverged/重复回放）。
+    st.bufferedLines = [];
+    st.bufferedBytes = 0;
+    const retryable = logFailure ? logFailure.retryable : true;
+    const reason = logFailure?.reason ?? 'missing-model-config';
+    if (openRetryCanRetry(st, retryable)) {
+      startOpenRetryBackoff(st, reason);
+      return;
+    }
+    settleOpenRetryFailure(st, retryable, reason);
+  }
+
+  // 私有 initialize 出错/超时、或 reinit/reopen 期间子进程退出：按瞬时失败处理，
+  // 余量允许则再试一次，否则以清晰错误结算外层。
+  async function failOpenRetryAttempt(detail) {
+    const st = openRetryState;
+    if (!st || (st.phase !== 'reinit' && st.phase !== 'reopen')) return;
+    st.phase = 'failed-attempt';
+    if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
+    abandonPrivateKeys(st);
+    st.bufferedLines = [];
+    st.bufferedBytes = 0;
+    const logFailure = await readModelConfigFailureFromLog(logPath);
+    if (!openRetryState || openRetryState !== st) return;
+    if (closing || ended || parentEnded) { bridgeDone(1); return; }
+    const reason = logFailure?.reason ?? detail;
+    if (openRetryCanRetry(st, true)) {
+      startOpenRetryBackoff(st, reason);
+      return;
+    }
+    settleOpenRetryFailure(st, true, reason);
+    terminateChild(child, logPath);
+    bridgeDone(1);
+  }
+
+  async function handleOpenRetryChildExit() {
+    const st = openRetryState;
+    if (!st || (st.phase !== 'reinit' && st.phase !== 'reopen')) return;
+    st.phase = 'failed-attempt';
+    if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
+    abandonPrivateKeys(st);
+    st.bufferedLines = [];
+    st.bufferedBytes = 0;
+    const exitedLogPath = logPath;
+    const logFailure = await readModelConfigFailureFromLog(exitedLogPath);
+    try { if (exitedLogPath) await unlink(exitedLogPath); } catch {}
+    if (!openRetryState || openRetryState !== st || closing || ended || parentEnded) { bridgeDone(1); return; }
+    const reason = logFailure?.reason ?? 'child-exited-during-retry';
+    if (openRetryCanRetry(st, true)) {
+      startOpenRetryBackoff(st, reason);
+      return;
+    }
+    settleOpenRetryFailure(st, true, reason);
+    bridgeDone(1);
+  }
+
+  // closing / 父断开 / 用户取消时中止 open 重试：清定时器、终止重试子进程、干净结算外层。
+  function cancelOpenRetry(reason) {
+    const st = openRetryState;
+    if (!st) return;
+    const retryPhase = st.phase === 'backoff' || st.phase === 'reinit' || st.phase === 'reopen' || st.phase === 'failed-attempt';
+    droppedResponseKeys.add(st.outerKey);
+    if (st.innerInitKey) droppedResponseKeys.add(st.innerInitKey);
+    if (st.innerOpenKey) droppedResponseKeys.add(st.innerOpenKey);
+    const outerId = st.outerId;
+    const wasBackoff = st.phase === 'backoff';
+    clearOpenRetryState();
+    if (retryPhase) terminateChild(child, logPath);
+    output({ jsonrpc: '2.0', id: outerId, error: { code: -32000, message: reason === 'closing' ? BLOCKED_MSG : '会话打开已取消。' } });
+    publish();
+    // backoff 期间旧子进程已终止且代号过期（close 被忽略），必须显式结束 bridge，
+    // 否则留下无子进程的僵死桥接。reinit/reopen 由 terminateChild 的 close 收尾。
+    if (wasBackoff) bridgeDone(1);
+  }
+
   const launchArgs = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--log-file') i++;
     else if (!args[i].startsWith('--log-file=')) launchArgs.push(args[i]);
   }
-  const child = spawnExecutable(resolvedPath, [...launchArgs, '--log-file', logPath], {
-    stdio: ['pipe', 'pipe', 'ignore'],
-    windowsHide: true,
-  });
-  child.stdin.on('error', () => {});
-  const childExit = new Promise((resolve) => {
-    child.once('error', () => resolve(1));
-    child.once('close', (code) => resolve(code ?? 1));
-  });
+
+  // A3: best-effort, non-blocking cleanup of logs left by dead bridge PIDs (e.g. a Windows
+  // teardown that killed the bridge before its handlers ran). Fresh logs (<10s) and logs of
+  // live owners are never touched.
+  async function cleanupStaleRuntimeLogs() {
+    const entries = await readdir(logDir).catch(() => []);
+    for (const name of entries) {
+      const match = /^(\d+)-.*\.log$/.exec(name);
+      if (!match) continue;
+      const ownerPid = Number(match[1]);
+      if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0 || ownerPid === process.pid || pidExists(ownerPid)) continue;
+      const fullPath = join(logDir, name);
+      try {
+        const info = await stat(fullPath);
+        if (info.isFile() && Date.now() - info.mtimeMs > 10_000) await unlink(fullPath).catch(() => {});
+      } catch {
+        // Ignore locked/racing logs.
+      }
+    }
+  }
+  void cleanupStaleRuntimeLogs().catch(() => {});
+
+  let resolveBridgeExit;
+  const bridgeExit = new Promise((resolve) => { resolveBridgeExit = resolve; });
+  const bridgeDone = (code) => resolveBridgeExit(code);
+
+  // A3: terminate a (possibly already dead) child with a 2s SIGKILL fallback and clean its log.
+  function terminateChild(proc, oldLogPath) {
+    if (!proc) return;
+    try { proc.stdin?.end(); } catch {}
+    try { proc.kill(); } catch {}
+    const killTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try { proc.kill('SIGKILL'); } catch {}
+      }
+    }, 2_000);
+    killTimer.unref?.();
+    proc.once('close', () => {
+      clearTimeout(killTimer);
+      if (oldLogPath) void unlink(oldLogPath).catch(() => {});
+    });
+  }
+
+  // A3: every agy spawn goes through here. childGen invalidates old stdout/close handlers;
+  // the email poll and state always follow the CURRENT (myGen, myLogPath).
+  function spawnAgyChild() {
+    childGen += 1;
+    const myGen = childGen;
+    const myLogPath = join(logDir, `${process.pid}-${childGen}-${randomUUID()}.log`);
+    logPath = myLogPath;
+    childGoneHandled = false;
+    const proc = spawnExecutable(resolvedPath, [...launchArgs, '--log-file', myLogPath], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    child = proc;
+    proc.stdin.on('error', () => {});
+    if (childReader) childReader.close();
+    childReader = createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    childReader.on('line', (line) => {
+      if (myGen !== childGen) return;
+      childLineQueue = childLineQueue.then(() => {
+        if (myGen !== childGen) return;
+        return handleChildLine(line);
+      }).catch(() => {});
+    });
+    const onGone = (code) => {
+      if (myGen !== childGen) {
+        void unlink(myLogPath).catch(() => {});
+        return;
+      }
+      if (childGoneHandled) return;
+      childGoneHandled = true;
+      if (openRetryState && (openRetryState.phase === 'reinit' || openRetryState.phase === 'reopen')) {
+        void handleOpenRetryChildExit();
+        return;
+      }
+      bridgeDone(code ?? 1);
+    };
+    proc.once('error', () => onGone(1));
+    proc.once('close', (code) => onGone(code));
+    return proc;
+  }
+
+  spawnAgyChild();
+
   const writeChild = (text) => {
-    if (!ended && child.stdin.writable) child.stdin.write(text);
+    if (!ended && child && child.stdin.writable) child.stdin.write(text);
   };
 
   const isBusy = () => parentRequests.size > 0 || childRequests.size > 0 || terminals.size > 0 || tools.size > 0;
@@ -585,7 +1008,7 @@ async function runAcp(resolvedPath) {
     type: 'state',
     agentId,
     bridgePid: process.pid,
-    childPid: child.pid ?? null,
+    childPid: child?.pid ?? null,
     email,
     starting: initializing,
     busy: isBusy(),
@@ -627,11 +1050,13 @@ async function runAcp(resolvedPath) {
     // v0.7.5：closing 保留自行中止作为兜底（正常流程 drain 就绪后才 closing，不应还有
     // 扣住的回合）；万一出现按 cancelled 结算并输出 warn 级结构化日志便于发现竞态。
     abortAllContinuations('closing-while-held');
+    cancelOpenRetry('closing');
     sendControl({ type: 'closing' });
-    try { child.stdin.end(); } catch {}
+    const closingChild = child;
+    try { closingChild?.stdin.end(); } catch {}
     forceKillTimer = setTimeout(() => {
-      if (!ended && child.exitCode === null && child.signalCode === null) {
-        try { child.kill(); } catch {}
+      if (!ended && closingChild && closingChild.exitCode === null && closingChild.signalCode === null) {
+        try { closingChild.kill(); } catch {}
       }
     }, 3_000);
     forceKillTimer.unref();
@@ -669,7 +1094,7 @@ async function runAcp(resolvedPath) {
           token: endpoint.token,
           agentId,
           bridgePid: process.pid,
-          childPid: child.pid ?? null,
+          childPid: child?.pid ?? null,
           email,
           starting: initializing,
           busy: isBusy(),
@@ -720,7 +1145,6 @@ async function runAcp(resolvedPath) {
   void connectGuard();
 
   const parentReader = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const childReader = createInterface({ input: child.stdout, crlfDelay: Infinity });
 
   let parentEnded = false;
   let resolveParentClosed;
@@ -731,12 +1155,35 @@ async function runAcp(resolvedPath) {
     resolveParentClosed();
     // v0.7.4 G4：父进程断开时清理续跑（外层传输已不可用，仅清定时器与状态）。
     abortAllContinuations('parent-disconnected');
+    cancelOpenRetry('parent-disconnected');
     if (!ended) {
-      try { child.stdin.end(); } catch {}
+      try { child?.stdin.end(); } catch {}
     }
   };
   parentReader.once('close', markParentClosed);
   process.stdin.once('end', markParentClosed);
+
+  // A3: SIGTERM/SIGINT 清洁退出——中止续跑与 open 重试、终止子进程、同步清理当前日志，
+  // 不留孤儿 agy / agy-runtime-logs。handler 在退出前移除；closing hold 期间收到信号时
+  // 直接解除等待，让 Paseo teardown 立即完成。
+  function handleTerminationSignal() {
+    signalReceived = true;
+    if (!closing && !ended) {
+      closing = true;
+      blocked = true;
+      abortAllContinuations('closing-while-held');
+      cancelOpenRetry('closing');
+      sendControl({ type: 'closing' });
+    }
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (child) terminateChild(child, logPath);
+    try { if (logPath) unlinkSync(logPath); } catch {}
+    resolveParentClosed();
+    process.removeListener('SIGTERM', handleTerminationSignal);
+    process.removeListener('SIGINT', handleTerminationSignal);
+  }
+  process.on('SIGTERM', handleTerminationSignal);
+  process.on('SIGINT', handleTerminationSignal);
 
   parentReader.on('line', (line) => {
     let frame;
@@ -768,6 +1215,8 @@ async function runAcp(resolvedPath) {
       }
       // v0.7.4 G4：用户取消立即中止续跑并按 cancelled 结算外层。
       if (sid) abortContinuation(sid, 'user-cancel');
+      // A4：初始 open 重试期间的用户取消同样干净中止（匹配会话或无会话定向）。
+      if (openRetryState && (!sid || sid === openRetryState.sessionId)) cancelOpenRetry('user-cancel');
       if (frame.id === undefined) {
         if (!closing) writeChild(`${line}\n`);
         return;
@@ -775,6 +1224,11 @@ async function runAcp(resolvedPath) {
     }
 
     if (frame.id === undefined) {
+      // A4：记录 initialize 之后、首个 SESSION_OPEN 之前的父→子通知（至多 16 条），
+      // 供换新子进程重试时按原顺序重放。
+      if (savedInitSeen && sessions.size === 0 && !openRetryState && savedPreOpenNotifications.length < 16) {
+        savedPreOpenNotifications.push({ method: frame.method, params: frame.params });
+      }
       writeChild(`${line}\n`);
       return;
     }
@@ -789,6 +1243,12 @@ async function runAcp(resolvedPath) {
       registerBlockedPrompt(frame);
       output({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: BLOCKED_MSG } });
       return;
+    }
+
+    // A4：记录父进程 initialize 参数，作为重试时私有 initialize 的载荷。
+    if (frame.method === 'initialize') {
+      savedInitParams = frame.params ?? {};
+      savedInitSeen = true;
     }
 
     const reqKey = keyOf(frame.id);
@@ -815,17 +1275,43 @@ async function runAcp(resolvedPath) {
       }
     }
     parentRequests.set(reqKey, req);
+    // A4：初始 SESSION_OPEN 进入透明重试跟踪（健康/向后兼容响应会原样放行）。
+    if (SESSION_OPEN.has(frame.method) && sessions.size === 0 && !openRetryState && savedInitParams) {
+      openRetryState = {
+        outerId: frame.id,
+        outerKey: reqKey,
+        method: frame.method,
+        params: frame.params,
+        sessionId,
+        startedAt: Date.now(),
+        attempt: 1,
+        phase: 'open',
+        eligible: true,
+        bufferedLines: [],
+        bufferedBytes: 0,
+        timer: null,
+        initTimer: null,
+        innerInitKey: null,
+        innerOpenKey: null,
+      };
+    }
     writeChild(`${line}\n`);
     publish();
   });
 
-  childReader.on('line', (line) => {
+  // 子进程帧处理串行化：open 重试路径含 await（日志诊断），必须保持逐帧到达顺序。
+  async function handleChildLine(line) {
     let frame;
     try { frame = readFrame(line); } catch { process.stdout.write(`${line}\n`); return; }
 
     if (frame.method) {
       if (frame.id !== undefined) {
         childRequests.set(keyOf(frame.id), { method: frame.method, terminal: frame.params?.terminalId });
+        // A4：子→父请求到达即失去透明重试资格（无法安全重放交互式请求），立即回放缓冲。
+        if (openRetryState) {
+          flushOpenRetryBuffer();
+          openRetryState.eligible = false;
+        }
       } else if (frame.method === '$/cancel_request') {
         const rid = frame.params?.requestId;
         if (typeof rid === 'string' || Number.isFinite(rid)) {
@@ -851,7 +1337,8 @@ async function runAcp(resolvedPath) {
               else if (typeof update.status === 'string' || update.sessionUpdate === 'tool_call') tools.add(`${sid}:${tid}`);
             }
           } else if (update.sessionUpdate === 'config_option_update') {
-            const loading = [...parentRequests.values()].filter((r) => RECOVERY_METHODS.has(r.method) && r.sessionId === sid);
+            // openRetryHeld 的外层占位请求不参与捕获：重试期间唯一活跃的是私有 open 请求。
+            const loading = [...parentRequests.values()].filter((r) => RECOVERY_METHODS.has(r.method) && r.sessionId === sid && !r.openRetryHeld);
             if (loading.length === 1) loading[0].recoveryConfig = validConfigOptions(update.configOptions);
           }
           if (!PASSIVE_UPDATES.has(update.sessionUpdate)) {
@@ -868,20 +1355,74 @@ async function runAcp(resolvedPath) {
           }
         }
       }
+      // A4：初始 open 重试期间缓冲 session/update（先经标记过滤与 recoveryConfig 捕获），
+      // 健康结算时按到达顺序回放；溢出则立即回放并失去重试资格。
+      if (openRetryState && openRetryState.eligible && frame.method === 'session/update' &&
+          frame.id === undefined && sessions.size === 0) {
+        const st = openRetryState;
+        if (st.bufferedBytes + line.length <= OPEN_BUFFER_MAX_BYTES) {
+          st.bufferedLines.push(line);
+          st.bufferedBytes += line.length;
+          return;
+        }
+        flushOpenRetryBuffer();
+        st.eligible = false;
+      }
       process.stdout.write(`${line}\n`);
       publish();
       return;
     }
 
     const reqKey = keyOf(frame.id);
+    if (droppedResponseKeys.has(reqKey)) {
+      droppedResponseKeys.delete(reqKey);
+      return;
+    }
     const req = parentRequests.get(reqKey);
     parentRequests.delete(reqKey);
 
     if (req?.method === 'initialize') initializing = false;
-    if (req && SESSION_OPEN.has(req.method) && !frame.error) {
-      const sid = frame.result?.sessionId ?? req.sessionId;
-      if (typeof sid === 'string' && sid) sessions.add(sid);
+
+    // A4：私有 initialize 响应——干净则重放前置通知并发私有 open；出错/超时按瞬时失败。
+    if (openRetryState && reqKey === openRetryState.innerInitKey) {
+      const st = openRetryState;
+      st.innerInitKey = null;
+      if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
+      if (frame.error || !isObj(frame.result)) {
+        void failOpenRetryAttempt('initialize-failed');
+      } else if (st.phase === 'reinit') {
+        for (const note of savedPreOpenNotifications) {
+          writeChild(`${JSON.stringify({ jsonrpc: '2.0', method: note.method, ...(note.params !== undefined ? { params: note.params } : {}) })}\n`);
+        }
+        st.phase = 'reopen';
+        const openId = `or-open:${childGen}:${randomUUID()}`;
+        st.innerOpenKey = keyOf(openId);
+        parentRequests.set(st.innerOpenKey, {
+          method: st.method,
+          sessionId: st.sessionId,
+          quotaSessionId: undefined,
+          noticeText: '',
+          noticeOverflow: false,
+          noticeExcluded: false,
+          recoveryConfig: undefined,
+          isOpenRetryPrivate: true,
+        });
+        writeChild(`${JSON.stringify({ jsonrpc: '2.0', id: openId, method: st.method, params: st.params })}\n`);
+        publish();
+      }
+      return;
     }
+    // A4：重试的私有 open 响应与第 1 次的外层 open 响应走统一判定。
+    if (openRetryState && reqKey === openRetryState.innerOpenKey) {
+      openRetryState.innerOpenKey = null;
+      await handleOpenRetryResponse(frame, req);
+      return;
+    }
+    if (openRetryState && reqKey === openRetryState.outerKey) {
+      await handleOpenRetryResponse(frame, req);
+      return;
+    }
+
     if (req?.method === 'session/close' && !frame.error && req.sessionId) {
       sessions.delete(req.sessionId);
     }
@@ -906,23 +1447,44 @@ async function runAcp(resolvedPath) {
     }
 
     let outLine = line;
-    if (req && RECOVERY_METHODS.has(req.method) && req.recoveryConfig && !frame.error && isObj(frame.result)) {
-      const cfg = frame.result.configOptions;
-      if (cfg == null || (Array.isArray(cfg) && cfg.length === 0)) {
-        const patched = JSON.stringify({ ...frame, result: { ...frame.result, configOptions: req.recoveryConfig } });
-        if (patched.length <= MAX_FRAME) outLine = patched;
+    let outFrame = frame;
+    if (req && SESSION_OPEN.has(req.method) && !frame.error && isObj(frame.result)) {
+      // A1：recoveryConfig 补丁条件升级为 !hasModelConfig——非空但缺 model 的 [mode] 同样补齐。
+      if (RECOVERY_METHODS.has(req.method) && req.recoveryConfig && !hasModelConfig(frame.result.configOptions)) {
+        const patched = { ...frame, result: { ...frame.result, configOptions: req.recoveryConfig } };
+        const patchedLine = JSON.stringify(patched);
+        if (patchedLine.length <= MAX_FRAME) {
+          outFrame = patched;
+          outLine = patchedLine;
+        }
       }
+      // A4：非初始 open 仍降级（[mode] 或日志失败）时转译为清晰错误，但不杀共享子进程。
+      if (!hasModelConfig(outFrame.result.configOptions)) {
+        const logFailure = await readModelConfigFailureFromLog(logPath);
+        if (Array.isArray(outFrame.result.configOptions) || logFailure) {
+          const retryable = logFailure ? logFailure.retryable : true;
+          const detail = logFailure?.reason ?? 'missing-model-config';
+          openRetryLog('failed', { method: req.method, attempt: 1, maxAttempts: 1, elapsedMs: 0, retryable, reason: detail });
+          outFrame = { jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: openFailureMessage(retryable, 1, detail) } };
+          outLine = JSON.stringify(outFrame);
+        }
+      }
+    }
+    if (req && SESSION_OPEN.has(req.method) && !outFrame.error) {
+      const sid = outFrame.result?.sessionId ?? req.sessionId;
+      if (typeof sid === 'string' && sid) sessions.add(sid);
     }
     process.stdout.write(`${outLine}\n`);
     publish();
-  });
+  }
 
   const pollTimer = setInterval(async () => {
     if (ended || email) {
       clearInterval(pollTimer);
       return;
     }
-    const found = await readEmailFromLog(logPath, null);
+    // A3：始终轮询当前活跃子进程的日志，respawn 后 email 探测自动跟随。
+    const found = logPath ? await readEmailFromLog(logPath, null) : null;
     if (found && !ended) {
       email = found;
       clearInterval(pollTimer);
@@ -931,20 +1493,29 @@ async function runAcp(resolvedPath) {
   }, 250);
   pollTimer.unref();
 
-  const exitCode = await childExit;
+  const exitCode = await bridgeExit;
   ended = true;
   clearInterval(pollTimer);
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (forceKillTimer) clearTimeout(forceKillTimer);
   // v0.7.4 G4：子进程退出时清理续跑定时器并按 cancelled 结算仍挂起的外层。
   abortAllContinuations('child-exited');
-  for (let i = 0; i < 3; i++) {
-    try { await unlink(logPath); break; } catch { if (i < 2) await delay(50); }
+  if (openRetryState) clearOpenRetryState();
+  if (childReader) childReader.close();
+  if (logPath) {
+    for (let i = 0; i < 3; i++) {
+      try { await unlink(logPath); break; } catch (error) {
+        if (error?.code === 'ENOENT') break;
+        if (i < 2) await delay(50);
+      }
+    }
   }
   // closeAll() treats this receipt as completion. Finish log cleanup before acknowledging.
   sendControl({ type: 'exited', agentId, bridgePid: process.pid });
   try { socket?.end(); } catch {}
-  if (closing && !parentEnded) {
+  process.removeListener('SIGTERM', handleTerminationSignal);
+  process.removeListener('SIGINT', handleTerminationSignal);
+  if (closing && !parentEnded && !signalReceived) {
     // Keep the outer ACP stdio transport open until Paseo's intentional reload/session.close
     // closes stdin, preventing `[System Error] ACP transport closed unexpectedly`.
     let holdTimer;
@@ -968,7 +1539,7 @@ async function runAcp(resolvedPath) {
   }
   parentReader.close();
   process.stdin.pause();
-  process.exitCode = exitCode;
+  process.exitCode = signalReceived ? 0 : exitCode;
 }
 
 try {

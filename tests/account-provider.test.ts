@@ -3,7 +3,7 @@
 // Credentials in fixtures are fake marker strings; tests assert they never reach the audit log.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { connect as netConnect, type Socket } from "node:net";
@@ -555,4 +555,21 @@ test("conversion: TS port matches linux-cred-helper.format_account_bytes live on
   vectors.forEach((vector, index) => {
     assert.deepEqual(formatAgyTokenFile(vector.raw, vector.id), pythonOutputs[index], vector.name);
   });
+});
+
+test("stale sockets: provider sockets of dead processes are removed on start, live ones are kept", { skip: process.platform === "win32" && "named pipes leave no files" }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "account-provider-sock-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+  const deadSock = `provider-${dead.pid}-0123456789abcdef.sock`;
+  const liveSock = `provider-${process.ppid}-fedcba9876543210.sock`;
+  const unrelated = `agy-${dead.pid}-0123456789abcdef.sock`;
+  for (const name of [deadSock, liveSock, unrelated]) await writeFile(join(dir, name), "");
+  const provider = new AccountProvider({ dataDir: dir, backend: makeBackend(join(dir, "accounts")) });
+  await provider.start();
+  t.after(() => provider.dispose());
+  const names = await readdir(dir);
+  assert.ok(!names.includes(deadSock), "dead owner socket removed");
+  assert.ok(names.includes(liveSock), "live owner socket kept");
+  assert.ok(names.includes(unrelated), "the runtime broker owns agy-* sockets");
 });

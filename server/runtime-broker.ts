@@ -47,6 +47,22 @@ export interface AutoContinueEvent {
   result?: string;
 }
 
+/**
+ * A4: structured open-retry observability event forwarded from the bridge. Fields are
+ * strictly validated and length-capped; `reason` is redacted by the bridge (no emails/tokens).
+ */
+export interface OpenRetryEvent {
+  agentId: string | null;
+  event: string;
+  method?: string;
+  attempt?: number;
+  maxAttempts?: number;
+  backoffMs?: number;
+  elapsedMs?: number;
+  retryable?: boolean;
+  reason?: string;
+}
+
 interface ConnectionState extends BridgeSnapshot {
   socket: Socket;
   authenticated: boolean;
@@ -96,6 +112,7 @@ export class RuntimeBroker {
   readonly #onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
   readonly #onBlockedPrompt?: (event: BlockedPromptEvent) => void;
   readonly #onAutoContinueEvent?: (event: AutoContinueEvent) => void;
+  readonly #onOpenRetryEvent?: (event: OpenRetryEvent) => void;
   #server: Server | null = null;
   #blocked = false;
   readonly #allowedAgentIds = new Set<string>();
@@ -110,6 +127,7 @@ export class RuntimeBroker {
       onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
       onBlockedPrompt?: (event: BlockedPromptEvent) => void;
       onAutoContinueEvent?: (event: AutoContinueEvent) => void;
+      onOpenRetryEvent?: (event: OpenRetryEvent) => void;
     } = {},
   ) {
     this.dataDir = dataDir;
@@ -118,6 +136,7 @@ export class RuntimeBroker {
     this.#onPokeQuotaCheck = options.onPokeQuotaCheck;
     this.#onBlockedPrompt = options.onBlockedPrompt;
     this.#onAutoContinueEvent = options.onAutoContinueEvent;
+    this.#onOpenRetryEvent = options.onOpenRetryEvent;
     const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
     this.address = process.platform === "win32"
       ? `\\\\.\\pipe\\paseo-agy-${suffix}`
@@ -448,6 +467,22 @@ export class RuntimeBroker {
             ...(typeof msg.phase === "string" && msg.phase.length <= 16 ? { phase: msg.phase } : {}),
             ...(typeof msg.reason === "string" && msg.reason.length <= 64 ? { reason: msg.reason } : {}),
             ...(typeof msg.result === "string" && msg.result.length <= 32 ? { result: msg.result } : {}),
+          });
+        }
+        return;
+      }
+      case "open-retry-event": {
+        if (typeof msg.event === "string" && msg.event.length <= 32) {
+          this.#onOpenRetryEvent?.({
+            agentId: existing.agentId,
+            event: msg.event,
+            ...(typeof msg.method === "string" && msg.method.length <= 32 ? { method: msg.method } : {}),
+            ...(typeof msg.attempt === "number" && Number.isFinite(msg.attempt) ? { attempt: msg.attempt } : {}),
+            ...(typeof msg.maxAttempts === "number" && Number.isFinite(msg.maxAttempts) ? { maxAttempts: msg.maxAttempts } : {}),
+            ...(typeof msg.backoffMs === "number" && Number.isFinite(msg.backoffMs) ? { backoffMs: msg.backoffMs } : {}),
+            ...(typeof msg.elapsedMs === "number" && Number.isFinite(msg.elapsedMs) ? { elapsedMs: msg.elapsedMs } : {}),
+            ...(typeof msg.retryable === "boolean" ? { retryable: msg.retryable } : {}),
+            ...(typeof msg.reason === "string" && msg.reason.length <= 180 ? { reason: msg.reason } : {}),
           });
         }
         return;

@@ -14,7 +14,7 @@
  * op / email / result code / time and NEVER any token material.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { formatAgyTokenFile, type AgyTokenFile } from "./agy-token-format.ts";
@@ -186,6 +186,7 @@ export class AccountProvider {
     this.#disposed = false;
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await this.#clearStaleEndpoint();
+    await this.#cleanupStaleSockets();
     const server = createServer((socket) => this.#accept(socket));
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -212,6 +213,20 @@ export class AccountProvider {
       if (raw.token === this.token) await unlink(this.#endpointFile);
     } catch {
       // Already removed or replaced by a newer instance.
+    }
+  }
+
+  /** A killed plugin process never reaches dispose(): remove Unix sockets whose owner pid is gone. */
+  async #cleanupStaleSockets(): Promise<void> {
+    if (this.transport !== "unix") return;
+    const entries = await readdir(this.dataDir).catch(() => [] as string[]);
+    for (const name of entries) {
+      const match = /^provider-(\d+)-[0-9a-f]+\.sock$/.exec(name);
+      if (!match) continue;
+      const ownerPid = Number(match[1]);
+      if (Number.isSafeInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid && !pidExists(ownerPid)) {
+        await unlink(join(this.dataDir, name)).catch(() => undefined);
+      }
     }
   }
 
