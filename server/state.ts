@@ -8,11 +8,13 @@ const MAX_NOTICES = 64;
 const MAX_SENT_KEYS = 256;
 const MAX_ELECTIONS = 15;
 const MAX_BYTES = 8 * 1024 * 1024;
+/** v0.7.3: upper bound of a gate-rejected message text kept in state.json (oversized -> needs-user-check). */
+export const GATE_BLOCKED_TEXT_MAX = 262_144;
 
 export const pendingResumeSchema = z.object({
   agentId: z.string().min(1).max(256),
   turnId: z.string().min(1).max(256),
-  origin: z.enum(["switch", "quota-error", "quota-notice"]),
+  origin: z.enum(["switch", "quota-error", "quota-notice", "gate-blocked"]),
   switchId: z.string().min(1).max(256).optional(),
   nativeIds: z.array(z.string().min(1).max(256)).max(64),
   failedEmail: z.string().email().optional(),
@@ -26,6 +28,20 @@ export const pendingResumeSchema = z.object({
   messageId: z.string().min(1).max(128),
   dispatchedAt: z.number().int().nonnegative().optional(),
   lastError: z.string().max(300).optional(),
+  /** v0.7.3 gate-blocked: the original rejected message text, redelivered verbatim after settlement. */
+  text: z.string().max(GATE_BLOCKED_TEXT_MAX).optional(),
+  /** v0.7.3 gate-blocked: per-bridge rejection counter — ordering tiebreak within the same millisecond. */
+  gateSeq: z.number().int().nonnegative().optional(),
+  /**
+   * v0.7.3 gate-blocked: clientMessageId/messageId of the rejected turn's own user_message when
+   * the timeline still shows it; authoritative same-message redelivery detection (defect B4).
+   */
+  originalMessageId: z.string().min(1).max(128).optional(),
+  /**
+   * v0.7.3 gate-blocked: the original payload cannot be redelivered verbatim (empty or over the
+   * text limit). Surfaced as needs-user-check; never auto-sent, never reset by retry.
+   */
+  gateUndeliverable: z.boolean().optional(),
 });
 export type PendingResume = z.infer<typeof pendingResumeSchema>;
 

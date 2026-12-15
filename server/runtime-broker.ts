@@ -28,6 +28,13 @@ export interface PokeQuotaCheckEvent {
   at: number;
 }
 
+/** v0.7.3: best-effort immediacy notification that the bridge spooled a gate-rejected prompt. */
+export interface BlockedPromptEvent {
+  agentId: string;
+  blockedId: string;
+  at: number;
+}
+
 interface ConnectionState extends BridgeSnapshot {
   socket: Socket;
   authenticated: boolean;
@@ -75,6 +82,7 @@ export class RuntimeBroker {
   readonly #onChanged?: () => void;
   readonly #onQuotaStop?: (event: BridgeQuotaStop) => void;
   readonly #onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
+  readonly #onBlockedPrompt?: (event: BlockedPromptEvent) => void;
   #server: Server | null = null;
   #blocked = false;
   readonly #allowedAgentIds = new Set<string>();
@@ -86,12 +94,14 @@ export class RuntimeBroker {
       onChanged?: () => void;
       onQuotaStop?: (event: BridgeQuotaStop) => void;
       onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
+      onBlockedPrompt?: (event: BlockedPromptEvent) => void;
     } = {},
   ) {
     this.dataDir = dataDir;
     this.#onChanged = options.onChanged;
     this.#onQuotaStop = options.onQuotaStop;
     this.#onPokeQuotaCheck = options.onPokeQuotaCheck;
+    this.#onBlockedPrompt = options.onBlockedPrompt;
     const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
     this.address = process.platform === "win32"
       ? `\\\\.\\pipe\\paseo-agy-${suffix}`
@@ -378,6 +388,18 @@ export class RuntimeBroker {
             sessionId: msg.sessionId,
             email: emailOf(msg.email) ?? existing.email,
             kind: msg.kind,
+            at: typeof msg.at === "number" && Number.isFinite(msg.at) ? msg.at : Date.now(),
+          });
+        }
+        return;
+      }
+      case "blocked-prompt": {
+        // The durable spool file is the authority; this notification only speeds up ingestion
+        // and UI visibility. It is lost whenever the socket is down (closing hold, reload).
+        if (existing.agentId && typeof msg.blockedId === "string" && msg.blockedId.length <= 128) {
+          this.#onBlockedPrompt?.({
+            agentId: existing.agentId,
+            blockedId: msg.blockedId,
             at: typeof msg.at === "number" && Number.isFinite(msg.at) ? msg.at : Date.now(),
           });
         }

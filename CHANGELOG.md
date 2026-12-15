@@ -1,5 +1,29 @@
 # 更新日志
 
+## v0.7.3
+
+### 缺陷 A 修复：硬切号 drain 不再把「等待子会话」当成「有回合在跑」
+
+- 新增语义明确的在途回合判定 `hasTurnInFlight(session, bridge)`（`server/paseo-client.ts`）：`status === "running"`、待审批（`attentionReason === "permission"`，回合仍 active、桥接 prompt 请求仍在途）或桥接层存在在途 ACP 工作（`bridge.busy`）。等待子会话（`waitingOn`）与后台工作计数不属于在途回合：中断它们是空操作，其等待订阅也不受 agy 子进程重启影响。
+- 硬切号 drain 及其后续核对（`server/transaction.ts` busyAgents 判定）改用该判定：只要有父会话长时间等待子会话，硬切号不再被无限期卡住（2026-12-15 事故：drain 每轮约 17 秒超时重试 14 次、闸门关闭近 5 分钟）。软切换（空闲预切换）的 pre-commit busyAgents 与最终瞬时核对保留完整 `isSessionBusy` 空闲守卫——预切换是机会主义静默操作，`waitingOn` 预示通知即将到达，此时预切只会推迟通知；缺陷 B 落地后守卫是质量选择而非正确性必需。
+- `isSessionBusy` 其余调用点（回退选号需求组、tick 轮询频率、软切换 pre-lock 与准入、快照需求展示）均为需求启发或空闲守卫，逐一审计后保留原语义，详见发布回报归类表。
+
+### 缺陷 B 修复：切号闸门期间被拒的消息「不丢、不重、按序」补发
+
+- 登记（拒绝点同步落盘）：`runtime/agy-bridge.mjs` 三处拒绝路径（blocked 闸门、closing、ended+closing 保持期）对 `session/prompt`/`session/steer` 统一在回复 BLOCKED_MSG 之前原子写入 `dataDir/blocked-prompts/<at>-<seq>-<blockedId>.json`（agentId、native sessionId、method、时间戳、桥内单调序号、原文本与原始内容块）。closeAll 后控制 socket 已结束但 ACP stdio 仍拒绝最长 120 秒——文件是权威，控制通道只发 best-effort 即时通知（broker 转发 wakeTick）。写失败入内存队列后续补写；顺带修复 `sendControl` 向已结束 socket 写入触发未处理流错误杀死桥接的隐患。
+- 摄入（统一账本）：新模块 `server/blocked-prompts.ts` 读取/确认 spool；`SwitchEngine.ingestBlockedPrompts()` 在启动、每轮 tick 与每次派发前幂等摄入 `pendingResumes`（新 origin `gate-blocked`，`turnId=gate:<blockedId>`，复用 `resumeDedupKey`/`sentKeys` 与两阶段 prepared→dispatched→确认派发，不另起平行机制）。时间线权威富化：定位被拒消息自身的 user_message（最后一条全文匹配且回合未被消费者）得到 `timelineSeqEnd` 边界与 `originalMessageId`；两条 spool 记录指向同一被拒消息（宿主重试）按时间线身份去重。state 更新成功后才删除 spool 文件，任意崩溃点重摄入不丢不重。
+- 派发（结算后按序恰好一次）：事务结算（ready/canceled，含取消与软切放弃，两条放弃路径补 `triggerResumes("all")`）后，每会话仅当更早的 gate-blocked 条目已结算才派发下一条（needs-user-check 头条同样挡队列）；补发原文而非 CONTINUATION_PROMPT。B4 权威判定：合成 messageId 已被消费，或时间线上存在晚于被拒边界、同 originalMessageId 或全文精确匹配且回合已消费/正在跑的 user_message → 记 sentKey 跳过，绝不模糊猜测；部分人工补发不连坐丢弃其余条目。gate-blocked 不用 `hasNewActivityAfterTurn` 丢弃（通知是新信息，会话前进不作废它），`pruneStaleResumes` 与 dispatched 对账同样特化。空文本/超 256KB 文本置 `gateUndeliverable` + needs-user-check 显式 surfaced，不自动截断补发、不被重试按钮重置。
+- 传输门槛沿用既有续跑哲学：会话空闲、桥就绪于当前账号、当前模型组额度新鲜正值；回滚到耗尽账号时通知等待自动切号/额度恢复，不空掷失败回合。与 quota-notice/quota-error 续跑共存：不同 turnId/dedup 键互不重复，补发通知若因额度失败则按其新回合走既有限额续跑。
+- UI/日志：会话明细显示「已登记待补发 / 已补发正在确认 / 排队条数」，needsUserCheck 扩展到会话任一条目；daemon 日志新增 `gate-blocked registered/redelivered/superseded` 结构化行（仅 agentId/blockedId/method/字节数，无邮箱无内容）。
+- schema：`pendingResumeSchema` origin 增加 `gate-blocked`，新增可选 `text`/`gateSeq`/`originalMessageId`/`gateUndeliverable`；旧 state.json 兼容加载，gate-blocked 无 TTL（不丢）。
+
+### 测试
+
+- `tests/transaction.test.ts` 新增 6 个回归：场景 1（waitingOn 空闲父会话硬切号不阻塞、不被中断、结算后通知原文可达，软切对照仍放弃）；场景 2（两条被拒通知按序恰好一次、spool ack 时机、崩溃重摄入不重发；重启 dispatched 未确认不重发、60 秒 surfaced、显式重试原文补发；人工已补发跳过且不丢弃其余；needs-user-check 头条保序、不可补发头条不被自动重试）；场景 3（running / idle+bridge.busy / idle+permission 仍先中断再切，waitingOn 会话不被中断）。既有 51 个断言零削弱。
+- `tests/gate-blocked.test.ts` 新增进程级回归：真实桥接进程闸门拒 2 prompt+1 steer 有序落盘、closing 保持期拒绝落盘、非 prompt 协议操作不登记、broker 重启文件存活、真实 StateStore 摄入→按序原文补发恰好一次→spool 清空；spool 读取排序/坏文件跳过/ack 边界。
+- `tests/paseo-client.test.ts` 新增 `hasTurnInFlight` 与 `gateBlockedAlreadyRedelivered`/`timelineTurnConsumed` 单元断言。
+- 跨端底线不变：`requirements.paseo: ">=0.21.2"`、`@getpaseo/plugin: "0.21.3"`；`server/runtime-assets.generated.ts` 经 `npm run generate:runtime` 同步再生成。
+
 ## v0.7.2
 
 ### 移动端「...」更多菜单直达入口（用户可见变化，PC 端零改动）

@@ -3,11 +3,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { BlockedPromptSpoolEntry } from "../server/blocked-prompts.ts";
 import type { AgentDetail, ManagedSessionSummary, TimelineEntry } from "../server/paseo-client.ts";
 import type { NormalizedAccountQuota } from "../server/quota-store.ts";
 import type { BridgeSnapshot } from "../server/runtime-broker.ts";
-import { deterministicResumeMessageId, StateStore } from "../server/state.ts";
-import { classifyReloadError, SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
+import { deterministicResumeMessageId, resumeDedupKey, StateStore } from "../server/state.ts";
+import { classifyReloadError, CONTINUATION_PROMPT, SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
 import { WinCredError } from "../server/wincred.ts";
 
 interface SimAgent extends AgentDetail {
@@ -49,6 +50,10 @@ function makeHarness(dir: string) {
   // v0.7.1 idle guard: per-session idle-guard fields the host snapshot reports (waitingOn etc.).
   let sessionGuard: Record<string, Partial<ManagedSessionSummary>> = {};
   let closeBridgesResultIds: string[] | null = null;
+  // v0.7.3 defect B: in-memory mirror of the bridge's durable gate-rejection spool.
+  let spoolEntries: BlockedPromptSpoolEntry[] = [];
+  let spoolCounter = 0;
+  const spoolAcked: string[] = [];
   const gateCalls: Array<{ blocked: boolean; allowAgentIds?: string[] }> = [];
   const writeCalls: string[] = [];
   const reloadCalls: string[] = [];
@@ -207,6 +212,10 @@ function makeHarness(dir: string) {
         }
         const b = bridges.get(id);
         if (b) b.busy = false;
+        // v0.7.3: cancelling resolves a pending approval; the host clears the attention signal.
+        if (sessionGuard[id]?.attentionReason === "permission") {
+          sessionGuard = { ...sessionGuard, [id]: { ...sessionGuard[id], attentionReason: null } };
+        }
       },
       reloadAgent: async (id) => {
         reloadCalls.push(id);
@@ -295,6 +304,14 @@ function makeHarness(dir: string) {
         }
         return null;
       },
+      blockedPromptSpool: {
+        read: async () => [...spoolEntries].sort((a, b) =>
+          a.record.at - b.record.at || a.record.seq - b.record.seq || a.record.blockedId.localeCompare(b.record.blockedId)),
+        ack: async (files) => {
+          spoolAcked.push(...files);
+          spoolEntries = spoolEntries.filter((e) => !files.includes(e.file));
+        },
+      },
       ...overrides,
     });
 
@@ -337,6 +354,31 @@ function makeHarness(dir: string) {
     gateCalls,
     writeCalls, reloadCalls, cancelCalls, freshCheckArgs, fallbackCalls, sentMessages,
     agents, bridges, state, setQuota, addAgent, createEngine,
+    spoolAcked,
+    get spoolEntries() { return spoolEntries; },
+    /** Simulates the bridge spooling one gate-rejected prompt/steer at rejection time. */
+    queueBlockedPrompt(input: {
+      agentId: string; text: string; sessionId?: string; at?: number; seq?: number;
+      method?: "session/prompt" | "session/steer"; blockedId?: string;
+    }): BlockedPromptSpoolEntry {
+      const seq = input.seq ?? ++spoolCounter;
+      const record: BlockedPromptSpoolEntry["record"] = {
+        version: 1,
+        blockedId: input.blockedId ?? `blocked-${seq}-${input.agentId}`,
+        agentId: input.agentId,
+        sessionId: input.sessionId ?? null,
+        method: input.method ?? "session/prompt",
+        at: input.at ?? now,
+        seq,
+        text: input.text,
+      };
+      const entry: BlockedPromptSpoolEntry = {
+        file: `${String(record.at).padStart(13, "0")}-${String(record.seq).padStart(6, "0")}-${record.blockedId}.json`,
+        record,
+      };
+      spoolEntries.push(entry);
+      return entry;
+    },
   };
 }
 
@@ -2357,6 +2399,250 @@ test("markSessionReloaded flips an isolated session to verified only on matching
     assert.equal(engine.transaction?.outcomes["s2"]?.verified, true);
     await engine.markSessionReloaded("s-unknown", "acct-b@example.test");
     assert.equal(engine.transaction?.outcomes["s-unknown"], undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.3 scenario 1: hard switch drains past an idle parent waiting on child sessions, and the parent still receives its notification after the switch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-hard-waitingon-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("parent", "idle", "native-parent", "gemini-4-neon");
+    h.addAgent("worker", "running", "native-worker", "gemini-4-neon", "turn-w");
+    // The 2026-12-15 incident shape: the parent is idle but waits on a remote child session.
+    h.sessionGuard = { parent: { waitingOn: 1, backgroundWorkCount: 1 } };
+    const engine = h.createEngine();
+    await engine.initialize();
+
+    // A child-completion notification arrives while the gate is closed: rejected and spooled.
+    h.queueBlockedPrompt({ agentId: "parent", text: "子会话 worker 已完成：结果 OK。", sessionId: "native-parent" });
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, allowInterrupt: true, requiredGroups: ["gemini"] });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.equal(tx?.attemptCount ?? 1, 1, "drain must not enter the wait-timeout retry loop");
+    assert.deepEqual(h.cancelCalls, ["worker"], "the waiting parent has no in-flight turn to interrupt");
+    assert.equal(tx?.outcomes["parent"]?.verified, true);
+    assert.equal(h.gateBlocked, false, "gate open after settlement: notifications can flow again");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+
+    // After settlement the rejected notification redelivers verbatim to the parent, alongside
+    // the normal continuation of the genuinely interrupted worker turn.
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 2);
+    assert.equal(h.sentMessages[0]?.agentId, "worker");
+    assert.equal(h.sentMessages[0]?.text, CONTINUATION_PROMPT);
+    assert.equal(h.sentMessages[1]?.agentId, "parent");
+    assert.equal(h.sentMessages[1]?.text, "子会话 worker 已完成：结果 OK。");
+    assert.equal(h.state.current.pendingResumes.length, 0);
+
+    // Contrast: the SAME waitingOn guard still blocks the opportunistic idle SOFT pre-switch.
+    h.sessionGuard = { parent: { waitingOn: 1 } };
+    await engine.startSwitch({ accountId: "acct-c", targetEmail: "acct-c@example.test", auto: true, softSwitch: true, requiredGroups: ["gemini"] });
+    const soft = await engine.waitSettled();
+    assert.equal(soft?.phase, "canceled");
+    assert.match(soft?.detail ?? "", /已放弃本次空闲预切换/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.3 scenario 2: two gate-rejected notifications redeliver in order exactly once after settlement, and re-ingestion never duplicates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-gate-order-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("parent", "idle", "native-parent", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    const t0 = h.now;
+    const first = h.queueBlockedPrompt({ agentId: "parent", text: "通知一：子会话 A 完成。", sessionId: "native-parent", at: t0, seq: 1 });
+    const second = h.queueBlockedPrompt({ agentId: "parent", text: "通知二：子会话 B 完成。", sessionId: "native-parent", at: t0 + 5, seq: 2 });
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    await engine.processResumes();
+
+    assert.deepEqual(h.sentMessages.map((m) => m.text), ["通知一：子会话 A 完成。", "通知二：子会话 B 完成。"]);
+    assert.equal(h.sentMessages.every((m) => m.agentId === "parent"), true);
+    assert.equal(new Set(h.sentMessages.map((m) => m.messageId)).size, 2, "distinct deterministic message ids");
+    assert.equal(h.state.current.pendingResumes.length, 0);
+    assert.equal(h.state.current.sentKeys.length, 2);
+    assert.deepEqual([...h.spoolAcked].sort(), [first.file, second.file].sort(), "spool files acked only after durable registration");
+
+    // Crash-before-ack simulation: the same records reappear; dedup must prevent any re-send.
+    h.queueBlockedPrompt({ agentId: "parent", text: "通知一：子会话 A 完成。", sessionId: "native-parent", at: t0, seq: 1, blockedId: first.record.blockedId });
+    h.queueBlockedPrompt({ agentId: "parent", text: "通知二：子会话 B 完成。", sessionId: "native-parent", at: t0 + 5, seq: 2, blockedId: second.record.blockedId });
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 2, "no duplicate redelivery after re-ingestion");
+    assert.equal(h.spoolEntries.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.3 scenario 2 restart: a dispatched-but-unconfirmed gate message never double-sends after plugin restart", async () => {
+  // Part A: the send reached the timeline before the crash; restart reconciles to sent.
+  const dirA = await mkdtemp(join(tmpdir(), "tx-gate-restart-a-"));
+  try {
+    const h = makeHarness(dirA);
+    h.addAgent("parent", "idle", "native-parent", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    h.queueBlockedPrompt({ agentId: "parent", text: "通知：子会话完成。", sessionId: "native-parent" });
+    await engine.ingestBlockedPrompts();
+    const entry = h.state.current.pendingResumes[0]!;
+    await h.state.update((draft) => {
+      const r = draft.pendingResumes[0]!;
+      r.dispatchState = "dispatched";
+      r.dispatchedAt = h.now;
+    });
+    h.agents.get("parent")!.entries.push(
+      { turnId: "t-lost-confirm", seqEnd: 50, item: { type: "user_message", clientMessageId: entry.messageId, text: entry.text } },
+      { turnId: "t-lost-confirm", seqEnd: 51, item: { type: "assistant_message" } },
+    );
+    const engine2 = h.createEngine();
+    await engine2.initialize();
+    await engine2.processResumes();
+    assert.equal(h.sentMessages.length, 0, "restart must not re-send an already delivered message");
+    assert.equal(h.state.current.pendingResumes.length, 0);
+    assert.ok(h.state.current.sentKeys.includes(resumeDedupKey("parent", entry.turnId)));
+  } finally {
+    await rm(dirA, { recursive: true, force: true });
+  }
+
+  // Part B: no timeline evidence yet (queued behind other work): stays dispatched, then surfaces
+  // as needs-user-check after the 60s window — never a silent re-send.
+  const dirB = await mkdtemp(join(tmpdir(), "tx-gate-restart-b-"));
+  try {
+    const h = makeHarness(dirB);
+    h.addAgent("parent", "idle", "native-parent", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    h.queueBlockedPrompt({ agentId: "parent", text: "通知：子会话完成。", sessionId: "native-parent" });
+    await engine.ingestBlockedPrompts();
+    const entry = h.state.current.pendingResumes[0]!;
+    await h.state.update((draft) => {
+      const r = draft.pendingResumes[0]!;
+      r.dispatchState = "dispatched";
+      r.dispatchedAt = h.now;
+    });
+    const engine2 = h.createEngine();
+    await engine2.initialize();
+    await engine2.processResumes();
+    assert.equal(h.sentMessages.length, 0);
+    assert.equal(h.state.current.pendingResumes[0]?.dispatchState, "dispatched");
+    h.now += 61_000;
+    await engine2.processResumes();
+    assert.equal(h.sentMessages.length, 0, "timeout surfaces the entry instead of re-sending");
+    assert.equal(h.state.current.pendingResumes[0]?.dispatchState, "needs-user-check");
+    // Explicit user retry with healthy quota delivers the ORIGINAL text exactly once.
+    h.setQuota("acct-a", 0.9, 0.9);
+    await engine2.retryNeedsUserCheck("parent");
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.text, "通知：子会话完成。");
+    assert.equal(h.sentMessages[0]?.messageId, entry.messageId);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+  } finally {
+    await rm(dirB, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.3 scenario 2 superseded: a gate message already redelivered by a human is skipped without discarding the remaining queue", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-gate-superseded-"));
+  try {
+    const h = makeHarness(dir);
+    h.setQuota("acct-a", 0.9, 0.9);
+    h.addAgent("parent", "idle", "native-parent", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    h.queueBlockedPrompt({ agentId: "parent", text: "通知一：子会话 A 完成。", sessionId: "native-parent", seq: 1 });
+    h.queueBlockedPrompt({ agentId: "parent", text: "通知二：子会话 B 完成。", sessionId: "native-parent", seq: 2 });
+    // A human manually re-sent 通知一 with a NEW message id and the turn completed: authoritative
+    // timeline proof. 通知二 was never redelivered and must still go out.
+    h.agents.get("parent")!.entries.push(
+      { turnId: "human-turn", seqEnd: 50, item: { type: "user_message", clientMessageId: "human-new-id", text: "通知一：子会话 A 完成。" } },
+      { turnId: "human-turn", seqEnd: 51, item: { type: "assistant_message" } },
+    );
+    await engine.processResumes();
+    assert.deepEqual(h.sentMessages.map((m) => m.text), ["通知二：子会话 B 完成。"]);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+    assert.equal(h.state.current.sentKeys.length, 2, "the superseded message is dedup-keyed, not re-sent");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.3 scenario 2 ordering: a later gate message waits while the earlier one needs user check, and undeliverable heads are never auto-retried", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-gate-head-"));
+  try {
+    const h = makeHarness(dir);
+    h.setQuota("acct-a", 0.9, 0.9);
+    h.addAgent("parent", "idle", "native-parent", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    h.queueBlockedPrompt({ agentId: "parent", text: "x".repeat(262_145), sessionId: "native-parent", seq: 1 });
+    h.queueBlockedPrompt({ agentId: "parent", text: "通知二", sessionId: "native-parent", seq: 2 });
+    await engine.ingestBlockedPrompts();
+    const head = h.state.current.pendingResumes[0]!;
+    assert.equal(head.dispatchState, "needs-user-check");
+    assert.equal(head.gateUndeliverable, true);
+
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 0, "the queued second message must not overtake the unsettled head");
+    assert.equal(h.state.current.pendingResumes.length, 2);
+
+    // The explicit retry action must not reset an undeliverable head into an auto-send.
+    await engine.retryNeedsUserCheck("parent");
+    assert.equal(h.state.current.pendingResumes[0]?.dispatchState, "needs-user-check");
+    assert.equal(h.sentMessages.length, 0);
+
+    // Once the head is settled manually (removed with its dedup key), the queue advances in order.
+    await h.state.update((draft) => {
+      draft.pendingResumes = draft.pendingResumes.filter((r) => r.turnId !== head.turnId);
+      draft.sentKeys.push(resumeDedupKey("parent", head.turnId));
+    });
+    await engine.processResumes();
+    assert.deepEqual(h.sentMessages.map((m) => m.text), ["通知二"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.7.3 scenario 3: hard switch still interrupts real in-flight turns (running status, bridge busy, pending permission) before switching", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-hard-inflight-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s-run", "running", "native-s-run", "gemini-4-neon", "t-run");
+    // Idle host snapshot but the bridge still has the prompt in flight: a real in-flight turn.
+    h.addAgent("s-busy", "idle", "native-s-busy", "gemini-4-neon");
+    h.bridges.get("s-busy")!.busy = true;
+    h.agents.get("s-busy")!.activeTurn = { turnId: "t-busy", startedAt: "2026-11-26T05:59:00.000Z" };
+    h.agents.get("s-busy")!.entries = [{ turnId: "t-busy", seqEnd: 10, item: { type: "user_message" } }];
+    // Pending approval on an idle-looking session: the turn is still active and interruptible.
+    h.addAgent("s-perm", "idle", "native-s-perm", "gemini-4-neon");
+    h.agents.get("s-perm")!.activeTurn = { turnId: "t-perm", startedAt: "2026-11-26T05:59:00.000Z" };
+    h.agents.get("s-perm")!.entries = [{ turnId: "t-perm", seqEnd: 10, item: { type: "user_message" } }];
+    // Waiting on children only: must NOT be interrupted nor block the drain.
+    h.addAgent("s-wait", "idle", "native-s-wait", "gemini-4-neon");
+    h.sessionGuard = { "s-perm": { attentionReason: "permission" }, "s-wait": { waitingOn: 2 } };
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, allowInterrupt: true, requiredGroups: ["gemini"] });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.deepEqual([...h.cancelCalls].sort(), ["s-busy", "s-perm", "s-run"]);
+    assert.deepEqual([...tx!.interruptedIds].sort(), ["s-busy", "s-perm", "s-run"]);
+    assert.equal(tx?.outcomes["s-wait"]?.verified, true);
+    assert.equal(h.gateBlocked, false);
+
+    // Every interrupted turn continues exactly once after settlement; the waiting session gets none.
+    await engine.processResumes();
+    assert.deepEqual(h.sentMessages.map((m) => m.agentId).sort(), ["s-busy", "s-perm", "s-run"]);
+    assert.equal(h.sentMessages.every((m) => m.text === CONTINUATION_PROMPT), true);
+    assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -3,7 +3,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import test from "node:test";
-import { asCommandArray, isAgyExecutablePath, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultNodeExecutable, resolvePaseoHome, type DaemonHostClient, type HostApi } from "../server/paseo-client.ts";
+import { asCommandArray, gateBlockedAlreadyRedelivered, hasTurnInFlight, isAgyExecutablePath, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, PaseoLocalClient, selectLoopbackDaemonAddress, resolveDefaultNodeExecutable, resolvePaseoHome, timelineTurnConsumed, type DaemonHostClient, type HostApi, type TimelineTail } from "../server/paseo-client.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 import { AGY_BRIDGE } from "../server/runtime-assets.generated.ts";
 
@@ -146,6 +146,76 @@ test("v0.7.1: isSessionBusy treats running, waitingOn > 0, background work and a
   // Fields the host did not send are read as absent, never as NaN-driven true.
   assert.equal(isSessionBusy({ status: "idle" }), false);
   assert.equal(isSessionBusy({ status: "idle", waitingOn: Number.NaN }), false);
+});
+
+test("v0.7.3: hasTurnInFlight covers running turns, pending approvals and in-flight bridge work, but never waitingOn/background guards", () => {
+  const idle = { status: "idle", attentionReason: null } as const;
+  assert.equal(hasTurnInFlight(idle), false);
+  assert.equal(hasTurnInFlight({ ...idle, status: "running" }), true);
+  // A pending approval keeps the turn active: it must be interrupted before a hard switch.
+  assert.equal(hasTurnInFlight({ ...idle, attentionReason: "permission" }), true);
+  assert.equal(hasTurnInFlight({ ...idle, attentionReason: "finished" }), false);
+  assert.equal(hasTurnInFlight({ ...idle, attentionReason: "error" }), false);
+  // The bridge sees the in-flight prompt before the host snapshot flips to running.
+  assert.equal(hasTurnInFlight(idle, { busy: true }), true);
+  assert.equal(hasTurnInFlight(idle, { busy: false }), false);
+  assert.equal(hasTurnInFlight(idle, null), false);
+  // Waiting on child sessions / background work is NOT an in-flight turn (defect A):
+  // interrupting it is a no-op and it must never block the hard-switch drain.
+  const waiting = { status: "idle", attentionReason: null, waitingOn: 3, backgroundWorkCount: 2 };
+  assert.equal(hasTurnInFlight(waiting), false);
+  assert.equal(hasTurnInFlight({ status: "error", attentionReason: null }), false);
+  assert.equal(hasTurnInFlight({ status: "closed", attentionReason: null }), false);
+});
+
+test("v0.7.3: gateBlockedAlreadyRedelivered requires a consumed same-id or exact-text user_message newer than the rejected one", () => {
+  const tail = (entries: TimelineTail["entries"], activeTurnId?: string): TimelineTail => ({
+    agent: { id: "a", provider: "antigravity", status: "idle", activeTurn: activeTurnId ? { turnId: activeTurnId } : null },
+    entries,
+  });
+  const resume = { text: "通知：子会话完成。", originalMessageId: "orig-id", timelineSeqEnd: 10 };
+  // The rejected message itself (failed turn, no output) never counts as redelivery.
+  assert.equal(gateBlockedAlreadyRedelivered(tail([
+    { turnId: "t-rejected", seqEnd: 10, item: { type: "user_message", clientMessageId: "orig-id", text: resume.text } },
+  ]), resume), false);
+  // A human re-send with a NEW id and a completed turn: exact text match, newer seq → redelivered.
+  assert.equal(gateBlockedAlreadyRedelivered(tail([
+    { turnId: "t-rejected", seqEnd: 10, item: { type: "user_message", clientMessageId: "orig-id", text: resume.text } },
+    { turnId: "t-human", seqEnd: 20, item: { type: "user_message", clientMessageId: "human-id", text: resume.text } },
+    { turnId: "t-human", seqEnd: 21, item: { type: "assistant_message" } },
+  ]), resume), true);
+  // Same original id consumed by a later turn also counts.
+  assert.equal(gateBlockedAlreadyRedelivered(tail([
+    { turnId: "t-retry", seqEnd: 30, item: { type: "user_message", clientMessageId: "orig-id", text: "different text" } },
+    { turnId: "t-retry", seqEnd: 31, item: { type: "turn_completed" } },
+  ]), resume), true);
+  // An unconsumed newer identical message (queued, no output yet) is NOT proof of redelivery.
+  assert.equal(gateBlockedAlreadyRedelivered(tail([
+    { turnId: "t-queued", seqEnd: 40, item: { type: "user_message", clientMessageId: "other-id", text: resume.text } },
+  ]), resume), false);
+  // ...unless its turn is the active turn right now.
+  assert.equal(gateBlockedAlreadyRedelivered(tail([
+    { turnId: "t-queued", seqEnd: 40, item: { type: "user_message", clientMessageId: "other-id", text: resume.text } },
+  ], "t-queued"), resume), true);
+  // Older identical consumed messages (before the rejection boundary) never count.
+  assert.equal(gateBlockedAlreadyRedelivered(tail([
+    { turnId: "t-old", seqEnd: 5, item: { type: "user_message", clientMessageId: "old-id", text: resume.text } },
+    { turnId: "t-old", seqEnd: 6, item: { type: "assistant_message" } },
+  ]), resume), false);
+  // Similar-but-not-identical text is not a match (no fuzzy guessing).
+  assert.equal(gateBlockedAlreadyRedelivered(tail([
+    { turnId: "t-other", seqEnd: 50, item: { type: "user_message", clientMessageId: "x", text: resume.text + "（另一条）" } },
+    { turnId: "t-other", seqEnd: 51, item: { type: "assistant_message" } },
+  ]), resume), false);
+  // timelineTurnConsumed: a failed turn without output is not consumed; agent_message echoes don't count.
+  assert.equal(timelineTurnConsumed(tail([
+    { turnId: "t", seqEnd: 1, item: { type: "user_message" } },
+    { turnId: "t", seqEnd: 2, item: { type: "tool_call", name: "agent_message" } },
+  ]), "t", 1), false);
+  assert.equal(timelineTurnConsumed(tail([
+    { turnId: "t", seqEnd: 1, item: { type: "user_message" } },
+    { turnId: "t", seqEnd: 2, item: { type: "reasoning" } },
+  ]), "t", 1), true);
 });
 
 test("isStandardAgyLaunchCommand accepts the built-in launch and rejects custom adaptations", () => {

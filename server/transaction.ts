@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { hasNewActivityAfterTurn, isSessionBusy, timelineHasMessageId, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
+import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight, isSessionBusy, timelineHasMessageId, timelineTurnConsumed, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
 import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota, type WindowReading } from "./quota-store.ts";
 import type { BridgeSnapshot } from "./runtime-broker.ts";
-import { deterministicResumeMessageId, resumeDedupKey, type PendingResume, type StateStore, type SwitchTransaction } from "./state.ts";
+import { gateBlockedTurnId, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord } from "./blocked-prompts.ts";
+import { deterministicResumeMessageId, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, type PendingResume, type StateStore, type SwitchTransaction } from "./state.ts";
 import { WinCredError } from "./wincred.ts";
 
 export const CONTINUATION_PROMPT =
@@ -99,6 +100,16 @@ export interface TransactionDeps {
     requiredGroups?: readonly string[];
     reason: string;
   }) => Promise<{ accountId: string; email: string; requiredGroups?: string[] } | null>;
+  /**
+   * v0.7.3 defect B: durable spool of gate-rejected prompts written by the bridge at the
+   * rejection site. `read` lists records in rejection order; `ack` deletes files whose records
+   * are durably registered (or deduped) in state.json. Optional so pure engine tests can run
+   * without a spool; production always wires it.
+   */
+  blockedPromptSpool?: {
+    read: () => Promise<readonly BlockedPromptSpoolEntry[]>;
+    ack: (files: readonly string[]) => Promise<void>;
+  };
   onChanged?: () => void;
 }
 
@@ -161,6 +172,9 @@ export class SwitchEngine {
 
   async initialize(): Promise<void> {
     await this.#deps.state.load();
+    // v0.7.3 defect B: register any gate-rejected prompts spooled before this plugin instance
+    // started (survives plugin restarts and bridge deaths); dispatch waits for settlement.
+    await this.ingestBlockedPrompts().catch(() => undefined);
     const tx = this.transaction;
     if (!tx) {
       this.#deps.setGate(false);
@@ -736,6 +750,117 @@ export class SwitchEngine {
   }
 
   /**
+   * v0.7.3 defect B: ingest the bridge's durable spool of gate-rejected prompts into the
+   * unified `pendingResumes` ledger (origin "gate-blocked"). Idempotent at every crash point:
+   * dedup by sentKeys + existing entries, files acked only after the state update succeeds.
+   * Runs at startup, on every tick, and before every dispatch round, so registration never
+   * waits for settlement while dispatch always does.
+   */
+  async ingestBlockedPrompts(): Promise<void> {
+    const spool = this.#deps.blockedPromptSpool;
+    if (!spool || this.#disposed) return;
+    let entries: readonly BlockedPromptSpoolEntry[];
+    try {
+      entries = await spool.read();
+    } catch {
+      return;
+    }
+    if (!entries.length) return;
+    const acked: string[] = [];
+    for (const { file, record } of entries) {
+      try {
+        if (await this.#recordBlockedPrompt(record)) acked.push(file);
+      } catch {
+        // State write failed: keep the file; the next round re-ingests it (dedup-safe).
+      }
+    }
+    if (acked.length) await spool.ack(acked).catch(() => undefined);
+  }
+
+  /**
+   * Registers one rejected message. Returns true when the record is fully handled (registered,
+   * or deduped against sentKeys / an existing entry / the same rejected message already
+   * registered under another blockedId). Enrichment from the timeline is best-effort and never
+   * blocks registration.
+   */
+  async #recordBlockedPrompt(record: BlockedPromptSpoolRecord): Promise<boolean> {
+    const turnId = gateBlockedTurnId(record.blockedId);
+    const dedup = resumeDedupKey(record.agentId, turnId);
+    const state = this.#deps.state.current;
+    if (state.sentKeys.includes(dedup)) return true;
+    if (state.pendingResumes.some((r) => r.agentId === record.agentId && r.turnId === turnId)) return true;
+
+    // Authoritative enrichment: locate the rejected message's own user_message — the LAST
+    // exact-text match whose turn was NOT consumed (a rejected turn fails without output).
+    // Its seqEnd is the "newer than" boundary for redelivery detection; its clientMessageId
+    // detects a same-id re-send by the host. All matches consumed -> boundary 0, and the
+    // dispatch-time scan will recognize the message as already redelivered.
+    let timelineSeqEnd = 0;
+    let originalMessageId: string | undefined;
+    let modelId: string | undefined;
+    const tail = await this.#deps.fetchTailTimeline(record.agentId).catch(() => null);
+    if (tail?.agent && !tail.agent.archivedAt) {
+      modelId = tail.agent.model ?? undefined;
+      if (record.text) {
+        for (let i = tail.entries.length - 1; i >= 0; i--) {
+          const entry = tail.entries[i]!;
+          if (entry.item.type !== "user_message" || entry.item.text !== record.text || !entry.turnId) continue;
+          if (timelineTurnConsumed(tail, entry.turnId, entry.seqEnd)) continue;
+          timelineSeqEnd = entry.seqEnd;
+          originalMessageId = entry.item.clientMessageId ?? entry.item.messageId;
+          break;
+        }
+      }
+    }
+
+    // Two spool records describing the SAME rejected message (e.g. the host retried one send
+    // while gated) are deduped by authoritative timeline identity inside the atomic state
+    // update below, never by guesswork.
+
+    const oversized = record.text.length > GATE_BLOCKED_TEXT_MAX;
+    const undeliverable = oversized || record.text.length === 0;
+    const registered = await this.#deps.state.update((draft): { next: typeof draft; result: boolean } | void => {
+      if (draft.sentKeys.includes(dedup)) return;
+      if (draft.pendingResumes.some((r) => r.agentId === record.agentId && r.turnId === turnId)) return;
+      const sameMessage = draft.pendingResumes.some((r) =>
+        r.agentId === record.agentId && r.origin === "gate-blocked" && (
+          (Boolean(originalMessageId) && r.originalMessageId === originalMessageId) ||
+          (timelineSeqEnd > 0 && r.timelineSeqEnd === timelineSeqEnd && r.text === record.text)
+        ));
+      if (sameMessage) return;
+      draft.pendingResumes.push({
+        agentId: record.agentId,
+        turnId,
+        origin: "gate-blocked",
+        nativeIds: record.sessionId ? [record.sessionId] : [],
+        ...(modelId ? { modelId } : {}),
+        timelineSeqEnd,
+        createdAt: record.at,
+        confirmed: true,
+        dispatchState: undeliverable ? "needs-user-check" : "pending",
+        messageId: deterministicResumeMessageId(record.agentId, turnId),
+        text: record.text.slice(0, GATE_BLOCKED_TEXT_MAX),
+        gateSeq: record.seq,
+        ...(originalMessageId ? { originalMessageId } : {}),
+        ...(undeliverable ? {
+          gateUndeliverable: true,
+          lastError: oversized
+            ? "闸门拒绝的消息超出自动补发长度上限，请人工核对原文后补发。"
+            : "闸门拒绝的消息不含可补发的文本内容，请人工核对后补发。",
+        } : {}),
+      });
+      return { next: draft, result: true };
+    });
+    if (registered && !undeliverable) {
+      console.warn("[antigravity-accounts] gate-blocked registered " + JSON.stringify({
+        agentId: record.agentId, blockedId: record.blockedId, method: record.method, bytes: record.text.length,
+      }));
+    }
+    this.#deps.onChanged?.();
+    return true;
+  }
+
+  /**
    * Confirms or discards unconfirmed `quota-notice` entries once a fresh quota reading proves or
    * disproves exhaustion. Notices are retained PER ACCOUNT: newer turns in a continuously running
    * session no longer flush them (expiry is handled by the state-store TTL, archived/deleted
@@ -798,17 +923,34 @@ export class SwitchEngine {
     if (this.#resumePromise) {
       await this.#resumePromise.catch(() => undefined);
     }
-    if (this.#disposed || this.#job) return;
-    const tx = this.transaction;
-    if (tx && !["ready", "canceled"].includes(tx.phase)) return;
-    const pendingAll = this.#deps.state.current.pendingResumes.filter((r) =>
-      (!onlyAgentIds || onlyAgentIds.includes(r.agentId)) &&
-      r.confirmed &&
-      r.dispatchState !== "needs-user-check",
-    );
-    if (!pendingAll.length) return;
-
+    // The check-and-set of #resumePromise MUST stay synchronous (no awaits between the wait
+    // above and the assignment below), or concurrent callers dispatch the same entry twice.
+    // v0.7.3 defect B: ingestion runs INSIDE the serialized round — registration never waits
+    // for settlement, and every dispatch path (tick, post-settlement trigger, manual RPC) sees
+    // the same unified ledger.
     const run = (async () => {
+      await this.ingestBlockedPrompts().catch(() => undefined);
+      if (this.#disposed || this.#job) return;
+      const tx = this.transaction;
+      if (tx && !["ready", "canceled"].includes(tx.phase)) return;
+      const pendingAll = this.#deps.state.current.pendingResumes.filter((r) =>
+        (!onlyAgentIds || onlyAgentIds.includes(r.agentId)) &&
+        r.confirmed &&
+        r.dispatchState !== "needs-user-check",
+      );
+      if (!pendingAll.length) return;
+
+      // v0.7.3 defect B2: per-agent ordering — a gate-blocked entry may dispatch only when no
+      // EARLIER gate-blocked entry of the same session is still unsettled (a needs-user-check
+      // head also holds the queue). Recomputed per entry so the next message dispatches in the
+      // same round once its predecessor settles: "no loss, no duplicate, in order".
+      const gateBlockedByEarlier = (resume: PendingResume): boolean => {
+        const list = this.#deps.state.current.pendingResumes;
+        const idx = list.findIndex((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+        if (idx === -1) return false;
+        return list.some((r, i) => i < idx && r.agentId === resume.agentId && r.origin === "gate-blocked");
+      };
+
       const currentEmail = await this.#deps.readCurrentEmail(false);
       if (!currentEmail) return;
       const activeAccount = this.#deps.getAccountByEmail(currentEmail);
@@ -823,6 +965,7 @@ export class SwitchEngine {
 
       for (const resume of pendingAll) {
         if (this.#disposed || this.#job) break;
+        if (resume.origin === "gate-blocked" && gateBlockedByEarlier(resume)) continue;
         await this.#processOneResume(resume, currentEmail, activeAccount.id, activeQuota, tx);
       }
     })().finally(() => {
@@ -835,7 +978,7 @@ export class SwitchEngine {
   async retryNeedsUserCheck(agentId: string): Promise<void> {
     await this.#deps.state.update((draft) => {
       for (const r of draft.pendingResumes) {
-        if (r.agentId === agentId && r.dispatchState === "needs-user-check") {
+        if (r.agentId === agentId && r.dispatchState === "needs-user-check" && !r.gateUndeliverable) {
           r.dispatchState = "pending";
           r.dispatchedAt = undefined;
           r.lastError = undefined;
@@ -853,8 +996,20 @@ export class SwitchEngine {
     if (!staleCandidates.length) return;
     for (const r of staleCandidates) {
       const tail = await this.#deps.fetchTailTimeline(r.agentId).catch(() => null);
-      if (tail && (!tail.agent || tail.agent.archivedAt || timelineHasMessageId(tail, r.messageId) ||
-          hasNewActivityAfterTurn(tail, r.turnId, r.lastUserMessageAt))) {
+      if (!tail) continue;
+      if (!tail.agent || tail.agent.archivedAt) {
+        await this.#removePending(r.agentId, r.turnId, true);
+        continue;
+      }
+      if (r.origin === "gate-blocked") {
+        // Synthetic gate turnIds never appear in the timeline; only authoritative redelivery
+        // evidence settles them (hasNewActivityAfterTurn would misfire on any active turn).
+        if (timelineHasMessageId(tail, r.messageId) || gateBlockedAlreadyRedelivered(tail, r)) {
+          await this.#removePending(r.agentId, r.turnId, true);
+        }
+        continue;
+      }
+      if (timelineHasMessageId(tail, r.messageId) || hasNewActivityAfterTurn(tail, r.turnId, r.lastUserMessageAt)) {
         await this.#removePending(r.agentId, r.turnId, true);
       }
     }
@@ -887,6 +1042,8 @@ export class SwitchEngine {
       detail: "已取消切换。",
       completedAt: this.#now(),
     });
+    // v0.7.3 defect B2: cancellation is a settlement too — redeliver gate-rejected messages.
+    this.#triggerResumes("all");
   }
 
   async #abortSoftSwitch(tx: SwitchTransaction, detail: string): Promise<void> {
@@ -898,6 +1055,7 @@ export class SwitchEngine {
       detail,
       completedAt: this.#now(),
     });
+    this.#triggerResumes("all");
   }
 
   async #runSwitch(initialTx: SwitchTransaction, api?: HostApi): Promise<void> {
@@ -1115,7 +1273,14 @@ export class SwitchEngine {
 
         const busyAgents = live.filter((s) => {
           const b = bridgeByAgent.get(s.id);
-          return isSessionBusy(s) || Boolean(b?.busy);
+          // v0.7.3 defect A: a HARD switch drains only real in-flight turns — waiting on child
+          // sessions or background work never blocks it (interrupting such a session is a
+          // no-op and its wait subscriptions survive the agy child restart). The pre-commit
+          // idle SOFT pre-switch keeps the full idle guard: it is opportunistic and must stay
+          // silent, and with defect B fixed a racing notification is delayed, never lost.
+          return isPreCommitSoftSwitch()
+            ? isSessionBusy(s) || Boolean(b?.busy)
+            : hasTurnInFlight(s, b);
         });
         if (isPreCommitSoftSwitch() && busyAgents.length > 0) {
           await this.#abortSoftSwitch(currentTx, "检测到会话已开始运行，已放弃本次空闲预切换。");
@@ -1710,7 +1875,14 @@ export class SwitchEngine {
         await this.#markSent(resume);
         return;
       }
-      if (tail && (!tail.agent || tail.agent.archivedAt || hasNewActivityAfterTurn(tail, resume.turnId, resume.lastUserMessageAt))) {
+      if (resume.origin === "gate-blocked") {
+        // A gate-blocked message is settled by authoritative redelivery evidence only — a new
+        // unrelated turn does not invalidate it (synthetic turnId never appears in timeline).
+        if (tail && (!tail.agent || tail.agent.archivedAt || gateBlockedAlreadyRedelivered(tail, resume))) {
+          await this.#removePending(resume.agentId, resume.turnId, true);
+          return;
+        }
+      } else if (tail && (!tail.agent || tail.agent.archivedAt || hasNewActivityAfterTurn(tail, resume.turnId, resume.lastUserMessageAt))) {
         await this.#removePending(resume.agentId, resume.turnId, true);
         return;
       }
@@ -1724,6 +1896,12 @@ export class SwitchEngine {
         });
       }
       return;
+    }
+
+    // v0.7.3 defect B: gate-rejected messages redeliver their ORIGINAL text after settlement,
+    // independent of which account is now active (the message content is account-agnostic).
+    if (resume.origin === "gate-blocked") {
+      return this.#processGateBlockedResume(resume, currentEmail, activeQuota);
     }
 
     // Eligibility checks for `pending` resumes: never resume a switch-interrupted turn on the original exhausted account.
@@ -1834,6 +2012,131 @@ export class SwitchEngine {
       await this.#sleep(250);
       const checkTail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
       if (checkTail && timelineHasMessageId(checkTail, resume.messageId)) {
+        await this.#markSent(resume);
+        return;
+      }
+    }
+  }
+
+  /**
+   * v0.7.3 defect B: dispatch one gate-rejected message after settlement. Differences from
+   * quota/switch continuation resumes:
+   * - sends the ORIGINAL rejected text verbatim (never CONTINUATION_PROMPT);
+   * - no account-history eligibility and no hasNewActivityAfterTurn drop — a notification is
+   *   new information, the session moving on does not invalidate it, and a partial manual
+   *   re-send must not discard the remaining queued messages;
+   * - authoritative timeline proof of prior redelivery (B4) before every send;
+   * - per-session ordering is enforced by the caller (processResumes).
+   * Transport eligibility (idle agent, bridge ready on the current account, fresh positive
+   * quota) and the two-phase prepared→dispatched→confirm exactly-once protocol are shared with
+   * the existing resumes, so quota-notice continuation coexists without duplication (distinct
+   * turnId/dedup keys; a redelivered notification that fails on quota becomes a normal
+   * quota-error resume of its NEW turn).
+   */
+  async #processGateBlockedResume(
+    resume: PendingResume,
+    currentEmail: string,
+    activeQuota: NormalizedAccountQuota | undefined,
+  ): Promise<void> {
+    // Undeliverable payloads (empty/oversized) are surfaced for manual handling, never auto-sent.
+    if (resume.gateUndeliverable) return;
+    const tail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+    const agent = tail?.agent;
+    if (!agent || agent.archivedAt) {
+      await this.#removePending(resume.agentId, resume.turnId, true);
+      return;
+    }
+    if (timelineHasMessageId(tail, resume.messageId) || gateBlockedAlreadyRedelivered(tail, resume)) {
+      console.warn("[antigravity-accounts] gate-blocked superseded " + JSON.stringify({
+        agentId: resume.agentId, turnId: resume.turnId,
+      }));
+      await this.#removePending(resume.agentId, resume.turnId, true);
+      return;
+    }
+    if (agent.activeTurn || agent.pendingPermissions?.length || !["idle", "closed", "error"].includes(agent.status)) {
+      return;
+    }
+
+    if (!activeQuota || activeQuota.forbidden || activeQuota.restricted) return;
+    const modelId = agent.model ?? resume.modelId;
+    const groupId = resolveGroupForModel(modelId, activeQuota.groups);
+    const group = groupId ? activeQuota.groups.find((g) => g.groupId === groupId) : activeQuota.groups[0];
+    if (!group) return;
+    const now = this.#now();
+    const hasPositive = [group.w5h, group.weekly].every((w) =>
+      isWindowUsable(w, now, ACTIVE_FRESH_MAX_AGE_MS) && w.remaining > 0,
+    );
+    if (!hasPositive) return;
+
+    let bridge = this.#deps.bridges().find((b) => b.agentId === resume.agentId);
+    if (!bridge || !bridge.ready || !sameEmail(bridge.email, currentEmail) || agent.status !== "idle") {
+      try {
+        await this.#deps.reloadAgent(resume.agentId);
+        const verified = await this.#waitForBridge(resume.agentId, currentEmail, resume.nativeIds, 8_000);
+        if (!verified.verified) return;
+      } catch (error) {
+        if (classifyReloadError(error) === "workspace-missing") {
+          await this.#deps.state.update((draft) => {
+            const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+            if (item) {
+              item.dispatchState = "needs-user-check";
+              item.lastError = "会话工作目录不存在，无法自动补发闸门消息，请修复目录后手动补发或归档会话。";
+            }
+          });
+        }
+        return;
+      }
+      bridge = this.#deps.bridges().find((b) => b.agentId === resume.agentId);
+      if (!bridge?.ready || bridge.busy || !sameEmail(bridge.email, currentEmail)) return;
+    }
+
+    await this.#deps.state.update((draft) => {
+      const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+      if (item && item.dispatchState === "pending") item.dispatchState = "prepared";
+    });
+
+    const latestTail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+    if (!latestTail?.agent || latestTail.agent.status !== "idle" || latestTail.agent.activeTurn ||
+        timelineHasMessageId(latestTail, resume.messageId) || gateBlockedAlreadyRedelivered(latestTail, resume)) {
+      await this.#deps.state.update((draft) => {
+        const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+        if (item && item.dispatchState === "prepared") item.dispatchState = "pending";
+      });
+      return;
+    }
+
+    const dispatchedAt = this.#now();
+    await this.#deps.state.update((draft) => {
+      const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+      if (item && item.dispatchState === "prepared") {
+        item.dispatchState = "dispatched";
+        item.dispatchedAt = dispatchedAt;
+      }
+    });
+
+    try {
+      await this.#deps.sendResumeMessage(resume.agentId, resume.messageId, resume.text ?? "");
+    } catch (error) {
+      // Only roll back to pending on definite pre-send schema/client rejections.
+      if (error instanceof Error && (error.name === "ZodError" || error.message.includes("Update the Paseo host"))) {
+        await this.#deps.state.update((draft) => {
+          const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+          if (item && item.dispatchState === "dispatched") {
+            item.dispatchState = "pending";
+            item.dispatchedAt = undefined;
+          }
+        });
+      }
+      return;
+    }
+
+    for (let i = 0; i < 6; i++) {
+      await this.#sleep(250);
+      const checkTail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+      if (checkTail && timelineHasMessageId(checkTail, resume.messageId)) {
+        console.warn("[antigravity-accounts] gate-blocked redelivered " + JSON.stringify({
+          agentId: resume.agentId, turnId: resume.turnId,
+        }));
         await this.#markSent(resume);
         return;
       }

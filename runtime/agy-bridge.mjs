@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants as fsConstants, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
@@ -256,6 +256,70 @@ async function runAcp(resolvedPath) {
   await mkdir(logDir, { recursive: true, mode: 0o700 });
   const logPath = join(logDir, `${process.pid}-${randomUUID()}.log`);
 
+  // v0.7.3 defect B: durable spool of gate-rejected prompts/steers. The control socket is NOT
+  // reliable for registration (after closeAll the bridge ends it while the ACP stdio keeps
+  // rejecting for up to 120s), so every rejection is written to disk BEFORE the error reply.
+  // The plugin server ingests these files into its unified pendingResumes ledger and deletes
+  // them only after the state update succeeds; dedup makes re-ingestion idempotent.
+  const spoolDir = join(directory, 'blocked-prompts');
+  await mkdir(spoolDir, { recursive: true, mode: 0o700 });
+  let blockedSeq = 0;
+  const pendingSpoolWrites = [];
+
+  function blockedPromptText(params) {
+    if (typeof params?.text === 'string' && params.text) return params.text;
+    const blocks = Array.isArray(params?.prompt) ? params.prompt : [];
+    let text = '';
+    for (const block of blocks) {
+      if (block && block.type === 'text' && typeof block.text === 'string') text += block.text;
+    }
+    return text;
+  }
+
+  function persistBlockedPrompt(record) {
+    const file = join(spoolDir, `${String(record.at).padStart(13, '0')}-${String(record.seq).padStart(6, '0')}-${record.blockedId}.json`);
+    const tmp = `${file}.tmp`;
+    try {
+      mkdirSync(spoolDir, { recursive: true, mode: 0o700 });
+      writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+      renameSync(tmp, file);
+      return true;
+    } catch {
+      try { unlinkSync(tmp); } catch {}
+      return false;
+    }
+  }
+
+  function flushPendingSpoolWrites() {
+    const retry = pendingSpoolWrites.splice(0, pendingSpoolWrites.length);
+    for (const record of retry) {
+      if (!persistBlockedPrompt(record)) pendingSpoolWrites.push(record);
+    }
+  }
+
+  function registerBlockedPrompt(frame) {
+    if (frame.method !== 'session/prompt' && frame.method !== 'session/steer') return;
+    // Without an agentId there is no redelivery target; nothing durable can be recorded.
+    if (!agentId) return;
+    if (pendingSpoolWrites.length) flushPendingSpoolWrites();
+    const params = frame.params ?? {};
+    const record = {
+      version: 1,
+      blockedId: randomUUID(),
+      agentId,
+      sessionId: typeof params.sessionId === 'string' ? params.sessionId : null,
+      method: frame.method,
+      at: Date.now(),
+      seq: ++blockedSeq,
+      text: blockedPromptText(params),
+      prompt: Array.isArray(params.prompt) ? params.prompt : undefined,
+    };
+    if (!persistBlockedPrompt(record)) pendingSpoolWrites.push(record);
+    // Best-effort immediacy notification; the spool file remains the authority when the
+    // socket is down (closing hold, plugin reload).
+    sendControl({ type: 'blocked-prompt', agentId, blockedId: record.blockedId, at: record.at });
+  }
+
   const launchArgs = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--log-file') i++;
@@ -288,7 +352,9 @@ async function runAcp(resolvedPath) {
   });
 
   function sendControl(payload) {
-    if (!socket || socket.destroyed) return false;
+    // After closeAll the bridge ends its control socket but keeps serving the ACP stdio;
+    // writing to an ended socket emits an unhandled stream error and kills the bridge.
+    if (!socket || socket.destroyed || socket.writableEnded || !socket.writable) return false;
     try {
       socket.write(`${JSON.stringify(payload)}\n`);
       return true;
@@ -368,6 +434,7 @@ async function runAcp(resolvedPath) {
         if (pendingQuotaStop && sendControl(pendingQuotaStop)) {
           pendingQuotaStop = null;
         }
+        if (pendingSpoolWrites.length) flushPendingSpoolWrites();
       });
       reader.on('line', (line) => {
         try {
@@ -421,6 +488,7 @@ async function runAcp(resolvedPath) {
     try { frame = readFrame(line); } catch { return; }
     if (ended) {
       if (closing && frame.method && frame.id !== undefined) {
+        registerBlockedPrompt(frame);
         output({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: BLOCKED_MSG } });
       }
       return;
@@ -456,10 +524,12 @@ async function runAcp(resolvedPath) {
 
     const isPrompt = frame.method === 'session/prompt' || frame.method === 'session/steer';
     if (isPrompt && (closing || blocked)) {
+      registerBlockedPrompt(frame);
       output({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: BLOCKED_MSG } });
       return;
     }
     if (closing) {
+      registerBlockedPrompt(frame);
       output({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: BLOCKED_MSG } });
       return;
     }

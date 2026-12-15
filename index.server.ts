@@ -9,6 +9,7 @@ import {
 } from "./server/election.ts";
 import { AccountProvider } from "./server/account-provider.ts";
 import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
+import { ackBlockedPromptSpool, readBlockedPromptSpool } from "./server/blocked-prompts.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
 import { maskEmails, readErrorLogTail } from "./server/error-log.ts";
@@ -396,6 +397,13 @@ export default function contribute(server: PluginServerContext) {
 
   const broker = new RuntimeBroker(dataDir, {
     onChanged: notifySubscribers,
+    onBlockedPrompt: () => {
+      // v0.7.3 defect B: the bridge spooled a gate-rejected prompt. The file is the authority;
+      // wake the tick so ingestion (and the "已登记待补发" UI line) does not wait a full round.
+      if (disposed) return;
+      notifySubscribers();
+      wakeTick();
+    },
     onPokeQuotaCheck: (event) => {
       if (disposed || !launchManaged()) return;
       const now = Date.now();
@@ -663,6 +671,11 @@ export default function contribute(server: PluginServerContext) {
         requiredGroups: decision.requiredGroups,
       };
     },
+    // v0.7.3 defect B: durable rejection spool written by the bridge under the plugin data dir.
+    blockedPromptSpool: {
+      read: () => readBlockedPromptSpool(dataDir),
+      ack: (files) => ackBlockedPromptSpool(dataDir, files),
+    },
     onChanged: notifySubscribers,
   });
 
@@ -922,6 +935,10 @@ export default function contribute(server: PluginServerContext) {
     try {
       await initialized;
       if (disposed || hostProblem) return;
+
+      // v0.7.3 defect B: ingest gate-rejected prompt registrations even mid-transaction, so
+      // the ledger and UI stay current while the gate is closed; dispatch waits for settlement.
+      await engine.ingestBlockedPrompts().catch(() => undefined);
 
       const now = Date.now();
       if (!quotaStore.accounts().length || now - lastSyncedAccountsAt >= 60_000) {
@@ -1519,7 +1536,9 @@ export default function contribute(server: PluginServerContext) {
       hostHealth,
       sessions: sessionsCache.filter((s) => !s.archived).map((s) => {
         const b = bridgeByAgent.get(s.id);
-        const resume = state.pendingResumes.find((r) => r.agentId === s.id);
+        const sessionResumes = state.pendingResumes.filter((r) => r.agentId === s.id);
+        const resume = sessionResumes[0];
+        const gateBlocked = sessionResumes.filter((r) => r.origin === "gate-blocked");
         const outcome = tx?.outcomes[s.id];
         const canReload = Boolean(runtimeManaged && !hostProblem && !authorization && !engine.inFlight &&
           (s.status === "error" || outcome?.skipped || !b?.ready || (b?.email && activeEmail && !sameEmail(b.email, activeEmail))));
@@ -1533,17 +1552,23 @@ export default function contribute(server: PluginServerContext) {
         }
         if (resume) {
           if (resume.dispatchState === "needs-user-check") detailParts.push(resume.lastError ?? "续跑待人工确认，可点击补发。");
+          else if (resume.origin === "gate-blocked") {
+            detailParts.push(resume.dispatchState === "dispatched"
+              ? "切号闸门拒绝的消息已补发，正在确认回复。"
+              : "切号闸门拒绝的消息已登记待补发，事务结算后按原顺序自动补发。");
+          }
           else if (!resume.confirmed) detailParts.push("已记录限额提示，等待核实额度。");
           else if (resume.dispatchState === "dispatched") detailParts.push("已发送续跑，正在确认回复。");
           else detailParts.push("已记录中断，等待切号并核验后自动续跑。");
         }
+        if (gateBlocked.length > 1) detailParts.push(`另有 ${gateBlocked.length - 1} 条闸门拒绝消息按序排队待补发。`);
         return {
           id: s.id,
           title: s.title,
           phase: s.status,
           accountEmail: b?.email ?? null,
           ...(detailParts.length ? { detail: detailParts.join(" ") } : {}),
-          ...(resume?.dispatchState === "needs-user-check" ? { needsUserCheck: true } : {}),
+          ...(sessionResumes.some((r) => r.dispatchState === "needs-user-check") ? { needsUserCheck: true } : {}),
           ...(s.status === "error" || outcome?.skipped || (tx?.phase === "recovery" && outcome && !outcome.verified) ? { attention: true } : {}),
           ...(canReload ? { canReload: true } : {}),
         };

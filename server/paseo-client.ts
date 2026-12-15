@@ -43,6 +43,28 @@ export function isSessionBusy(
     || session.attentionReason === "permission";
 }
 
+/**
+ * v0.7.3 in-flight-turn predicate (hard-switch drain). Unlike the `isSessionBusy` idle guard,
+ * this answers ONLY "does this session have a turn that has not ended":
+ * - lifecycle `running` (the 0.21.3 protocol has no separate waiting status);
+ * - a pending approval (`attentionReason === "permission"`): the turn stays active while the
+ *   provider waits for the user, the bridge keeps the prompt request in flight, and cancel
+ *   resolves it — so it is an in-flight turn, not an idle guard signal;
+ * - any in-flight ACP work on its bridge (`busy`: pending parent/child requests, terminals,
+ *   tools), which covers a running turn the host snapshot has not reflected yet.
+ * Waiting on child sessions (`waitingOn`) and background work are NOT in-flight turns:
+ * interrupting them is a no-op, their wait subscriptions survive an agy child restart, and
+ * they must never block a hard-switch drain (the 2026-12-15 incident).
+ */
+export function hasTurnInFlight(
+  session: Pick<ManagedSessionSummary, "status" | "attentionReason">,
+  bridge?: { busy?: boolean } | null,
+): boolean {
+  return session.status === "running"
+    || session.attentionReason === "permission"
+    || Boolean(bridge?.busy);
+}
+
 /** Reads the three idle-guard fields of one host agent snapshot; absent fields become null. */
 function idleGuardFields(agent: { waitingOn?: number | null; backgroundWork?: { count?: number } | null; attentionReason?: string | null }) {
   return {
@@ -72,6 +94,8 @@ export interface TimelineEntry {
     messageId?: string;
     callId?: string;
     name?: string;
+    /** v0.7.3: user_message text — authoritative content comparison for gate-blocked redelivery. */
+    text?: string;
   };
 }
 
@@ -158,6 +182,45 @@ export function timelineHasMessageId(tail: TimelineTail, messageId: string): boo
     row.item.name !== "agent_message" &&
     ["assistant_message", "reasoning", "tool_call", "turn_completed"].includes(row.item.type),
   );
+}
+
+/**
+ * v0.7.3: whether the turn that owns the timeline input at `inputSeqEnd` has been consumed —
+ * it is the agent's active turn, or it produced output after that input. Same authority as
+ * `timelineHasMessageId`, generalized to any input entry (a failed turn is NOT consumed).
+ */
+export function timelineTurnConsumed(tail: TimelineTail, turnId: string, inputSeqEnd: number): boolean {
+  if (tail.agent?.activeTurn?.turnId === turnId) return true;
+  return tail.entries.some((row) =>
+    row.turnId === turnId &&
+    row.seqEnd > inputSeqEnd &&
+    row.item.name !== "agent_message" &&
+    ["assistant_message", "reasoning", "tool_call", "turn_completed"].includes(row.item.type),
+  );
+}
+
+/**
+ * v0.7.3 defect B4: a gate-rejected message counts as ALREADY REDELIVERED when the timeline
+ * shows a consumed user_message that carries the same original messageId or the exact same
+ * text and is newer than the rejected message itself (`timelineSeqEnd` boundary). This is
+ * authoritative host data — a human or another session re-sending the message produces such
+ * an entry; a failed (rejected) turn never consumes its input, so the rejected entry itself
+ * never matches. Content comparison is exact full-text equality, never fuzzy guessing.
+ */
+export function gateBlockedAlreadyRedelivered(
+  tail: TimelineTail,
+  resume: { text?: string; originalMessageId?: string; timelineSeqEnd: number },
+): boolean {
+  for (const entry of tail.entries) {
+    if (entry.item.type !== "user_message" || !entry.turnId) continue;
+    if (entry.seqEnd <= resume.timelineSeqEnd) continue;
+    const idMatch = Boolean(resume.originalMessageId) &&
+      (entry.item.clientMessageId === resume.originalMessageId || entry.item.messageId === resume.originalMessageId);
+    const textMatch = Boolean(resume.text) && entry.item.text === resume.text;
+    if (!idMatch && !textMatch) continue;
+    if (timelineTurnConsumed(tail, entry.turnId, entry.seqEnd)) return true;
+  }
+  return false;
 }
 
 export interface LoadedHostConfig {
