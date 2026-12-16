@@ -24,8 +24,11 @@ const PASSIVE_UPDATES = new Set([
   'usage_update', 'config_option_update', 'available_commands_update', 'current_mode_update', 'session_info_update',
 ]);
 // Tolerates wording/spacing variants and hour/minute-only reset durations (seconds optional).
-// The final-line, blank-preceding-line and code-fence guards in isQuotaNotice still apply.
-const NOTICE_RE = /^(?:\u26a0\uFE0F?\s*)?Individual quota reached\.?(?:\s+Please upgrade your subscription to increase your limits\.?)?(?:\s+Resets in (?:\d{1,4}\s*h(?:\s*\d{1,2}\s*m)?(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*m(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*s)\.?)?\s*$/iu;
+// Covers both the legacy "Individual quota reached" notice and the agy 1.5.31 soft-quota wording
+// "You've reached your quota limit. Resets %s." (binary evidence; reset spec may be a duration,
+// a clock time or a date, with optional "in"/"at"). The final-line, blank-preceding-line and
+// code-fence guards in isQuotaNotice still apply unchanged.
+const NOTICE_RE = /^(?:\u26a0\uFE0F?\s*)?(?:Individual quota reached\.?(?:\s+Please upgrade your subscription to increase your limits\.?)?(?:\s+Resets in (?:\d{1,4}\s*h(?:\s*\d{1,2}\s*m)?(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*m(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*s)\.?)?|You['\u2019]ve reached your quota limit\.?(?:\s+Resets (?:in |at )?(?:\d{1,4}\s*h(?:\s*\d{1,2}\s*m)?(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*m(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*s|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap]\.?[Mm]\.?)?|\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?)\.?)?)\s*$/iu;
 
 const keyOf = (id) => `${typeof id}:${String(id)}`;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -148,6 +151,8 @@ function isQuotaError(frame) {
       : '';
     if (/^(?:Your (?:account|model) quota (?:has been |is )?(?:exhausted|exceeded)|You have exhausted your (?:account quota|model quota|quota on this model))\b/i.test(msg) ||
         /^You have exhausted your capacity on this model\.\s+Your quota will (?:be )?reset (?:after|at|in)\s+\S/i.test(msg) ||
+        // agy 1.5.31 soft-quota wording (binary: "You've reached your quota limit. Resets %s.").
+        /^You['\u2019]ve reached your quota limit\b/i.test(msg) ||
         // Google's generic quota rejection, e.g. "Resource has been exhausted (e.g. check quota)."
         (/^Resource has been exhausted\b/i.test(msg) && /\bquota\b/i.test(msg)) ||
         /^Quota (?:exceeded|exhausted)\b/i.test(msg)) {

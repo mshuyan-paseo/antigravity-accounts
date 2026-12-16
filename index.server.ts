@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   canUseFastPathSwitch, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS,
-  IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H, IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY,
+  hasSoftSwitchCandidateHeadroom,
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
 import { AccountProvider } from "./server/account-provider.ts";
@@ -533,15 +533,15 @@ export default function contribute(server: PluginServerContext) {
     if (!q || q.forbidden || q.restricted || quotaStore.getUnavailability(accountId)) return false;
     const now = Date.now();
     const groupsToCheck = requiredGroups?.length ? requiredGroups : q.groups.map((g) => g.groupId);
-    const min5h = options?.softSwitch ? IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H : 0;
-    const minWeekly = options?.softSwitch ? IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY : 0;
     return groupsToCheck.length > 0 && groupsToCheck.every((gid) => {
       const g = q.groups.find((x) => x.groupId === gid);
       if (!g || !isWindowUsable(g.w5h, now, ACTIVE_FRESH_MAX_AGE_MS) || !isWindowUsable(g.weekly, now, ACTIVE_FRESH_MAX_AGE_MS)) {
         return false;
       }
+      // R10 方案 2：软切活体核验与选举软切过滤共用唯一余量权威（5h >= 20%、weekly 严格 > 5%）；
+      // 硬切保持 > 0% 的 eligible 底线（含第三梯队残血兜底目标）。
       return options?.softSwitch
-        ? g.w5h.remaining >= min5h && g.weekly.remaining >= minWeekly
+        ? hasSoftSwitchCandidateHeadroom(g.w5h.remaining, g.weekly.remaining)
         : g.w5h.remaining > 0 && g.weekly.remaining > 0;
     });
   }

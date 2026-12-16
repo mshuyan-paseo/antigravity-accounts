@@ -6,6 +6,8 @@ import test from "node:test";
 import {
   canUseFastPathSwitch, effectiveWeeklyResetAt, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS,
   previewStandbyCandidate, WEEKLY_RESET_TIER_TOLERANCE_MS, WEEKLY_WINDOW_MS,
+  CANDIDATE_MIN_WEEKLY, CANDIDATE_MIN_5H, PRIMARY_MIN_WEEKLY, PRIMARY_MIN_5H, EXPIRING_SOON_WINDOW_MS,
+  IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY, hasSoftSwitchCandidateHeadroom,
 } from "../server/election.ts";
 import { BackendError, ManagedBackend } from "../server/managed-backend.ts";
 import { QuotaStore, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "../server/quota-store.ts";
@@ -1087,7 +1089,10 @@ test("prevents non-transitive chaining across all input permutations when rankin
   }
 });
 
-test("shrinks tier tolerance below 10% remaining so nearly-exhausted accounts are not conflated", () => {
+test("R10 方案 2 契约调整: sub-10% 5h / sub-5% weekly residuals drop to tier-3 bottleneck fallback instead of hijacking", () => {
+  // R10 方案 2 契约调整：旧规则下 0.1% 5h 的满周号借「周额度优先 + 早重置」抢赢（b01pct），
+  // 残血周号 likewise 借早重置抢位。方案 2 将 5h < 10% 或 weekly <= 5% 的 eligible 号一律归入
+  // 第三梯队残血兜底池：健康号存在时绝不抢赢；全残血时按剩余瓶颈能力降序兜底（low-headroom-fallback）。
   const low5h = electAccount({
     now: NOW,
     currentAccountId: "cur",
@@ -1100,9 +1105,9 @@ test("shrinks tier tolerance below 10% remaining so nearly-exhausted accounts ar
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},
   });
-  // v0.7.0: weekly ranks before 5h — the 100%-weekly account wins despite its 0.1% 5h.
-  assert.equal(low5h.targetAccountId, "b01pct");
-  assert.equal(low5h.reasonCode, "highest-weekly-among-earliest-reset");
+  // 两候选 5h 均 < 10% → 全池第三梯队；瓶颈 min(weekly,5h)：a2pct=0.02 > b01pct=0.001。
+  assert.equal(low5h.targetAccountId, "a2pct");
+  assert.equal(low5h.reasonCode, "low-headroom-fallback");
 
   const lowWeekly = electAccount({
     now: NOW,
@@ -1116,8 +1121,9 @@ test("shrinks tier tolerance below 10% remaining so nearly-exhausted accounts ar
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},
   });
+  // 两候选 weekly 均 <= 5% → 第三梯队；瓶颈 0.02 > 0.001，wk2pct 兜底胜出（目标不变，原因码更新）。
   assert.equal(lowWeekly.targetAccountId, "wk2pct");
-  assert.equal(lowWeekly.reasonCode, "highest-weekly-among-earliest-reset");
+  assert.equal(lowWeekly.reasonCode, "low-headroom-fallback");
 });
 
 test("computes nextRecoveryAt from the latest exhausted window per candidate and omits blockedUntil if any zero window lacks resetAt", () => {
@@ -1360,4 +1366,351 @@ test("v0.7.0 ⑥: a pool with no finite weekly reset anchors degrades to quota r
   assert.equal(fullPool.action, "switch");
   assert.equal(fullPool.targetAccountId, "full-b");
   assert.equal(fullPool.reasonCode, "highest-5h-among-max-weekly");
+});
+
+/* ------------------------- R10 方案 2 三梯队选号回归 coverage ------------------------- */
+
+test("R10 方案 2 constants and the single soft-headroom authority", () => {
+  assert.equal(CANDIDATE_MIN_WEEKLY, 0.05);
+  assert.equal(CANDIDATE_MIN_5H, 0.10);
+  assert.equal(PRIMARY_MIN_WEEKLY, 0.20);
+  assert.equal(PRIMARY_MIN_5H, 0.15);
+  assert.equal(EXPIRING_SOON_WINDOW_MS, 48 * 60 * 60_000);
+  assert.equal(IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY, CANDIDATE_MIN_WEEKLY);
+  // 软切余量权威：5h >= 20% 且 weekly 严格 > 5%（FLOAT_EPS 守卫边界）。
+  assert.equal(hasSoftSwitchCandidateHeadroom(0.20, 0.06), true);
+  assert.equal(hasSoftSwitchCandidateHeadroom(0.20, 0.05), false);
+  assert.equal(hasSoftSwitchCandidateHeadroom(0.19, 0.9), false);
+  assert.equal(hasSoftSwitchCandidateHeadroom(undefined, undefined), false);
+});
+
+test("R10 方案 2 ①: weekly = 5% (boundary equal) and 3% never hijack a healthy account via early reset", () => {
+  const candidates = [
+    standby("residual-5pct", makeQuota(0.5, 0.05, { rWeekly: NOW + 1 * HOUR })),
+    standby("residual-3pct", makeQuota(0.5, 0.03, { rWeekly: NOW + 2 * HOUR })),
+    standby("healthy-late", makeQuota(0.5, 0.60, { rWeekly: NOW + 72 * HOUR })),
+  ];
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates,
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "healthy-late");
+  // 残血号仍 eligible（两窗口均 > 0），但归入第三梯队，健康号存在时绝不获胜。
+  assert.equal(decision.audits.find((a) => a.accountId === "residual-5pct")?.eligible, true);
+  assert.equal(decision.audits.find((a) => a.accountId === "residual-3pct")?.eligible, true);
+  const preview = previewStandbyCandidate({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0.9, 0.9),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates,
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(preview?.accountId, "healthy-late");
+});
+
+test("R10 方案 2 ②: weekly = 60% with 5h = 2% cannot hijack a healthy 5h >= 15% account; 5h = 10% boundary is healthy", () => {
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("hijack-5h2pct", makeQuota(0.02, 0.60, { rWeekly: NOW + 1 * HOUR })),
+      standby("healthy-5h50", makeQuota(0.50, 0.50, { rWeekly: NOW + 96 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "healthy-5h50");
+
+  // 5h 恰好 10% 为健康（第二梯队，重置 96h > 48h）；9.9% 为残血——早重置也不能抢赢。
+  const boundary = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("h5h10", makeQuota(0.10, 0.60, { rWeekly: NOW + 96 * HOUR })),
+      standby("h5h99", makeQuota(0.099, 0.90, { rWeekly: NOW + 1 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(boundary.action, "switch");
+  assert.equal(boundary.targetAccountId, "h5h10");
+});
+
+test("R10 方案 2 ③: a 24h-expiring weekly = 8% / 5h = 20% account joins tier 1 and beats later-reset big accounts", () => {
+  const expiring = standby("expiring-8pct", makeQuota(0.20, 0.08, { rWeekly: NOW + 20 * HOUR }));
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      expiring,
+      standby("big-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 5 * DAY })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "expiring-8pct");
+  assert.equal(decision.reasonCode, "earliest-weekly-reset");
+
+  // 已开表快重置的临期号优先，不轻易提前激活未开表满血号（锚定 now+7d）。
+  const vsUnstarted = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      expiring,
+      standby("unstarted-full", makeQuota(1, 1, { r5h: null, rWeekly: null })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(vsUnstarted.action, "switch");
+  assert.equal(vsUnstarted.targetAccountId, "expiring-8pct");
+  assert.equal(vsUnstarted.reasonCode, "earliest-weekly-reset");
+});
+
+test("R10 方案 2 ④: a 72h-reset weekly = 8% / 5h = 80% tail account stays tier 2 and loses to a tier-1 primary", () => {
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("tail-72h", makeQuota(0.80, 0.08, { rWeekly: NOW + 72 * HOUR })),
+      standby("primary-90", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  // 尾料重置更早（72h < 96h）但梯队优先于重置档：主力号仍在第一梯队获胜。
+  assert.equal(decision.targetAccountId, "primary-90");
+  assert.equal(decision.reasonCode, "earliest-weekly-reset");
+});
+
+test("R10 方案 2 ④b: the 48h expiring window is boundary-inclusive (48h joins tier 1, 48h+1m stays tier 2)", () => {
+  const at48 = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("edge-48h", makeQuota(0.20, 0.08, { rWeekly: NOW + 48 * HOUR })),
+      standby("primary-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(at48.action, "switch");
+  assert.equal(at48.targetAccountId, "edge-48h");
+
+  const beyond48 = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("edge-48h1m", makeQuota(0.20, 0.08, { rWeekly: NOW + 48 * HOUR + 1 * MIN })),
+      standby("primary-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(beyond48.action, "switch");
+  assert.equal(beyond48.targetAccountId, "primary-late");
+});
+
+test("R10 方案 2 ⑤: with tier 1 empty the election degrades to tier 2 and keeps the core order inside it", () => {
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("t2-low", makeQuota(0.50, 0.08, { rWeekly: NOW + 5 * DAY })),
+      standby("t2-high", makeQuota(0.60, 0.12, { rWeekly: NOW + 6 * DAY })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  // 两号均健康但非主力、重置 > 48h → 第二梯队；重置同档（24h 内）→ 周剩余最多者胜。
+  assert.equal(decision.targetAccountId, "t2-high");
+  assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
+});
+
+test("R10 方案 2 ⑥: an all-residual pool keeps idle-soft (keep) while hard switch falls back by bottleneck capacity", () => {
+  const residualPool = [
+    standby("r-wk4", makeQuota(0.40, 0.04, { rWeekly: NOW + 10 * HOUR })),
+    standby("r-5h8", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR })),
+    standby("r-wk3", makeQuota(0.30, 0.03, { rWeekly: NOW + 1 * HOUR })),
+  ];
+  const soft = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0.04, 0.8),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: residualPool,
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+    idleSoftSwitchEligible: true,
+  });
+  assert.equal(soft.action, "keep");
+  assert.equal(soft.reasonCode, "soft-switch-no-headroom");
+
+  const hard = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: residualPool,
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(hard.action, "switch");
+  assert.equal(hard.switchMode, "hard");
+  // 瓶颈 min(weekly,5h)：r-5h8=0.08 > r-wk4=0.04 > r-wk3=0.03；最早重置的 r-wk3 不再抢位。
+  assert.equal(hard.targetAccountId, "r-5h8");
+  assert.equal(hard.standbyAccountId, "r-wk4");
+  assert.equal(hard.reasonCode, "low-headroom-fallback");
+  assert.equal(hard.reasonText, "健康备用号均不足，兜底切换至剩余额度最多的备用账号。");
+
+  // 瓶颈同值时按 weekly 降序再决胜（早重置不再插队）。
+  const tie = electAccount({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0, 0.5),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("tie-lowwk", makeQuota(0.50, 0.04, { rWeekly: NOW + 2 * HOUR })),
+      standby("tie-highwk", makeQuota(0.04, 0.50, { rWeekly: NOW + 10 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(tie.action, "switch");
+  assert.equal(tie.targetAccountId, "tie-highwk");
+  assert.equal(tie.reasonCode, "low-headroom-fallback");
+});
+
+test("R10 方案 2: idle-soft weekly admission is strictly > 5% (5% excluded, 6% admitted) and never enters tier 3", () => {
+  const at5 = electAccount({
+    now: NOW,
+    currentAccountId: "a",
+    currentQuota: makeQuota(0.04, 0.8),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("wk5", makeQuota(0.9, 0.05))],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+    idleSoftSwitchEligible: true,
+  });
+  assert.equal(at5.action, "keep");
+  assert.equal(at5.reasonCode, "soft-switch-no-headroom");
+
+  const above5 = electAccount({
+    now: NOW,
+    currentAccountId: "a",
+    currentQuota: makeQuota(0.04, 0.8),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("wk6", makeQuota(0.9, 0.06))],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+    idleSoftSwitchEligible: true,
+  });
+  assert.equal(above5.action, "switch");
+  assert.equal(above5.switchMode, "idle-soft");
+  assert.equal(above5.targetAccountId, "wk6");
+});
+
+test("R10 方案 2 ⑦: previewStandbyCandidate matches electAccount exactly across all three tier boundaries", () => {
+  const pools: Array<{ name: string; candidates: StandbySample[] }> = [
+    {
+      name: "tier1-primary-vs-residual",
+      candidates: [
+        standby("residual-5pct", makeQuota(0.5, 0.05, { rWeekly: NOW + 1 * HOUR })),
+        standby("healthy-late", makeQuota(0.5, 0.60, { rWeekly: NOW + 72 * HOUR })),
+      ],
+    },
+    {
+      name: "tier1-expiring",
+      candidates: [
+        standby("expiring-8pct", makeQuota(0.20, 0.08, { rWeekly: NOW + 20 * HOUR })),
+        standby("big-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 5 * DAY })),
+      ],
+    },
+    {
+      name: "tier1-over-tier2",
+      candidates: [
+        standby("tail-72h", makeQuota(0.80, 0.08, { rWeekly: NOW + 72 * HOUR })),
+        standby("primary-90", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })),
+      ],
+    },
+    {
+      name: "tier2-only",
+      candidates: [
+        standby("t2-low", makeQuota(0.50, 0.08, { rWeekly: NOW + 5 * DAY })),
+        standby("t2-high", makeQuota(0.60, 0.12, { rWeekly: NOW + 6 * DAY })),
+      ],
+    },
+    {
+      name: "tier3-fallback",
+      candidates: [
+        standby("r-wk4", makeQuota(0.40, 0.04, { rWeekly: NOW + 10 * HOUR })),
+        standby("r-5h8", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR })),
+        standby("r-wk3", makeQuota(0.30, 0.03, { rWeekly: NOW + 1 * HOUR })),
+      ],
+    },
+  ];
+  for (const { name, candidates } of pools) {
+    const decision = electAccount({
+      now: NOW,
+      currentAccountId: "cur",
+      currentQuota: makeQuota(0, 0.5),
+      requiredModelIds: ["gemini-4-neon"],
+      candidates,
+      cooldown: { until: 0, departedAccountIds: [] },
+      lastUsedAt: {},
+    });
+    const preview = previewStandbyCandidate({
+      now: NOW,
+      currentAccountId: "cur",
+      currentQuota: makeQuota(0.9, 0.9),
+      requiredModelIds: ["gemini-4-neon"],
+      candidates,
+      cooldown: { until: 0, departedAccountIds: [] },
+      lastUsedAt: {},
+    });
+    assert.equal(decision.action, "switch", name);
+    assert.equal(preview?.accountId, decision.targetAccountId, name);
+    assert.equal(preview?.reasonCode, decision.reasonCode, name);
+  }
+
+  // 第三梯队预览文案为明确的残血兜底标签。
+  const tier3Preview = previewStandbyCandidate({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0.9, 0.9),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: pools[4]!.candidates,
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(tier3Preview?.reasonCode, "low-headroom-fallback");
+  assert.equal(tier3Preview?.reasonText, "残血兜底（无 >5% 健康号）");
 });

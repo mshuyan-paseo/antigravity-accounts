@@ -163,6 +163,19 @@ test("v0.7.4 G2: quota error, quota notice and noticeExcluded all take priority 
   });
   await h.waitFrame(4);
   await waitFor(() => h.quotaStops.some((q) => q.kind === "notice"));
+  // b2) agy 1.5.31 新措辞（B-P2-1）notice 尾文本：同样走 notice 机制，额度优先不续跑。
+  h.send({
+    id: 7, method: "session/prompt",
+    params: {
+      sessionId: "native-1",
+      testFrames: [
+        { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done.\n\nYou've reached your quota limit. Resets in 2h3m4s." } } } },
+        { id: 7, result: { stopReason: "end_turn" } },
+      ],
+    },
+  });
+  await h.waitFrame(7);
+  await waitFor(() => h.quotaStops.filter((q) => q.kind === "notice").length >= 2);
   // c) noticeExcluded：同会话第二个 prompt 使外层被排除，即使尾文本命中也不续跑。
   h.send({ id: 5, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(5).slice(0, 2), testResultDelayMs: 200 } });
   await sleep(30);

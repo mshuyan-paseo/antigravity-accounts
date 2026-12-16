@@ -8,7 +8,19 @@ export const LOW_THRESHOLD = 0.10;
 export const IDLE_SOFT_SWITCH_5H_THRESHOLD = 0.05;
 export const IDLE_SOFT_SWITCH_WEEKLY_THRESHOLD = 0.01;
 export const IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H = 0.20;
-export const IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY = 0.05;
+/**
+ * R10 方案 2 健康候选门槛：周剩余必须严格 > 5%（weekly <= 5% 绝不进入健康池，早重置也不能抢赢），
+ * 5h 剩余至少 >= 10%（防 5h 残血号借早重置抢赢并触发乒乓切换）。FLOAT_EPS 守卫边界浮点误差。
+ */
+export const CANDIDATE_MIN_WEEKLY = 0.05;
+export const CANDIDATE_MIN_5H = 0.10;
+/** R10 方案 2 主力健康号门槛（第一梯队）。 */
+export const PRIMARY_MIN_WEEKLY = 0.20;
+export const PRIMARY_MIN_5H = 0.15;
+/** R10 方案 2：48 小时临期收尾窗口——健康且有效周重置落在窗口内的号进入第一梯队优先消耗。 */
+export const EXPIRING_SOON_WINDOW_MS = 48 * 60 * 60_000;
+/** 静默预切周剩余准入与健康门槛同源（R10 方案 2 收紧为严格大于）。 */
+export const IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY = CANDIDATE_MIN_WEEKLY;
 export const FAST_SWITCH_CACHE_MAX_AGE_MS = 5 * 60_000;
 export const QUOTA_TIER_TOLERANCE = 0.02;
 /** Full weekly window length: an unstarted 100% account resets at most one full window away. */
@@ -176,6 +188,122 @@ function rankEligibleCandidates(
   };
 }
 
+/**
+ * R10 方案 2 健康候选判定：weekly 严格 > CANDIDATE_MIN_WEEKLY 且 5h >= CANDIDATE_MIN_5H。
+ * weekly <= 5% 或 5h < 10% 的 eligible 号一律归入第三梯队残血兜底池。
+ */
+function isHealthyCandidate(c: ElectionCandidateAudit): boolean {
+  return (c.weeklyRemaining ?? 0) > CANDIDATE_MIN_WEEKLY + FLOAT_EPS &&
+    (c.shortRemaining ?? 0) >= CANDIDATE_MIN_5H - FLOAT_EPS;
+}
+
+/** 第一梯队主力健康号：weekly >= 20% 且 5h >= 15%。 */
+function isPrimaryCandidate(c: ElectionCandidateAudit): boolean {
+  return (c.weeklyRemaining ?? 0) >= PRIMARY_MIN_WEEKLY - FLOAT_EPS &&
+    (c.shortRemaining ?? 0) >= PRIMARY_MIN_5H - FLOAT_EPS;
+}
+
+/** 第一梯队 48h 临期收尾号：健康且有效周重置锚点落在 48h 窗口内（含边界）。 */
+function isExpiringSoonCandidate(c: ElectionCandidateAudit, now: number): boolean {
+  if (!isHealthyCandidate(c)) return false;
+  const effReset = effectiveWeeklyResetAt(c, now);
+  return effReset !== undefined && effReset - now <= EXPIRING_SOON_WINDOW_MS + FLOAT_EPS;
+}
+
+/**
+ * R10 方案 2 第三梯队残血兜底排序：按剩余瓶颈能力降序选最能多跑几轮的号，不再走早重置抢位。
+ * 键序：min(weekly, 5h) 降序 → weekly 降序 → 5h 降序 → 更早有效周重置 → 更早 5h 重置 →
+ * 最久未用 → accountId。
+ */
+function rankLowHeadroomCandidates(
+  pool: readonly ElectionCandidateAudit[],
+  lastUsedAt: Readonly<Record<string, number>>,
+  now: number,
+): ElectionCandidateAudit[] {
+  return [...pool].sort((a, b) => {
+    const bottleneckA = Math.min(a.weeklyRemaining ?? 0, a.shortRemaining ?? 0);
+    const bottleneckB = Math.min(b.weeklyRemaining ?? 0, b.shortRemaining ?? 0);
+    if (bottleneckA !== bottleneckB) return bottleneckB - bottleneckA;
+    const weeklyDiff = (b.weeklyRemaining ?? 0) - (a.weeklyRemaining ?? 0);
+    if (weeklyDiff !== 0) return weeklyDiff;
+    const shortDiff = (b.shortRemaining ?? 0) - (a.shortRemaining ?? 0);
+    if (shortDiff !== 0) return shortDiff;
+    const wr = compareNullableAsc(effectiveWeeklyResetAt(a, now), effectiveWeeklyResetAt(b, now));
+    if (wr !== 0) return wr;
+    const sr = compareNullableAsc(a.shortResetAt, b.shortResetAt);
+    if (sr !== 0) return sr;
+    const lu = (lastUsedAt[a.accountId] ?? 0) - (lastUsedAt[b.accountId] ?? 0);
+    if (lu !== 0) return lu;
+    return a.accountId.localeCompare(b.accountId);
+  });
+}
+
+interface TieredCandidateRanking {
+  ordered: ElectionCandidateAudit[];
+  reasonCode: string;
+  reasonText: string;
+  previewText: string;
+}
+
+/**
+ * R10 方案 2 唯一权威梯队划分与排序核心：electAccount 硬切、electAccount 软切与
+ * previewStandbyCandidate 三者共同调用，确保面板预览与实际切号 100% 一致。
+ * - 第一梯队：主力健康号（weekly >= 20% 且 5h >= 15%）∪ 48h 临期收尾健康号；
+ *   池内严格按锚定核心顺序：24h 周重置档 → 周剩余档 → 5h 档 → tie-breaks。
+ * - 第二梯队：其余健康号（weekly > 5% 且 5h >= 10%），同核心顺序；仅当第一梯队为空时启用，
+ *   避免远期才重置的小尾料抢在主力号前频繁打断会话。
+ * - 第三梯队：eligible 残血号（0 < weekly <= 5% 或 0 < 5h < 10%），按剩余瓶颈能力降序；
+ *   仅当 allowLowHeadroomFallback（硬切 pressure === "exhausted" 与对应预览）且前两梯队均空时启用。
+ *   静默预切（idle-soft）永不切入第三梯队。
+ */
+function rankTieredCandidates(
+  eligible: readonly ElectionCandidateAudit[],
+  lastUsedAt: Readonly<Record<string, number>>,
+  now: number,
+  allowLowHeadroomFallback: boolean,
+): TieredCandidateRanking | undefined {
+  const tier1: ElectionCandidateAudit[] = [];
+  const tier2: ElectionCandidateAudit[] = [];
+  const tier3: ElectionCandidateAudit[] = [];
+  for (const c of eligible) {
+    if (isPrimaryCandidate(c) || isExpiringSoonCandidate(c, now)) tier1.push(c);
+    else if (isHealthyCandidate(c)) tier2.push(c);
+    else tier3.push(c);
+  }
+  const ranked1 = tier1.length ? rankEligibleCandidates(tier1, lastUsedAt, now) : undefined;
+  const ranked2 = tier2.length ? rankEligibleCandidates(tier2, lastUsedAt, now) : undefined;
+  const ranked3 = allowLowHeadroomFallback && tier3.length ? rankLowHeadroomCandidates(tier3, lastUsedAt, now) : undefined;
+  const ordered = [...(ranked1?.ordered ?? []), ...(ranked2?.ordered ?? []), ...(ranked3 ?? [])];
+  if (!ordered.length) return undefined;
+  const winnerRanking = ranked1 ?? ranked2;
+  if (winnerRanking) {
+    return {
+      ordered,
+      reasonCode: winnerRanking.reasonCode,
+      reasonText: winnerRanking.reasonText,
+      previewText: winnerRanking.previewText,
+    };
+  }
+  return {
+    ordered,
+    reasonCode: "low-headroom-fallback",
+    reasonText: "健康备用号均不足，兜底切换至剩余额度最多的备用账号。",
+    previewText: "残血兜底（无 >5% 健康号）",
+  };
+}
+
+/**
+ * 静默预切候选余量唯一权威（R10 方案 2）：5h >= 20% 且 weekly 严格 > 5%。
+ * 选举软切过滤与切号前目标活体核验共用，杜绝两处口径漂移。
+ */
+export function hasSoftSwitchCandidateHeadroom(
+  shortRemaining: number | undefined,
+  weeklyRemaining: number | undefined,
+): boolean {
+  return (shortRemaining ?? 0) >= IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H - FLOAT_EPS &&
+    (weeklyRemaining ?? 0) > IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY + FLOAT_EPS;
+}
+
 export interface ElectionCandidateAudit {
   accountId: string;
   email: string;
@@ -308,13 +436,15 @@ function summarizeAccount(
 }
 
 /**
- * Pure deterministic quota election (anchored top-band selection, v0.7.0 批注 3 order):
- * 1) weekly reset time tier — a reset >24h earlier than the pool's earliest effective anchor
- *    wins outright; unstarted full accounts anchor at now + 7d (see effectiveWeeklyResetAt);
- * 2) weekly remaining highest within that tier (dynamic 2% tolerance, shrinking below 10%);
- * 3) 5h remaining highest within the weekly tier (same tolerance);
- * 4) tie-breaks: earlier weekly reset -> earlier 5h reset -> more weekly/5h remaining ->
- *    least recently used -> accountId.
+ * Pure deterministic quota election (R10 方案 2 tiered selection, v0.7.0 anchored core order
+ * preserved inside each healthy tier):
+ * - tier 1: primary healthy accounts (weekly >= 20%, 5h >= 15%) ∪ healthy accounts expiring
+ *   within 48h; tier 2: remaining healthy accounts (weekly > 5%, 5h >= 10%); tier 3: residual
+ *   fallback (eligible but weekly <= 5% or 5h < 10%), hard switch / preview only.
+ * - inside tiers 1/2 the anchored core order applies: 24h weekly-reset band -> weekly remaining
+ *   band (dynamic 2% tolerance, shrinking below 10%) -> 5h band -> tie-breaks (earlier weekly
+ *   reset -> earlier 5h reset -> more weekly/5h remaining -> least recently used -> accountId).
+ * - idle-soft additionally requires 5h >= 20% and weekly strictly > 5%, and never enters tier 3.
  */
 export function electAccount(input: ElectionInput): ElectionDecision {
   const { now, currentAccountId, currentQuota, requiredModelIds, candidates, cooldown, lastUsedAt } = input;
@@ -437,12 +567,11 @@ export function electAccount(input: ElectionInput): ElectionDecision {
       };
     }
 
-    const softEligible = audits.filter((a) =>
-      a.eligible &&
-      (a.shortRemaining ?? 0) >= IDLE_SOFT_SWITCH_MIN_CANDIDATE_5H &&
-      (a.weeklyRemaining ?? 0) >= IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY,
-    );
-    if (!softEligible.length) {
+    // R10 方案 2：软切准入收紧为 5h >= 20% 且 weekly 严格 > 5%（共享唯一权威谓词）；
+    // 排序走统一梯队核心且永不启用第三梯队残血兜底（allowLowHeadroomFallback = false）。
+    const softEligible = audits.filter((a) => a.eligible && hasSoftSwitchCandidateHeadroom(a.shortRemaining, a.weeklyRemaining));
+    const softRanked = rankTieredCandidates(softEligible, lastUsedAt, now, false);
+    if (!softRanked) {
       return {
         action: "keep",
         pressure,
@@ -454,7 +583,7 @@ export function electAccount(input: ElectionInput): ElectionDecision {
       };
     }
 
-    const { ordered } = rankEligibleCandidates(softEligible, lastUsedAt, now);
+    const { ordered } = softRanked;
     const target = ordered[0]!;
     const standby = ordered.find((a) => a.accountId !== target.accountId && a.accountId !== currentAccountId);
     return {
@@ -489,7 +618,8 @@ export function electAccount(input: ElectionInput): ElectionDecision {
     };
   }
 
-  const { ordered, reasonCode, reasonText } = rankEligibleCandidates(eligible, lastUsedAt, now);
+  // R10 方案 2 硬切（pressure === "exhausted"）：第一梯队 → 第二梯队 → 均空时第三梯队残血兜底。
+  const { ordered, reasonCode, reasonText } = rankTieredCandidates(eligible, lastUsedAt, now, true)!;
 
   const target = ordered[0]!;
   const standby = ordered.find((a) => a.accountId !== target.accountId && a.accountId !== currentAccountId);
@@ -543,6 +673,8 @@ export function canUseFastPathSwitch(
 /**
  * Computes the next standby candidate purely from existing quota readings (zero network calls)
  * so the dashboard can preview the next automatic switch target at all times.
+ * R10 方案 2：与硬切共用同一梯队核心（第一梯队 → 第二梯队 → 均空时第三梯队兜底），
+ * 绝不出现“面板预告 A、实际硬切却选 B”。
  */
 export function previewStandbyCandidate(input: {
   now: number;
@@ -583,6 +715,7 @@ export function previewStandbyCandidate(input: {
   const eligible = audits.filter((a): a is ElectionCandidateAudit & { bottleneckRemaining?: number } => a.eligible);
   if (!eligible.length) return undefined;
 
-  const { ordered, reasonCode, previewText } = rankEligibleCandidates(eligible, lastUsedAt, now);
-  return ordered[0] ? { accountId: ordered[0].accountId, reasonCode, reasonText: previewText } : undefined;
+  const ranked = rankTieredCandidates(eligible, lastUsedAt, now, true);
+  if (!ranked) return undefined;
+  return { accountId: ranked.ordered[0]!.accountId, reasonCode: ranked.reasonCode, reasonText: ranked.previewText };
 }

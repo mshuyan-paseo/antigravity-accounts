@@ -390,6 +390,13 @@ test("agy-bridge tolerates notice wording/duration variants and Google generic e
       "Done.\n\n⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h 3m 4s.",
       "Done.\n\n⚠️ Individual quota reached. Resets in 45s.",
       "Done.\n\nIndividual quota reached.",
+      // agy 1.5.31 新增软配额措辞（B-P2-1）：裸句、⚠ 前缀、in/无 in 时长、at 时刻与日期变体。
+      "Done.\n\nYou've reached your quota limit.",
+      "Done.\n\n⚠️ You've reached your quota limit. Resets in 2h3m4s.",
+      "Done.\n\nYou've reached your quota limit. Resets in 45s.",
+      "Done.\n\nYou've reached your quota limit. Resets 2h3m.",
+      "Done.\n\nYou've reached your quota limit. Resets at 10:30.",
+      "Done.\n\nYou've reached your quota limit. Resets 2026-12-17T10:00.",
     ];
     let expected = 0;
     for (const [index, text] of variants.entries()) {
@@ -409,9 +416,53 @@ test("agy-bridge tolerates notice wording/duration variants and Google generic e
     await waitFrame(20);
     await waitFor(() => quotaStops.some((q) => q.kind === "error"));
 
+    // agy 1.5.31 wording in an error frame message is a quota error stop (isQuotaError branch).
+    const beforeErr1531 = quotaStops.length;
+    send({
+      id: 22, method: "session/prompt",
+      params: {
+        sessionId: "native-v",
+        testFrames: [{ id: 22, error: { code: 429, message: "You've reached your quota limit. Resets in 2h." } }],
+      },
+    });
+    await waitFrame(22);
+    await waitFor(() => quotaStops.length === beforeErr1531 + 1);
+    assert.equal(quotaStops.at(-1)!.kind, "error");
+
     // Guard: notice followed by another non-empty line is NOT a terminal notice.
     const prior = quotaStops.length;
     await promptWithNotice(21, "Done.\n\n⚠️ Individual quota reached. Resets in 45s.\nHere is more output after the notice.");
+    await sleep(100);
+    assert.equal(quotaStops.length, prior);
+
+    // Guard: agy 1.5.31 wording quoted inside a closed code fence is an example, not a notice.
+    await promptWithNotice(23, "Example:\n```text\nYou've reached your quota limit. Resets in 2h.\n```");
+    await sleep(100);
+    assert.equal(quotaStops.length, prior);
+
+    // Guard: agy 1.5.31 wording as the final line INSIDE an unclosed fence must not trigger
+    // (exercises the fence-state scan itself, not just the final-line rule).
+    await promptWithNotice(24, "```text\n\nYou've reached your quota limit. Resets in 2h.");
+    await sleep(100);
+    assert.equal(quotaStops.length, prior);
+
+    // Guard: agy 1.5.31 wording followed by another non-empty line is NOT terminal.
+    await promptWithNotice(25, "Done.\n\nYou've reached your quota limit. Resets in 45s.\nHere is more output after the notice.");
+    await sleep(100);
+    assert.equal(quotaStops.length, prior);
+
+    // Guard: the notice path requires end_turn — the same wording on another stop reason is inert.
+    send({
+      id: 26, method: "session/prompt",
+      params: {
+        sessionId: "native-v",
+        testFrames: [
+          { method: "session/update", params: { sessionId: "native-v", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done.\n\nYou've reached your quota limit. Resets in 45s." } } } },
+          { id: 26, result: { stopReason: "max_tokens" } },
+        ],
+      },
+    });
+    await waitFrame(26);
     await sleep(100);
     assert.equal(quotaStops.length, prior);
   } finally {
