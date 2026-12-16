@@ -1,9 +1,10 @@
 # 更新日志
 
-## Unreleased
+## v0.7.10（2026-12-16）
 
 ### open-retry 预算守卫补齐 + G2 ui-structure 运行时门禁 + SDK 0.21.5 对齐
 
+- **测试清理抗 Windows 瞬时句柄竞态**：`tests/transaction.test.ts` 全部 58 处 finally 临时目录清理统一加 `maxRetries: 5, retryDelay: 50`，消除高负载下偶发 `ENOTEMPTY`（断言本身不受影响；阶段 2 集成体检曾捕获一例，单跑即过）。
 - **open-retry 预算守卫**（`runtime/agy-bridge.mjs`）：会话打开重试的总预算此前只在发起重试时检查，退避醒来、reinit 初始化与 reopen 私有 open 三个阶段可能越过预算继续拉起尝试。本次补齐：
   - 新增 `openRetryConfig.minAttemptMs`（一次有效 initialize+open 握手的最小时间；默认 40s 预算下 5s，小预算按 budget/4 缩放并钳制在 [0, budget/2]，可经 `AGY_OPEN_RETRY_MIN_ATTEMPT_MS` 覆写）；`openRetryCanRetry` 改为「剩余预算 − 本次退避 ≥ minAttemptMs」才允许重试，不足直接失败结算，不再重启子进程。
   - 退避醒来先核预算：剩余耗尽立即以 `open-retry-budget-exhausted` 失败结算并终止子进程；reinit 的 `initTimer` 被剩余预算上限钳制，绝不越过总预算。

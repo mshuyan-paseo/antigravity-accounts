@@ -406,7 +406,7 @@ test("normal auto-switch interrupts running turn after 5s, persists cooldown, re
     assert.equal(h.sentMessages[0]?.agentId, "s1");
     assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -447,7 +447,7 @@ test("Rule 1: pre-write close failure retries without rolling back to prior acco
     assert.equal(h.currentEmail, "acct-c@example.test");
     assert.equal(h.gateBlocked, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -476,7 +476,7 @@ test("post-write partial reload failure enters recovery and retries ONLY failed 
     assert.equal(h.writeCalls.length, 1);
     assert.deepEqual(h.reloadCalls, ["s2"]);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -510,7 +510,7 @@ test("Rule 2: pre-write stale candidate excludes failed target and re-elects fal
     assert.equal(h.sentMessages.length, 1);
     assert.equal(h.sentMessages[0]?.agentId, "s1");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -543,7 +543,7 @@ test("blocks resume when user or agent started a new turn, or when natural compl
     assert.equal(h.sentMessages.length, 0);
     assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -590,7 +590,7 @@ test("model change before resume validates new model's quota group, and ambiguou
     assert.equal(h.sentMessages.length, 2);
     assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -639,7 +639,7 @@ test("reconciles startup crash states: prepared resets to pending, and return to
     assert.equal(h.sentMessages.length, 1);
     assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -676,7 +676,7 @@ test("Rule 1: hardDeadline drain timeout retries switch flow without resuming on
     assert.deepEqual(h.sentMessages.map((m) => m.agentId).sort(), ["s1", "s2"]);
     assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -720,7 +720,7 @@ test("chained switch within cooldown accumulates departedAccountIds and required
     assert.equal(h.state.current.cooldown.until, 0);
     assert.deepEqual(h.state.current.cooldown.departedAccountIds, []);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -752,7 +752,7 @@ test("Rule 2: target credential write failure (including priorEmail === null) ex
     assert.equal(h.currentEmail, "acct-c@example.test");
     assert.deepEqual(h.writeCalls, ["acct-b", "acct-b", "acct-c"]);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -820,7 +820,7 @@ test("prunes dispatched and needs-user-check resumes when sessions are archived 
     await engine.pruneStaleResumes();
     assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -854,7 +854,7 @@ test("Rule 1: external unmanaged AGY process retries without interrupting or clo
     await engine.processResumes();
     assert.equal(h.sentMessages.length, 1);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -885,7 +885,7 @@ test("Rule 2: post-write login-mismatch across all sessions excludes failed targ
     assert.equal(h.sentMessages.length, 1);
     assert.equal(h.sentMessages[0]?.agentId, "s1");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -909,7 +909,7 @@ test("explicit user cancelWaiting releases gate without resuming interrupted tur
     await engine.processResumes();
     assert.equal(h.sentMessages.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -951,7 +951,7 @@ test("startup crash during pre-write switch enters recovery without rolling back
     assert.equal(h.currentEmail, "acct-b@example.test");
     assert.equal(h.gateBlocked, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1004,7 +1004,7 @@ test("Rule 2: post-write runtime-not-ready escalates after 2 failed rounds while
     assert.deepEqual(afterNative2?.excludedAccountIds ?? [], []);
     assert.equal(h.fallbackCalls.length, 1);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1041,7 +1041,7 @@ test("Rule 2: post-write login-mismatch during maybeAutoRecover immediately excl
     await engine.processResumes();
     assert.equal(h.sentMessages.length, 1);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1086,7 +1086,7 @@ test("non-blocking retryRecovery, null-credential recovery, and manual switch au
     assert.equal(manualConverged?.phase, "ready");
     assert.equal(h.currentEmail, "acct-a@example.test");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1143,7 +1143,7 @@ test("canCancel and cancelWaiting reject cancellation after turn interruption, r
     assert.equal(engine.canCancel, false);
     assert.equal(await engine.cancelWaiting(), false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1184,7 +1184,7 @@ test("maybeAutoRecover skips tick on transient readCurrentEmail error instead of
     assert.equal(h.currentEmail, "acct-c@example.test");
     assert.deepEqual(converged?.excludedAccountIds, []);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1226,7 +1226,7 @@ test("maybeAutoRecover holds engine.inFlight while sampling fallback candidates 
     assert.equal(converged?.phase, "ready");
     assert.equal(h.currentEmail, "acct-c@example.test");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1260,7 +1260,7 @@ test("softSwitch completes seamlessly when all sessions are idle and propagates 
       softSwitch: true,
     });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1314,7 +1314,7 @@ test("v0.7.1: an idle-looking session that waits on work, runs background work o
     assert.equal(ready?.phase, "ready");
     assert.equal(h.currentEmail, "acct-b@example.test");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1374,7 +1374,7 @@ test("softSwitch aborts cleanly as canceled without interrupting, writing creden
     assert.equal(h.writeCalls.length, 0);
     assert.equal(h.fallbackCalls.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1416,7 +1416,7 @@ test("reconcileQuotaNotices confirms at <= 5% remaining and disproves with fresh
     await engine.reconcileQuotaNotices("acct-a@example.test");
     assert.equal(h.state.current.pendingResumes[0]?.confirmed, true);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1480,7 +1480,7 @@ test("reconcileQuotaNotices: stale cache forces a live verification; live failur
     await engine.reconcileQuotaNotices("acct-a@example.test");
     assert.equal(h.state.current.pendingResumes[0]?.confirmed, true);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1520,7 +1520,7 @@ test("reconciles pre-commit softSwitch draining at startup as canceled instead o
     assert.equal(h.gateBlocked, false);
     assert.equal(h.currentEmail, "acct-a@example.test");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1624,7 +1624,7 @@ test("softSwitch upgrades allowInterrupt to true after entering switching so pos
     await txEngine.processResumes();
     assert.equal(h.sentMessages.length, 1);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1655,7 +1655,7 @@ test("softSwitch fallback uses hard > 0% freshness instead of 20% soft threshold
     assert.equal(h.freshCheckArgs[1]?.accountId, "acct-c");
     assert.equal(Boolean(h.freshCheckArgs[1]?.softSwitch), false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1730,7 +1730,7 @@ test("workspace-missing session without a live bridge is skipped, unlocks sendin
     assert.equal(h.sentMessages.length, 1);
     assert.equal(h.sentMessages[0]?.agentId, "s1");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1761,7 +1761,7 @@ test("sole session reporting ENOENT auto-skips without ever excluding the target
     assert.deepEqual(h.writeCalls, ["acct-b"]);
     assert.equal(h.fallbackCalls.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1797,7 +1797,7 @@ test("workspace-missing with a surviving old-account bridge keeps protection ins
     assert.equal(round2?.reloadFailureRounds, 0);
     assert.equal(h.fallbackCalls.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1826,7 +1826,7 @@ test("recovery prunes an archived failed session on the next maybeAutoRecover an
     assert.equal(settled?.originalNativeIds["s2"], undefined);
     assert.equal(h.gateBlocked, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1868,7 +1868,7 @@ test("retryRecovery prunes deleted failed sessions, while transient list/fetch f
     assert.equal(settled?.outcomes["s2"], undefined);
     assert.equal(h.gateBlocked, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1891,7 +1891,7 @@ test("reload reporting a missing session prunes the ID after fetchAgent confirms
     assert.equal(tx?.originalNativeIds["s2"], undefined);
     assert.deepEqual(tx?.excludedAccountIds, []);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1923,7 +1923,7 @@ test("startSwitch after recovery does not glue archived session IDs into the new
     assert.deepEqual(h.reloadCalls, ["s1"]);
     assert.equal(h.currentEmail, "acct-c@example.test");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1956,7 +1956,7 @@ test("startSwitch drops previously skipped IDs and never re-inherits dead skippe
     assert.equal(settled?.outcomes["s2"], undefined);
     assert.deepEqual([...h.reloadCalls].sort(), ["s1", "s3"]);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1994,7 +1994,7 @@ test("skipUnverifiedRecovery unlocks sending, marks remaining sessions skipped, 
     // No recovery left -> further skips are rejected.
     await assert.rejects(() => engine.skipUnverifiedRecovery(), /当前没有需要恢复的切换。/);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2015,7 +2015,7 @@ test("skipUnverifiedRecovery refuses when the machine is not on the target accou
     assert.equal(engine.transaction?.phase, "recovery");
     assert.equal(h.gateBlocked, true);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2036,7 +2036,7 @@ test("skipUnverifiedRecovery refuses when the target account was already exclude
     await assert.rejects(() => engine.skipUnverifiedRecovery(), /当前本机登录尚未切换到目标账号，无法直接跳过恢复。/);
     assert.equal(engine.transaction?.phase, "recovery");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2068,7 +2068,7 @@ test("skipUnverifiedRecovery refuses while an anomalous session still runs in an
     assert.equal(engine.transaction?.phase, "ready");
     assert.equal(h.gateBlocked, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2093,7 +2093,7 @@ test("skipUnverifiedRecovery prunes archived sessions before deciding and unlock
     assert.equal(tx?.detail, "已跳过异常会话并恢复本机消息发送。");
     assert.equal(h.gateBlocked, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2143,7 +2143,7 @@ test("maybeAutoRecover backs off 10s/20s/30s then exponentially to a 5m cap whil
     assert.ok(h.fallbackCalls.length > before);
     assert.equal(engine.transaction?.phase, "recovery");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2179,7 +2179,7 @@ test("processResumes surfaces workspace-missing as needs-user-check with a Chine
     await engine.processResumes();
     assert.deepEqual(h.reloadCalls, []);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2209,7 +2209,7 @@ test("gate-rejected error session during draining is still reloaded via seenBrid
     assert.equal(h.gateBlocked, false);
     assert.equal(h.currentEmail, "acct-b@example.test");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2235,7 +2235,7 @@ test("closeBridges returned IDs are merged into tx.ids and reload-verified even 
     assert.ok(h.reloadCalls.includes("s3"));
     assert.equal(h.gateBlocked, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2264,7 +2264,7 @@ test("verified sessions are allowed per-agent while recovery stays gated, and in
     assert.equal(h.gateBlocked, true);
     assert.deepEqual(h.gateCalls.at(-1), { blocked: true, allowAgentIds: ["s1"] });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2319,7 +2319,7 @@ test("bounded partial recovery auto-isolates the wedged session after 2 rounds a
     assert.equal(h.sentMessages.length, 1);
     assert.equal(h.sentMessages[0]?.agentId, "s1");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2360,7 +2360,7 @@ test("bounded isolation keeps protection while a wedged session still runs in an
     assert.deepEqual(settled?.excludedAccountIds ?? [], []);
     assert.equal(h.fallbackCalls.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2400,7 +2400,7 @@ test("markSessionReloaded flips an isolated session to verified only on matching
     await engine.markSessionReloaded("s-unknown", "acct-b@example.test");
     assert.equal(engine.transaction?.outcomes["s-unknown"], undefined);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2444,7 +2444,7 @@ test("v0.7.3 scenario 1: hard switch drains past an idle parent waiting on child
     assert.equal(soft?.phase, "canceled");
     assert.match(soft?.detail ?? "", /已放弃本次空闲预切换/);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2478,7 +2478,7 @@ test("v0.7.3 scenario 2: two gate-rejected notifications redeliver in order exac
     assert.equal(h.sentMessages.length, 2, "no duplicate redelivery after re-ingestion");
     assert.equal(h.spoolEntries.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2509,7 +2509,7 @@ test("v0.7.3 scenario 2 restart: a dispatched-but-unconfirmed gate message never
     assert.equal(h.state.current.pendingResumes.length, 0);
     assert.ok(h.state.current.sentKeys.includes(resumeDedupKey("parent", entry.turnId)));
   } finally {
-    await rm(dirA, { recursive: true, force: true });
+    await rm(dirA, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 
   // Part B: no timeline evidence yet (queued behind other work): stays dispatched, then surfaces
@@ -2545,7 +2545,7 @@ test("v0.7.3 scenario 2 restart: a dispatched-but-unconfirmed gate message never
     assert.equal(h.sentMessages[0]?.messageId, entry.messageId);
     assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
-    await rm(dirB, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2570,7 +2570,7 @@ test("v0.7.3 scenario 2 superseded: a gate message already redelivered by a huma
     assert.equal(h.state.current.pendingResumes.length, 0);
     assert.equal(h.state.current.sentKeys.length, 2, "the superseded message is dedup-keyed, not re-sent");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2606,7 +2606,7 @@ test("v0.7.3 scenario 2 ordering: a later gate message waits while the earlier o
     await engine.processResumes();
     assert.deepEqual(h.sentMessages.map((m) => m.text), ["通知二"]);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2644,7 +2644,7 @@ test("v0.7.3 scenario 3: hard switch still interrupts real in-flight turns (runn
     assert.equal(h.sentMessages.every((m) => m.text === CONTINUATION_PROMPT), true);
     assert.equal(h.state.current.pendingResumes.length, 0);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2670,6 +2670,6 @@ test("v0.7.5 R1 (engine): a held auto-continue turn is interrupted via the trans
     assert.equal(h.state.current.pendingResumes.length, 0);
     assert.equal(h.state.current.pendingResumes.filter((r) => r.origin === "gate-blocked").length, 0, "no gate-blocked entry for an interrupted held turn");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
