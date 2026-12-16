@@ -416,6 +416,9 @@ async function runAcp(resolvedPath) {
   const GEN_RETRY_LINE1 = /^(?:\u26a0\uFE0F?\s*)?agent executor error: generating and executing: A response attempt was discarded due to a generation error\.?$/i;
   const GEN_RETRY_LINE2 = /^Output retries exhausted after \d+ attempts\.?$/i;
   function clampInt(raw, fallback, min, max) {
+    // 空值/空白串先回退：Number('') === 0、Number(null) === 0 会把所有 min === 0 的
+    // 整数环境变量误解析为 0（与退避空串过滤同一纪律）。
+    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
     const n = Number(raw);
     return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
   }
@@ -671,8 +674,7 @@ async function runAcp(resolvedPath) {
       const budget = clampInt(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_BUDGET_MS'), 40_000, 1_000, 55_000);
       const half = Math.floor(budget / 2);
       const fallback = Math.min(5_000, Math.floor(budget / 4));
-      const raw = Number(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_MIN_ATTEMPT_MS'));
-      return Number.isInteger(raw) && raw >= 0 && raw <= half ? raw : fallback;
+      return clampInt(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_MIN_ATTEMPT_MS'), fallback, 0, half);
     })(),
   };
   let openRetryState = null;

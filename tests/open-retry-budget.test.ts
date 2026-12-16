@@ -152,3 +152,25 @@ test("W1(c): reinit 阶段 initTimer 被剩余预算上限钳制，initialize �
   assert.equal(h.openRetryEvents.some((e) => e.event === "recovered"), false);
   await waitFor(() => h.bridge.exitCode !== null, 5_000);
 });
+
+test("W1(d): AGY_OPEN_RETRY_MIN_ATTEMPT_MS 空串仍按默认 minAttemptMs 快失败，绝不退化为 0", async (t) => {
+  // 与 W1(b) 同夹具：budget=1500 → 默认 minAttemptMs=floor(1500/4)=375；第 1 次 open 延迟
+  // 1200ms 后降级，剩余约 300ms < backoff(30)+375=405 → 快失败。若空串被 Number('')===0
+  // 误解析为 minAttemptMs=0，则 rem-backoff≈270>=0 会放行第 2 次子进程；故 attemptCount=1
+  // 且零 retry 事件即证明空串回退到默认 375（clampInt 入口空值过滤生效）。
+  const h = await setup(t, {
+    TEST_OPEN_DEGRADE_ATTEMPTS: "9", TEST_OPEN_FAIL_LOG: TLS_FAILURE,
+    AGY_OPEN_RETRY_BUDGET_MS: "1500", TEST_OPEN_DELAY_MS: "1200", TEST_OPEN_DELAY_ATTEMPT: "1",
+    AGY_OPEN_RETRY_MIN_ATTEMPT_MS: "",
+  });
+  h.send({ id: 1, method: "initialize", params: {} });
+  await h.waitFrame(1);
+  h.send({ id: 2, method: "session/new", params: {} });
+  const res = await h.waitFrame(2, 6_000);
+  assert.equal(res.error?.code, -32000);
+  assert.ok(res.error.message.includes("已尝试 1 次"), "空串不退化为 0，仍按默认 minAttemptMs 快失败");
+  assert.equal(await h.attemptCount(), 1, "绝不拉起第 2 次子进程（minAttemptMs 未塌缩为 0）");
+  assert.equal(h.openRetryEvents.filter((e) => e.event === "retry").length, 0, "无退避重试");
+  const failed = h.openRetryEvents.find((e) => e.event === "failed")!;
+  assert.equal(failed.attempt, 1);
+});
