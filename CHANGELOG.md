@@ -1,5 +1,18 @@
 # 更新日志
 
+## Unreleased
+
+### open-retry 预算守卫补齐 + G2 ui-structure 运行时门禁 + SDK 0.21.5 对齐
+
+- **open-retry 预算守卫**（`runtime/agy-bridge.mjs`）：会话打开重试的总预算此前只在发起重试时检查，退避醒来、reinit 初始化与 reopen 私有 open 三个阶段可能越过预算继续拉起尝试。本次补齐：
+  - 新增 `openRetryConfig.minAttemptMs`（一次有效 initialize+open 握手的最小时间；默认 40s 预算下 5s，小预算按 budget/4 缩放并钳制在 [0, budget/2]，可经 `AGY_OPEN_RETRY_MIN_ATTEMPT_MS` 覆写）；`openRetryCanRetry` 改为「剩余预算 − 本次退避 ≥ minAttemptMs」才允许重试，不足直接失败结算，不再重启子进程。
+  - 退避醒来先核预算：剩余耗尽立即以 `open-retry-budget-exhausted` 失败结算并终止子进程；reinit 的 `initTimer` 被剩余预算上限钳制，绝不越过总预算。
+  - reopen 前核预算（耗尽走 `reopen-budget-exhausted`）；reopen 阶段新增 `openTimer`，私有 open 响应卡死时在剩余预算到达点以 `reopen-timeout` 精准中断，响应到达即解除；各处失败/放弃/清理路径统一清理 `openTimer`。
+  - 回归：新增 `tests/open-retry-budget.test.ts` 3 条进程级用例（reopen 卡死精准中断且迟到响应不二次结算、剩余不足 backoff+minAttemptMs 快失败不拉第 2 次子进程、reinit initTimer 预算钳制）；`tests/open-model-config-retry.test.ts` 场景 5b 契约适配；`tests/runtime-fake-open-retry.mjs` 增加 `TEST_OPEN_DELAY_ATTEMPT` 延迟控制。
+- **G2 ui-structure 运行时结构门禁**：自 requirement-checklist 原样复制 canonical-v3 整套替身到 `scripts/ui-structure/`（alignment-guard / redirects / rn-mock / ui-doubles / client-mock / sdk-mock / harness-state / structure-check / uncovered-entry / node-test-adapter / vitest-adapter 及 .d.mts 声明）。运行器选 node-test-adapter 分支（与本仓 `node --test` 主测试一致，不引入 vitest）：esbuild 转译 TS/JSX + react-test-renderer 真实渲染，对齐守卫在任何场景加载前强制 installed SDK === package.json 声明。新增 `tests/ui-structure/antigravity-accounts.structure.test.tsx` 12 条真实渲染场景，在 UI 层保护用户硬约束：①PC 底部单 Pressable 行、点击直进账号配置面板（不跳 usage）、5h+wk 双计量与空池/缓存兜底；②移动端顶部当前账号 5h + 全池周额度在活体/订阅推送/刷新失败断连缓存降级态始终展示；③移动端 contribute 注册 addSettingsScreen(id=accounts)；④「剩余优先」排序只读周额度（5h 倒挂夹具证明不掺 5h）。⑤选举顺序（周重置档→周额度→5h）为服务端 election.ts 职责，由既有 election.test.ts 覆盖，不在 UI 套件重测。每个渲染态断言 assertCleanStructure（U1–U7）与 Pressable 零嵌套；本插件用自定义 View 卡片，属 N/A adopter。`test:ui-structure` 已纳入默认 `npm test`。
+- **SDK 对齐 0.21.5**：`@getpaseo/plugin`（devDependencies）与 `@getpaseo/client`（dependencies）锁定 `0.21.5`；新增 devDep esbuild 0.28.2、react-test-renderer 19.1.0（与 react 完全一致）、@types/react-test-renderer 19.3.1。`requirements.paseo` 保持 `>=0.21.4`（未使用 0.21.5 新增 API，跨端底线不变）。
+- 门禁（PASEO_SERVER_DIR 指向 @getpaseo/server@0.21.5）：`generate:runtime` 产物与源一致；`typecheck` 零错误；`build:check` check-host-compile PASS host=0.21.5 installedSdk=0.21.5（声明/宿主/安装三方对齐）+ check-ui-contract 6 个客户端可达文件干净；`npm test` 主套件 473 条（471 通过 / 0 失败 / 2 条 Windows 平台既有跳过）+ ui-structure 12/12；alignment-guard PASS（installed SDK 0.21.5；导出面 9/30/33 全对齐）。
+
 ## v0.7.6
 
 ### 测试时序加固（仅测试，运行时与 v0.7.5 字节一致）

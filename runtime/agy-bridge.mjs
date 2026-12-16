@@ -665,6 +665,15 @@ async function runAcp(resolvedPath) {
       return env.length ? env : [1_000, 2_000];
     })(),
     initTimeoutMs: clampInt(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_INIT_TIMEOUT_MS'), 10_000, 500, 30_000),
+    // W1：一次有效握手（initialize+open 往返）所需的最小时间。默认 40s 预算下为 5s；
+    // 小预算（进程级单测）按 budget/4 缩放并钳制在 [0, budget/2]，避免误杀正常重试。
+    minAttemptMs: (() => {
+      const budget = clampInt(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_BUDGET_MS'), 40_000, 1_000, 55_000);
+      const half = Math.floor(budget / 2);
+      const fallback = Math.min(5_000, Math.floor(budget / 4));
+      const raw = Number(readEnvIgnoreCase(process.env, 'AGY_OPEN_RETRY_MIN_ATTEMPT_MS'));
+      return Number.isInteger(raw) && raw >= 0 && raw <= half ? raw : fallback;
+    })(),
   };
   let openRetryState = null;
   let savedInitParams = null;
@@ -702,6 +711,7 @@ async function runAcp(resolvedPath) {
     if (!st) return;
     if (st.timer) { clearTimeout(st.timer); st.timer = null; }
     if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
+    if (st.openTimer) { clearTimeout(st.openTimer); st.openTimer = null; }
     parentRequests.delete(st.outerKey);
     if (st.innerInitKey) parentRequests.delete(st.innerInitKey);
     if (st.innerOpenKey) parentRequests.delete(st.innerOpenKey);
@@ -714,13 +724,24 @@ async function runAcp(resolvedPath) {
     if (st.innerOpenKey) { droppedResponseKeys.add(st.innerOpenKey); parentRequests.delete(st.innerOpenKey); st.innerOpenKey = null; }
   }
 
+  // W1：剩余总预算与本次退避等待。预算守卫统一经这两个辅助函数，覆盖 backoff/reinit/reopen。
+  function openRetryRemainingMs(st) {
+    return (st.startedAt + openRetryConfig.budgetMs) - Date.now();
+  }
+
+  function openRetryBackoffWaitMs(st) {
+    return openRetryConfig.backoffMs[Math.min(st.attempt - 1, openRetryConfig.backoffMs.length - 1)];
+  }
+
   function openRetryCanRetry(st, retryable) {
+    // W1：剩余预算扣除退避后仍须够一次有效握手，否则直接失败结算，不再重启子进程。
     return openRetryConfig.enabled && st.eligible && retryable && !closing && !ended && !parentEnded &&
-      st.attempt <= openRetryConfig.maxRetries && (Date.now() - st.startedAt) < openRetryConfig.budgetMs;
+      st.attempt <= openRetryConfig.maxRetries &&
+      openRetryRemainingMs(st) - openRetryBackoffWaitMs(st) >= openRetryConfig.minAttemptMs;
   }
 
   function startOpenRetryBackoff(st, reason) {
-    const waitMs = openRetryConfig.backoffMs[Math.min(st.attempt - 1, openRetryConfig.backoffMs.length - 1)];
+    const waitMs = openRetryBackoffWaitMs(st);
     openRetryLog('retry', {
       method: st.method, attempt: st.attempt, maxAttempts: openRetryConfig.maxRetries + 1,
       backoffMs: waitMs, reason,
@@ -741,6 +762,14 @@ async function runAcp(resolvedPath) {
     st.timer = setTimeout(() => {
       st.timer = null;
       if (ended || closing || parentEnded || !openRetryState || openRetryState !== st) return;
+      // W1：退避醒来先核预算——已耗尽则直接失败结算并终止子进程，不再拉起新尝试。
+      const rem = openRetryRemainingMs(st);
+      if (rem <= 0) {
+        settleOpenRetryFailure(st, true, 'open-retry-budget-exhausted');
+        terminateChild(child, logPath);
+        bridgeDone(1);
+        return;
+      }
       spawnAgyChild();
       st.phase = 'reinit';
       const initId = `or-init:${childGen}:${randomUUID()}`;
@@ -759,7 +788,8 @@ async function runAcp(resolvedPath) {
       st.initTimer = setTimeout(() => {
         st.initTimer = null;
         void failOpenRetryAttempt('initialize-timeout');
-      }, openRetryConfig.initTimeoutMs);
+      // W1：reinit 的 initialize 超时被剩余预算上限钳制，绝不越过总预算。
+      }, Math.min(openRetryConfig.initTimeoutMs, rem));
       st.initTimer.unref?.();
       publish();
     }, waitMs);
@@ -852,6 +882,7 @@ async function runAcp(resolvedPath) {
     if (!st || (st.phase !== 'reinit' && st.phase !== 'reopen')) return;
     st.phase = 'failed-attempt';
     if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
+    if (st.openTimer) { clearTimeout(st.openTimer); st.openTimer = null; }
     abandonPrivateKeys(st);
     st.bufferedLines = [];
     st.bufferedBytes = 0;
@@ -873,6 +904,7 @@ async function runAcp(resolvedPath) {
     if (!st || (st.phase !== 'reinit' && st.phase !== 'reopen')) return;
     st.phase = 'failed-attempt';
     if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
+    if (st.openTimer) { clearTimeout(st.openTimer); st.openTimer = null; }
     abandonPrivateKeys(st);
     st.bufferedLines = [];
     st.bufferedBytes = 0;
@@ -1291,6 +1323,7 @@ async function runAcp(resolvedPath) {
         bufferedBytes: 0,
         timer: null,
         initTimer: null,
+        openTimer: null,
         innerInitKey: null,
         innerOpenKey: null,
       };
@@ -1394,6 +1427,12 @@ async function runAcp(resolvedPath) {
         for (const note of savedPreOpenNotifications) {
           writeChild(`${JSON.stringify({ jsonrpc: '2.0', method: note.method, ...(note.params !== undefined ? { params: note.params } : {}) })}\n`);
         }
+        // W1：reopen 前核预算——剩余耗尽立即失败结算，不再发私有 open。
+        const rem = openRetryRemainingMs(st);
+        if (rem <= 0) {
+          void failOpenRetryAttempt('reopen-budget-exhausted');
+          return;
+        }
         st.phase = 'reopen';
         const openId = `or-open:${childGen}:${randomUUID()}`;
         st.innerOpenKey = keyOf(openId);
@@ -1408,6 +1447,12 @@ async function runAcp(resolvedPath) {
           isOpenRetryPrivate: true,
         });
         writeChild(`${JSON.stringify({ jsonrpc: '2.0', id: openId, method: st.method, params: st.params })}\n`);
+        // W1：reopen 阶段的私有 open 响应卡死时，在剩余预算到达时精准中断。
+        st.openTimer = setTimeout(() => {
+          st.openTimer = null;
+          void failOpenRetryAttempt('reopen-timeout');
+        }, rem);
+        st.openTimer.unref?.();
         publish();
       }
       return;
@@ -1415,6 +1460,8 @@ async function runAcp(resolvedPath) {
     // A4：重试的私有 open 响应与第 1 次的外层 open 响应走统一判定。
     if (openRetryState && reqKey === openRetryState.innerOpenKey) {
       openRetryState.innerOpenKey = null;
+      // W1：响应已到达，先解除 reopen 超时守卫再进入统一判定。
+      if (openRetryState.openTimer) { clearTimeout(openRetryState.openTimer); openRetryState.openTimer = null; }
       await handleOpenRetryResponse(frame, req);
       return;
     }

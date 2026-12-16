@@ -221,10 +221,13 @@ test("A4 场景5: 重试耗尽/预算超限以清晰脱敏错误结算，附尝�
   assert.equal(failed.retryable, true);
   assert.ok(typeof failed.elapsedMs === "number" && failed.elapsedMs >= 0);
 
-  // b) 预算超限：budget=1000ms，backoff=1500ms → 第2次尝试时预算已耗尽。
+  // b) 预算超限：budget=1000ms，每次 open 耗时 400ms、退避 30ms → 第 2 次尝试后剩余预算
+  //    不足以再支撑 backoff+minAttemptMs（floor(1000/4)=250），新守卫在第 2 次后快失败。
+  //    （W1：旧夹具用 backoff=1500>budget 触发耗尽；新契约要求退避后不足一次握手即 upfront
+  //    快失败，故改为累计尝试耗时耗尽预算，保留"第 2 次尝试时预算耗尽"的原始断言意图。）
   const h2 = await setup(t, {
     TEST_OPEN_DEGRADE_ATTEMPTS: "9", TEST_OPEN_FAIL_LOG: TLS_FAILURE,
-    AGY_OPEN_RETRY_BUDGET_MS: "1000", AGY_OPEN_RETRY_BACKOFF_MS: "1500",
+    AGY_OPEN_RETRY_BUDGET_MS: "1000", AGY_OPEN_RETRY_BACKOFF_MS: "30", TEST_OPEN_DELAY_MS: "400",
   });
   h2.send({ id: 1, method: "initialize", params: {} });
   await h2.waitFrame(1);

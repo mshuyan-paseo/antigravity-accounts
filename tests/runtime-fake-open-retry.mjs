@@ -16,6 +16,9 @@ const failLogLine = env.TEST_OPEN_FAIL_LOG ?? '';
 const noAuth = env.TEST_OPEN_NO_AUTH === 'true';
 const recoveryUpdate = env.TEST_OPEN_RECOVERY_UPDATE === 'true';
 const openDelayMs = Number(env.TEST_OPEN_DELAY_MS ?? '0') || 0;
+// 仅延迟指定尝试编号的 open 响应（0=不限制，作用于全部尝试）。用于 reopen 卡死回归：
+// 第 1 次立即降级、第 2 次 open 卡死，避免全局延迟把第 1 次也拖超预算。
+const openDelayAttempt = Number(env.TEST_OPEN_DELAY_ATTEMPT ?? '0') || 0;
 const exitOnOpenAttempt = Number(env.TEST_OPEN_EXIT_ON_OPEN_ATTEMPT ?? '0') || 0;
 const initHangAttempt = Number(env.TEST_OPEN_INIT_HANG_ATTEMPT ?? '0') || 0;
 const initErrorAttempt = Number(env.TEST_OPEN_INIT_ERROR_ATTEMPT ?? '0') || 0;
@@ -89,7 +92,7 @@ input.on('line', (line) => {
         output({ jsonrpc: '2.0', id: message.id, result: { sessionId: sid, configOptions: [modeOption, modelOption] } });
       }
     };
-    if (openDelayMs > 0) {
+    if (openDelayMs > 0 && (openDelayAttempt === 0 || openDelayAttempt === attempt)) {
       const timer = setTimeout(respond, openDelayMs);
       timer.unref?.();
     } else {
