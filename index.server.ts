@@ -556,6 +556,7 @@ export default function contribute(server: PluginServerContext) {
     listAgyPids: () => wincred.listAgyPids(),
     isManagedLaunch: async () => launchManaged(),
     bridges: () => broker.snapshot(),
+    getRuntimeAuthEvidence: (agentId, notBefore) => broker.authEvidence(agentId, notBefore),
     setGate: (blocked, options) => broker.setGate(blocked, options),
     closeBridges: (timeoutMs) => broker.closeAll(timeoutMs),
     listSessions: (api) => paseoClient.listAntigravitySessions(api),
@@ -575,7 +576,7 @@ export default function contribute(server: PluginServerContext) {
     getCachedQuota: (accountId) => quotaStore.getQuota(accountId),
     isTargetFreshForSwitch: (accountId, requiredGroups, options) =>
       checkTargetFreshForSwitch(accountId, requiredGroups, options),
-    electFallbackTarget: async ({ priorAccountId, excludedAccountIds, requiredGroups }) => {
+    electFallbackTarget: async ({ priorAccountId, excludedAccountIds, exclusionReasons, requiredGroups }) => {
       await quotaStore.syncAccounts().catch(() => undefined);
       const excludeBaseId = priorAccountId ?? "__none__";
       const skipSet = new Set(excludedAccountIds);
@@ -642,6 +643,7 @@ export default function contribute(server: PluginServerContext) {
         cooldown: stateStore.current.cooldown,
         lastUsedAt: stateStore.current.lastUsedAt,
         excludedAccountIds,
+        ...(exclusionReasons ? { excludedAccountReasons: exclusionReasons } : {}),
         forceZeroSwitch: true,
       });
 
@@ -664,6 +666,7 @@ export default function contribute(server: PluginServerContext) {
           cooldown: stateStore.current.cooldown,
           lastUsedAt: stateStore.current.lastUsedAt,
           excludedAccountIds,
+          ...(exclusionReasons ? { excludedAccountReasons: exclusionReasons } : {}),
           forceZeroSwitch: true,
         });
       }

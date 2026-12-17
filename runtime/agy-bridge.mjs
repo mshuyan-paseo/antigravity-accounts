@@ -215,8 +215,17 @@ function hasModelConfig(options) {
   );
 }
 
-async function readEmailFromLog(logPath, previous) {
-  if (previous) return previous;
+// v0.7.13: runtime auth evidence for switch-failure attribution. agy logs
+// "OAuth: authenticated successfully as <email>" (server_oauth.go) when the CLI
+// backend signs in, and "Silent sign-in failed" (boot.go) when the runtime could
+// not log in AT ALL (e.g. unreadable credential storage -> every session fails
+// with auth_required regardless of the account). Structured account-level markers
+// (invalid_grant / ACCOUNT_BANNED / validation_required) instead point at the
+// account itself. Bounded to the last 64 KiB like the other log diagnostics.
+const AUTH_RUNTIME_FAILURE_RE = /Silent sign-in failed/;
+const AUTH_ACCOUNT_ERROR_RE = /invalid_grant|ACCOUNT_BANNED|validation_required/i;
+async function scanRuntimeAuthFromLog(logPath) {
+  if (!logPath) return null;
   let handle;
   try {
     handle = await open(logPath, 'r');
@@ -226,9 +235,13 @@ async function readEmailFromLog(logPath, previous) {
     const { bytesRead } = await handle.read(buf, 0, buf.length, start);
     const text = buf.subarray(0, bytesRead).toString('utf8');
     const matches = [...text.matchAll(/^[IWEF]\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+\s+server_oauth\.go:\d+\] OAuth: authenticated successfully as ([^\s,=]+@[^\s,=]+)[ \t]*\r?$/gm)];
-    return matches.at(-1)?.[1]?.toLowerCase() ?? null;
+    const email = matches.at(-1)?.[1]?.toLowerCase() ?? null;
+    if (email) return { state: 'authenticated', email };
+    if (AUTH_RUNTIME_FAILURE_RE.test(text)) return { state: 'runtime-auth-failed', email: null };
+    if (AUTH_ACCOUNT_ERROR_RE.test(text)) return { state: 'account-auth-error', email: null };
+    return null;
   } catch {
-    return previous;
+    return null;
   } finally {
     await handle?.close().catch(() => {});
   }
@@ -321,6 +334,12 @@ async function runAcp(resolvedPath) {
   let blocked = false;
   let initializing = true;
   let email = null;
+  // v0.7.13: last conclusive auth evidence for the CURRENT child, reported to the
+  // broker so the switch engine can tell an account failure from a runtime failure.
+  let authEvidence = null;
+  // Declared up front: spawnAgyChild() runs before the poll definition site and
+  // restarts the scan through ensureAuthPoll() (function declarations hoist).
+  let pollTimer = null;
   let lastStateJson = '';
   let socket = null;
   let reconnectTimer = null;
@@ -1003,6 +1022,9 @@ async function runAcp(resolvedPath) {
     const myLogPath = join(logDir, `${process.pid}-${childGen}-${randomUUID()}.log`);
     logPath = myLogPath;
     childGoneHandled = false;
+    // v0.7.13: a fresh child/log invalidates prior auth evidence; resume scanning.
+    authEvidence = null;
+    ensureAuthPoll();
     const proc = spawnExecutable(resolvedPath, [...launchArgs, '--log-file', myLogPath], {
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
@@ -1049,6 +1071,7 @@ async function runAcp(resolvedPath) {
     bridgePid: process.pid,
     childPid: child?.pid ?? null,
     email,
+    auth: authEvidence,
     starting: initializing,
     busy: isBusy(),
     ready: Boolean(email && sessions.size > 0),
@@ -1135,6 +1158,7 @@ async function runAcp(resolvedPath) {
           bridgePid: process.pid,
           childPid: child?.pid ?? null,
           email,
+          auth: authEvidence,
           starting: initializing,
           busy: isBusy(),
           ready: Boolean(email && sessions.size > 0),
@@ -1532,24 +1556,39 @@ async function runAcp(resolvedPath) {
     publish();
   }
 
-  const pollTimer = setInterval(async () => {
-    if (ended || email) {
-      clearInterval(pollTimer);
-      return;
-    }
-    // A3：始终轮询当前活跃子进程的日志，respawn 后 email 探测自动跟随。
-    const found = logPath ? await readEmailFromLog(logPath, null) : null;
-    if (found && !ended) {
-      email = found;
-      clearInterval(pollTimer);
-      publish(true);
-    }
-  }, 250);
-  pollTimer.unref();
+  // A3：始终轮询当前活跃子进程的日志，respawn 后 email 探测自动跟随。
+  // v0.7.13：同一轮扫描同时产出鉴权证据——成功行优先（与 email 探测同口径），
+  // 否则报告运行时整体未登录 / 账号级鉴权错误，供切号失败归因使用。
+  function ensureAuthPoll() {
+    if (pollTimer || ended) return;
+    pollTimer = setInterval(async () => {
+      if (ended || email) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        return;
+      }
+      const found = logPath ? await scanRuntimeAuthFromLog(logPath) : null;
+      if (ended || !found) return;
+      if (found.state === 'authenticated' && found.email) {
+        email = found.email;
+        authEvidence = { state: 'authenticated', email: found.email, at: Date.now() };
+        clearInterval(pollTimer);
+        pollTimer = null;
+        publish(true);
+        return;
+      }
+      if (!authEvidence || authEvidence.state !== found.state) {
+        authEvidence = { state: found.state, email: null, at: Date.now() };
+        publish(true);
+      }
+    }, 250);
+    pollTimer.unref();
+  }
+  ensureAuthPoll();
 
   const exitCode = await bridgeExit;
   ended = true;
-  clearInterval(pollTimer);
+  if (pollTimer) clearInterval(pollTimer);
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (forceKillTimer) clearTimeout(forceKillTimer);
   // v0.7.4 G4：子进程退出时清理续跑定时器并按 cancelled 结算仍挂起的外层。

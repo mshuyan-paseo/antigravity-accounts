@@ -1714,3 +1714,120 @@ test("R10 方案 2 ⑦: previewStandbyCandidate matches electAccount exactly acr
   assert.equal(tier3Preview?.reasonCode, "low-headroom-fallback");
   assert.equal(tier3Preview?.reasonText, "残血兜底（无 >5% 健康号）");
 });
+
+/* ------------------- v0.7.13 残血兜底约束（2026-12-17 事故回归） ------------------- */
+
+test("v0.7.13: non-quota switch-failure exclusions disable the tier-3 residual fallback", () => {
+  // 事故形态：健康号 b/c 因运行时故障被排除（非额度原因），只剩残血号 r。
+  // 旧行为会 low-headroom-fallback 选中 r；新契约必须 wait，绝不烧掉残血号。
+  const residual = standby("r", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR }));
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "a",
+    currentQuota: makeQuota(0, 0),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("b", makeQuota(0.9, 0.9)), standby("c", makeQuota(0.95, 0.95)), residual],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+    excludedAccountIds: ["b", "c"],
+    excludedAccountReasons: { b: "target-runtime-not-ready", c: "target-auth-failed" },
+    forceZeroSwitch: true,
+  });
+  assert.equal(decision.action, "wait");
+  assert.equal(decision.reasonCode, "no-eligible-account");
+  assert.equal(decision.audits.find((x) => x.accountId === "b")?.reason, "excluded-target-failed");
+
+  // 即使残血号高于可用门槛，非额度失败排除仍然否决第三梯队。
+  const aboveFloor = electAccount({
+    now: NOW,
+    currentAccountId: "a",
+    currentQuota: makeQuota(0, 0),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("b", makeQuota(0.9, 0.9)), standby("r2", makeQuota(0.08, 0.04, { rWeekly: NOW + 5 * HOUR }))],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+    excludedAccountIds: ["b"],
+    excludedAccountReasons: { b: "target-write-failed" },
+    forceZeroSwitch: true,
+  });
+  assert.equal(aboveFloor.action, "wait");
+  assert.equal(aboveFloor.reasonCode, "no-eligible-account");
+});
+
+test("v0.7.13: quota-driven exclusions (target-not-fresh) still allow the tier-3 fallback", () => {
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "a",
+    currentQuota: makeQuota(0, 0),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("b", makeQuota(0.9, 0.9)), standby("r", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR }))],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+    excludedAccountIds: ["b"],
+    excludedAccountReasons: { b: "target-not-fresh" },
+    forceZeroSwitch: true,
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "r");
+  assert.equal(decision.reasonCode, "low-headroom-fallback");
+});
+
+test("v0.7.13: exclusions without a recorded reason fail closed (no tier-3 unlock)", () => {
+  const decision = electAccount({
+    now: NOW,
+    currentAccountId: "a",
+    currentQuota: makeQuota(0, 0),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("b", makeQuota(0.9, 0.9)), standby("r", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR }))],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+    excludedAccountIds: ["b"],
+    forceZeroSwitch: true,
+  });
+  assert.equal(decision.action, "wait");
+  assert.equal(decision.reasonCode, "no-eligible-account");
+});
+
+test("v0.7.13: tier-3 usable floor rejects sub-1% residuals in either window (incident 0.97% weekly)", () => {
+  const base = {
+    now: NOW,
+    currentAccountId: "a",
+    currentQuota: makeQuota(0, 0),
+    requiredModelIds: ["gemini-4-neon"],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+    forceZeroSwitch: true,
+  };
+  // 事故账号形态：周剩 0.97%（< 1% 门槛），即使 5h 充裕也不得兜底。
+  const incident = electAccount({ ...base, candidates: [standby("low-weekly", makeQuota(0.5, 0.0097))] });
+  assert.equal(incident.action, "wait");
+  assert.equal(incident.reasonCode, "no-eligible-account");
+
+  const low5h = electAccount({ ...base, candidates: [standby("low-5h", makeQuota(0.001, 1.0))] });
+  assert.equal(low5h.action, "wait");
+  assert.equal(low5h.reasonCode, "no-eligible-account");
+
+  // 双窗口均 >= 1% 的残血号仍可兜底（保留 R10 方案 2 的残血兜底语义）。
+  const usable = electAccount({ ...base, candidates: [standby("ok", makeQuota(0.02, 0.02))] });
+  assert.equal(usable.action, "switch");
+  assert.equal(usable.targetAccountId, "ok");
+  assert.equal(usable.reasonCode, "low-headroom-fallback");
+
+  // 门槛边界：恰好 1% 允许（含浮点容差）。
+  const boundary = electAccount({ ...base, candidates: [standby("edge", makeQuota(0.01, 0.01))] });
+  assert.equal(boundary.action, "switch");
+  assert.equal(boundary.targetAccountId, "edge");
+});
+
+test("v0.7.13: preview applies the same usable floor (no sub-1% residual preview)", () => {
+  const preview = previewStandbyCandidate({
+    now: NOW,
+    currentAccountId: "cur",
+    currentQuota: makeQuota(0.9, 0.9),
+    requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("low-weekly", makeQuota(0.5, 0.0097))],
+    cooldown: { until: 0, departedAccountIds: [] },
+    lastUsedAt: {},
+  });
+  assert.equal(preview, undefined);
+});

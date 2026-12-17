@@ -6,7 +6,7 @@ import test from "node:test";
 import type { BlockedPromptSpoolEntry } from "../server/blocked-prompts.ts";
 import type { AgentDetail, ManagedSessionSummary, TimelineEntry } from "../server/paseo-client.ts";
 import type { NormalizedAccountQuota } from "../server/quota-store.ts";
-import type { BridgeSnapshot } from "../server/runtime-broker.ts";
+import type { BridgeSnapshot, RuntimeAuthEvidence } from "../server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore } from "../server/state.ts";
 import { classifyReloadError, CONTINUATION_PROMPT, SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
 import { WinCredError } from "../server/wincred.ts";
@@ -29,6 +29,11 @@ function makeHarness(dir: string) {
   let writeFailIds = new Set<string>();
   let writeClearToNullIds = new Set<string>();
   let reloadFailIds = new Set<string>();
+  // v0.7.13: simulated bridge auth evidence + reload error wording for attribution tests.
+  let reloadAuthState: RuntimeAuthEvidence["state"] | null = null;
+  let reloadFailMessage = "reload failed";
+  const authEvidenceByAgent = new Map<string, RuntimeAuthEvidence>();
+  let reloadHook: ((id: string, email: string | null) => void) | null = null;
   let reloadWorkspaceMissingIds = new Set<string>();
   let reloadSessionMissingIds = new Set<string>();
   let survivingBridgeIds = new Set<string>();
@@ -219,7 +224,15 @@ function makeHarness(dir: string) {
       },
       reloadAgent: async (id) => {
         reloadCalls.push(id);
-        if (reloadFailIds.has(id)) throw new Error("reload failed");
+        reloadHook?.(id, currentEmail);
+        if (reloadAuthState) {
+          authEvidenceByAgent.set(id, {
+            state: reloadAuthState,
+            email: reloadAuthState === "authenticated" ? currentEmail : null,
+            at: now,
+          });
+        }
+        if (reloadFailIds.has(id)) throw new Error(reloadFailMessage);
         if (reloadWorkspaceMissingIds.has(id)) throw new Error("Working directory does not exist (ENOENT)");
         if (reloadSessionMissingIds.has(id)) throw new Error("Agent not found: " + id);
         const a = agents.get(id)!;
@@ -263,6 +276,10 @@ function makeHarness(dir: string) {
         });
       },
       getAccountByEmail: (email) => accounts.find((a) => a.email.toLowerCase() === email?.toLowerCase()),
+      getRuntimeAuthEvidence: (id, notBefore) => {
+        const ev = authEvidenceByAgent.get(id);
+        return ev && ev.at >= notBefore ? ev : undefined;
+      },
       fetchFreshQuota: async (id) => quotas.get(id)!,
       getCachedQuota: (id) => quotas.get(id),
       isTargetFreshForSwitch: async (accountId, requiredGroups, options) => {
@@ -330,6 +347,10 @@ function makeHarness(dir: string) {
     set writeFailIds(v: Set<string>) { writeFailIds = v; },
     set writeClearToNullIds(v: Set<string>) { writeClearToNullIds = v; },
     set reloadFailIds(v: Set<string>) { reloadFailIds = v; },
+    set reloadAuthState(v: RuntimeAuthEvidence["state"] | null) { reloadAuthState = v; },
+    set reloadFailMessage(v: string) { reloadFailMessage = v; },
+    set reloadHook(v: ((id: string, email: string | null) => void) | null) { reloadHook = v; },
+    authEvidenceByAgent,
     set reloadWorkspaceMissingIds(v: Set<string>) { reloadWorkspaceMissingIds = v; },
     set reloadSessionMissingIds(v: Set<string>) { reloadSessionMissingIds = v; },
     set survivingBridgeIds(v: Set<string>) { survivingBridgeIds = v; },
@@ -955,7 +976,7 @@ test("startup crash during pre-write switch enters recovery without rolling back
   }
 });
 
-test("Rule 2: post-write runtime-not-ready escalates after 2 failed rounds while native-id-mismatch does not exclude target", async () => {
+test("Rule 2 (v0.7.13 contract): runtime-not-ready WITHOUT account evidence stops recoverable, never excludes; native-id-mismatch does not exclude target", async () => {
   const dir = await mkdtemp(join(tmpdir(), "tx-unready-escalate-"));
   try {
     const h = makeHarness(dir);
@@ -976,23 +997,29 @@ test("Rule 2: post-write runtime-not-ready escalates after 2 failed rounds while
     assert.deepEqual(round1?.excludedAccountIds, []);
     assert.equal(h.fallbackCalls.length, 0);
 
-    // Next auto-recovery attempt sees runtime-not-ready again (round 2) -> excludes acct-b & acct-a, converges to acct-c!
+    // v0.7.13：第 2 轮仍 runtime-not-ready 且无账号级证据 -> 不再排除账号/换号，
+    // 停在可恢复状态等待人工核对（旧契约在此排除 acct-b 并兜底 acct-c，已按需求废止）。
     h.now += 35_000;
     await engine.maybeAutoRecover();
     const settled = await engine.waitSettled();
-    assert.equal(settled?.phase, "ready");
-    assert.equal(settled?.reloadFailureRounds, 0);
-    assert.equal(h.currentEmail, "acct-c@example.test");
-    assert.deepEqual(settled?.excludedAccountIds, ["acct-b"]);
-    assert.equal(h.fallbackCalls[0]?.reason, "target-runtime-not-ready");
-    assert.ok(h.fallbackCalls[0]?.excludedAccountIds.includes("acct-b"));
-    assert.ok(h.fallbackCalls[0]?.excludedAccountIds.includes("acct-a"));
+    assert.equal(settled?.phase, "recovery");
+    assert.equal(settled?.reloadFailureRounds, 2);
+    assert.deepEqual(settled?.excludedAccountIds, []);
+    assert.equal(h.fallbackCalls.length, 0);
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, true);
+    assert.match(settled?.detail ?? "", /没有证据表明目标账号本身异常/);
 
-    await engine.processResumes();
-    assert.equal(h.sentMessages.length, 1);
+    // 人工核对后运行时恢复（桥就绪于目标账号）-> 重试恢复成功，账号未被排除。
+    h.reloadUnreadyEmails = new Set();
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const recovered = await engine.waitSettled();
+    assert.equal(recovered?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, false);
 
     // Native ID mismatch (email matches target, sessionIds differ) must NOT exclude the target account even across 2 rounds.
-    h.reloadUnreadyEmails = new Set();
     h.reloadNativeIdOverrides = { "acct-a@example.test": ["different-native"] };
     h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
     await engine.startSwitch({ accountId: "acct-a", targetEmail: "acct-a@example.test", auto: true });
@@ -1002,7 +1029,169 @@ test("Rule 2: post-write runtime-not-ready escalates after 2 failed rounds while
     const afterNative2 = await engine.waitSettled();
     assert.equal(afterNative2?.phase, "recovery");
     assert.deepEqual(afterNative2?.excludedAccountIds ?? [], []);
+    assert.equal(h.fallbackCalls.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("v0.7.13 incident replay: runtime-wide auth failure excludes nothing, never fallback-elects, and recovers once the runtime logs in", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-incident-replay-"));
+  try {
+    const h = makeHarness(dir);
+    // 事故形态：切号后 3 个会话同时 "Authentication required"，agy 整体未登录。
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    h.addAgent("s3", "idle", "native-s3", "gemini-4-neon");
+    h.reloadFailIds = new Set(["s1", "s2", "s3"]);
+    h.reloadFailMessage = "Authentication required";
+    h.reloadAuthState = "runtime-auth-failed";
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const stuck = await engine.waitSettled();
+
+    // 停止换号：不排除任何账号、不触发兜底选举、只写了一次凭据。
+    assert.equal(stuck?.phase, "recovery");
+    assert.deepEqual(stuck?.excludedAccountIds, []);
+    assert.equal(h.fallbackCalls.length, 0);
+    assert.deepEqual(h.writeCalls, ["acct-b"]);
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.gateBlocked, true);
+    assert.match(stuck?.detail ?? "", /凭据存储或运行时故障/);
+    for (const id of ["s1", "s2", "s3"]) {
+      assert.equal(stuck?.outcomes[id]?.reason, "runtime-auth-failed");
+      assert.equal(stuck?.outcomes[id]?.verified, false);
+    }
+
+    // 自动恢复再试一轮：运行时仍未登录 -> 依旧不排除、不换号。
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const again = await engine.waitSettled();
+    assert.equal(again?.phase, "recovery");
+    assert.deepEqual(again?.excludedAccountIds, []);
+    assert.equal(h.fallbackCalls.length, 0);
+    assert.deepEqual(h.writeCalls, ["acct-b"]);
+
+    // 凭据存储修复后（桥能登录目标账号）-> 自动恢复收敛，账号从未被排除。
+    h.reloadFailIds = new Set();
+    h.reloadAuthState = null;
+    h.authEvidenceByAgent.clear();
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const recovered = await engine.waitSettled();
+    assert.equal(recovered?.phase, "ready");
+    assert.equal(h.gateBlocked, false);
+    assert.deepEqual(recovered?.excludedAccountIds, []);
+    for (const id of ["s1", "s2", "s3"]) {
+      assert.equal(recovered?.outcomes[id]?.verified, true);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("v0.7.13: account verified logged-in but sessions wedged -> isolate sessions only, never exclude the account", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-account-ok-sessions-wedged-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    h.reloadFailIds = new Set(["s1", "s2"]);
+    h.reloadAuthState = "authenticated";
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const round1 = await engine.waitSettled();
+    assert.equal(round1?.phase, "recovery");
+    assert.equal(round1?.reloadFailureRounds, 1);
+    assert.deepEqual(round1?.excludedAccountIds, []);
+
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.equal(h.gateBlocked, false);
+    assert.deepEqual(settled?.excludedAccountIds, []);
+    assert.equal(h.fallbackCalls.length, 0);
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    for (const id of ["s1", "s2"]) {
+      assert.equal(settled?.outcomes[id]?.skipped, true);
+      assert.equal(settled?.outcomes[id]?.reason, "session-reload-failed");
+    }
+    assert.match(settled?.detail ?? "", /新账号核验登录成功/);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("v0.7.13: same session failing with the same class under two targets stops the fallback chain (session/runtime problem)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-repeated-session-failure-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    // 两个目标账号下桥都报告同一个错误邮箱 -> 同类 login-mismatch 跨账号重复。
+    h.reloadEmailOverrides = {
+      "acct-b@example.test": "wrong@example.test",
+      "acct-c@example.test": "wrong@example.test",
+    };
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const settled = await engine.waitSettled();
+
+    // acct-b 因账号级证据（登录邮箱不符）被排除并兜底到 acct-c；acct-c 下同类失败
+    // 命中跨账号重复判定 -> 停止换号，acct-c 不再被排除。
+    assert.equal(settled?.phase, "recovery");
+    assert.deepEqual(settled?.excludedAccountIds, ["acct-b"]);
     assert.equal(h.fallbackCalls.length, 1);
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.match(settled?.detail ?? "", /重复出现同类恢复失败/);
+    assert.deepEqual(settled?.sessionFailureLedger?.s1, [
+      { target: "acct-b@example.test", reason: "login-mismatch" },
+      { target: "acct-c@example.test", reason: "login-mismatch" },
+    ]);
+
+    // 自动恢复不再继续换号。
+    h.now += 35_000;
+    await engine.maybeAutoRecover();
+    const again = await engine.waitSettled();
+    assert.equal(again?.phase, "recovery");
+    assert.deepEqual(again?.excludedAccountIds, ["acct-b"]);
+    assert.equal(h.fallbackCalls.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("v0.7.13: account-level auth evidence (invalid_grant/banned/validation) still excludes the target and falls back", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-account-auth-error-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.reloadFailIds = new Set(["s1"]);
+    h.reloadAuthState = "account-auth-error";
+    // 账号级证据只属于 acct-b：兜底切到 acct-c 后故障解除，验证排除+兜底链路收敛。
+    h.reloadHook = (_id, email) => {
+      if (email === "acct-c@example.test") {
+        h.reloadFailIds = new Set();
+        h.reloadAuthState = null;
+        h.authEvidenceByAgent.clear();
+      }
+    };
+
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-c@example.test");
+    assert.deepEqual(settled?.excludedAccountIds, ["acct-b"]);
+    assert.equal(h.fallbackCalls[0]?.reason, "target-auth-failed");
+    assert.equal(settled?.exclusionReasons?.["acct-b"], "target-auth-failed");
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

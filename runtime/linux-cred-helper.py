@@ -13,6 +13,20 @@ Storage matches the verified Ubuntu ``agy`` 1.5.21 behaviour:
   * Headless / locked / unavailable keyring: fallback file
     ``~/.gemini/antigravity-cli/antigravity-oauth-token`` (mode 0600).
 
+v0.7.13 storage contract (aligned with agy's composite_token_storage):
+  * agy ONLY reads the ``aliases/default`` collection. The plugin therefore resolves
+    the default alias exclusively and NEVER falls back to ``Collections[0]`` or any
+    other collection: a D-Bus-activated headless gnome-keyring may expose only a
+    volatile ``session`` collection that agy cannot read. No default alias (``/``),
+    a locked collection, or an absent service all mean "keyring unavailable" and
+    route reads/writes to the fallback file, exactly like agy.
+  * The plugin never triggers D-Bus activation of ``org.freedesktop.secrets``
+    (``name_has_owner`` guard): activation by the plugin could spawn a keyring
+    without a default collection.
+  * The fallback file is NEVER deleted. agy reads the keyring first and the file
+    when the keyring is unreadable, so a verified keyring write is mirrored to the
+    file; both stores always carry the same credential.
+
 Only ``python3`` + ``python3-dbus`` are required; ``dbus`` is imported lazily so
 the pure-logic helpers stay importable (and unit-testable) on any platform.
 """
@@ -318,28 +332,30 @@ def _ensure_dbus_address():
 
 def _open_keyring():
     """Return (dbus, bus, service_iface, collection, session_path) for an unlocked
-    default collection, or raise KeyringUnavailable."""
+    DEFAULT collection (``aliases/default``), or raise KeyringUnavailable.
+
+    Never uses non-default collections and never D-Bus-activates the secret service:
+    agy only reads ``aliases/default`` and falls back to the token file otherwise, so
+    the plugin must resolve the same authoritative source (v0.7.13)."""
     dbus = _import_dbus()
     _ensure_dbus_address()
     try:
         bus = dbus.SessionBus()
+        # Do not auto-activate org.freedesktop.secrets: a D-Bus-activated
+        # gnome-keyring can start without a default collection (headless hosts).
+        # Only an already-running service is used; otherwise the file fallback
+        # applies, exactly like agy's own fallback.
+        if not bus.name_has_owner("org.freedesktop.secrets"):
+            raise KeyringUnavailable("secret service is not running")
         service = bus.get_object("org.freedesktop.secrets", "/org/freedesktop/secrets")
         service_iface = dbus.Interface(service, "org.freedesktop.Secret.Service")
-        props = dbus.Interface(service, "org.freedesktop.DBus.Properties")
 
-        collection_path = None
         try:
-            alias = service_iface.ReadAlias("default")
-            if alias and alias != "/":
-                collection_path = alias
-        except Exception:
-            collection_path = None
-        if not collection_path:
-            collections = props.Get("org.freedesktop.Secret.Service", "Collections")
-            if collections:
-                collection_path = collections[0]
+            collection_path = service_iface.ReadAlias("default")
+        except Exception as exc:
+            raise KeyringUnavailable("cannot read default collection alias") from exc
         if not collection_path or collection_path == "/":
-            raise KeyringUnavailable("no secret collection")
+            raise KeyringUnavailable("no default collection alias")
 
         collection = bus.get_object("org.freedesktop.secrets", collection_path)
         collection_props = dbus.Interface(collection, "org.freedesktop.DBus.Properties")
@@ -396,7 +412,8 @@ def read_keyring():
 
 def write_keyring(payload):
     """CreateItem(replace=True) + byte-level readback. Returns True on verified write.
-    Raises KeyringUnavailable when the keyring cannot be used."""
+    Raises KeyringUnavailable when the keyring cannot be used. Never touches the
+    fallback file: keeping it in sync is write_credential's job (v0.7.13)."""
     dbus, bus, _service_iface, collection, session_path = _open_keyring()
     try:
         collection_iface = dbus.Interface(collection, "org.freedesktop.Secret.Collection")
@@ -439,13 +456,6 @@ def write_keyring(payload):
             return False
         if read_keyring() != payload:
             return False
-        # Keep a single source of truth: drop any stale fallback file.
-        try:
-            stale = fallback_token_path()
-            if os.path.lexists(stale):
-                os.unlink(stale)
-        except OSError:
-            pass
         return True
     except Exception:
         return False
@@ -497,7 +507,11 @@ def write_fallback(payload):
 
 def read_credential():
     """Keyring first (when unlocked), then the fallback file. Returns bytes, or None
-    when no credential exists anywhere. OSError propagates as 'unavailable'."""
+    when no credential exists anywhere. OSError propagates as 'unavailable'.
+
+    Resolution mirrors agy exactly (v0.7.13): only the unlocked ``aliases/default``
+    collection counts as the keyring source; anything else falls back to the file,
+    so the plugin's "current account" is the account agy actually logs in with."""
     try:
         data = read_keyring()
         if data is not None:
@@ -512,13 +526,27 @@ def read_credential():
 
 def write_credential(payload):
     """Write to the keyring when available/unlocked (verified), otherwise atomically
-    to the fallback file. Returns True only on a verified write."""
+    to the fallback file. Returns True only on a verified write to agy's
+    authoritative source.
+
+    v0.7.13 dual-write contract: a verified keyring write is mirrored to the fallback
+    file (best-effort) and the file is NEVER deleted — agy reads the keyring first and
+    the file when the keyring is unreadable, so both stores must carry the same
+    credential. When the keyring is available but the write fails, no file fallback is
+    attempted: agy would still read the stale keyring item and shadow the fresh file."""
     if not payload or len(payload) > MAX_BLOB:
         return False
     try:
-        return write_keyring(payload)
+        if not write_keyring(payload):
+            return False
     except KeyringUnavailable:
         return write_fallback(payload)
+    # Keyring verified: mirror the same bytes so agy's file fallback never serves a
+    # stale credential if the keyring later becomes unreadable. Best-effort — the
+    # keyring is authoritative and agy reads it first.
+    if not write_fallback(payload):
+        print("credential-helper fallback mirror write failed", file=sys.stderr)
+    return True
 
 
 # --------------------------------------------------------------------------- #

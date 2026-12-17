@@ -17,6 +17,13 @@ export const CANDIDATE_MIN_5H = 0.10;
 /** R10 方案 2 主力健康号门槛（第一梯队）。 */
 export const PRIMARY_MIN_WEEKLY = 0.20;
 export const PRIMARY_MIN_5H = 0.15;
+/**
+ * v0.7.13 残血兜底可用门槛：第三梯队候选必须 weekly >= 1% 且 5h >= 1%。
+ * 低于任一门槛的号一次回合即可能耗尽，切号打断成本高于收益（"无实际收益"），
+ * 不得作为兜底目标（2026-12-17 事故：周剩 0.97% 的号被残血兜底选中）。
+ */
+export const LOW_HEADROOM_MIN_WEEKLY = 0.01;
+export const LOW_HEADROOM_MIN_5H = 0.01;
 /** R10 方案 2：48 小时临期收尾窗口——健康且有效周重置落在窗口内的号进入第一梯队优先消耗。 */
 export const EXPIRING_SOON_WINDOW_MS = 48 * 60 * 60_000;
 /** 静默预切周剩余准入与健康门槛同源（R10 方案 2 收紧为严格大于）。 */
@@ -238,6 +245,24 @@ function rankLowHeadroomCandidates(
   });
 }
 
+/** v0.7.13: 残血兜底可用门槛（双窗口均须达标）。 */
+function isUsableLowHeadroom(c: ElectionCandidateAudit): boolean {
+  return (c.weeklyRemaining ?? 0) >= LOW_HEADROOM_MIN_WEEKLY - FLOAT_EPS &&
+    (c.shortRemaining ?? 0) >= LOW_HEADROOM_MIN_5H - FLOAT_EPS;
+}
+
+/**
+ * v0.7.13: 非额度原因的切号失败排除绝不允许解锁第三梯队残血兜底。
+ * 排除原因中只有 "target-not-fresh"（切号前额度已变化/不可用）属于额度原因；
+ * 缺失原因按失败排除处理（fail-closed）。健康号因运行时/会话故障被排除时，
+ * 问题不在额度稀缺，切到残血号无助于恢复，只会烧掉最后的备用容量。
+ */
+function hasNonQuotaFailureExclusion(input: ElectionInput): boolean {
+  const excluded = input.excludedAccountIds ?? [];
+  if (!excluded.length) return false;
+  return excluded.some((id) => (input.excludedAccountReasons?.[id] ?? "unknown") !== "target-not-fresh");
+}
+
 interface TieredCandidateRanking {
   ordered: ElectionCandidateAudit[];
   reasonCode: string;
@@ -255,12 +280,17 @@ interface TieredCandidateRanking {
  * - 第三梯队：eligible 残血号（0 < weekly <= 5% 或 0 < 5h < 10%），按剩余瓶颈能力降序；
  *   仅当 allowLowHeadroomFallback（硬切 pressure === "exhausted" 与对应预览）且前两梯队均空时启用。
  *   静默预切（idle-soft）永不切入第三梯队。
+ * - v0.7.13 兜底约束：第三梯队候选还须满足可用门槛（weekly >= 1% 且 5h >= 1%），
+ *   且瓶颈剩余 min(weekly, 5h) 严格大于当前账号瓶颈剩余（硬切/兜底选举的当前账号
+ *   按定义已耗尽，瓶颈为 0；预览以硬切时刻为锚，同样传 0）。调用方另以
+ *   hasNonQuotaFailureExclusion 否决非额度失败排除场景下的第三梯队。
  */
 function rankTieredCandidates(
   eligible: readonly ElectionCandidateAudit[],
   lastUsedAt: Readonly<Record<string, number>>,
   now: number,
   allowLowHeadroomFallback: boolean,
+  currentBottleneckRemaining: number,
 ): TieredCandidateRanking | undefined {
   const tier1: ElectionCandidateAudit[] = [];
   const tier2: ElectionCandidateAudit[] = [];
@@ -268,7 +298,10 @@ function rankTieredCandidates(
   for (const c of eligible) {
     if (isPrimaryCandidate(c) || isExpiringSoonCandidate(c, now)) tier1.push(c);
     else if (isHealthyCandidate(c)) tier2.push(c);
-    else tier3.push(c);
+    else if (allowLowHeadroomFallback && isUsableLowHeadroom(c) &&
+        Math.min(c.weeklyRemaining ?? 0, c.shortRemaining ?? 0) > currentBottleneckRemaining + FLOAT_EPS) {
+      tier3.push(c);
+    }
   }
   const ranked1 = tier1.length ? rankEligibleCandidates(tier1, lastUsedAt, now) : undefined;
   const ranked2 = tier2.length ? rankEligibleCandidates(tier2, lastUsedAt, now) : undefined;
@@ -331,6 +364,12 @@ export interface ElectionInput {
   cooldown: { until: number; departedAccountIds: readonly string[] };
   lastUsedAt: Readonly<Record<string, number>>;
   excludedAccountIds?: readonly string[];
+  /**
+   * v0.7.13: reasonCode per excluded account (from the switch transaction). Only
+   * quota-driven exclusions ("target-not-fresh") may leave the tier-3 residual pool
+   * enabled; any non-quota switch-failure exclusion disables it for this election.
+   */
+  excludedAccountReasons?: Readonly<Record<string, string>>;
   forceZeroSwitch?: boolean;
   idleSoftSwitchEligible?: boolean;
 }
@@ -570,7 +609,7 @@ export function electAccount(input: ElectionInput): ElectionDecision {
     // R10 方案 2：软切准入收紧为 5h >= 20% 且 weekly 严格 > 5%（共享唯一权威谓词）；
     // 排序走统一梯队核心且永不启用第三梯队残血兜底（allowLowHeadroomFallback = false）。
     const softEligible = audits.filter((a) => a.eligible && hasSoftSwitchCandidateHeadroom(a.shortRemaining, a.weeklyRemaining));
-    const softRanked = rankTieredCandidates(softEligible, lastUsedAt, now, false);
+    const softRanked = rankTieredCandidates(softEligible, lastUsedAt, now, false, 0);
     if (!softRanked) {
       return {
         action: "keep",
@@ -601,7 +640,7 @@ export function electAccount(input: ElectionInput): ElectionDecision {
   }
 
   const eligible = audits.filter((a): a is ElectionCandidateAudit & { bottleneckRemaining?: number } => a.eligible);
-  if (!eligible.length) {
+  const waitNoEligible = (): ElectionDecision => {
     const currentBlockedUntil = !currentMissingBlockedReset && currentResets.length
       ? Math.max(...currentResets)
       : undefined;
@@ -616,10 +655,15 @@ export function electAccount(input: ElectionInput): ElectionDecision {
       ...(resets.length ? { nextRecoveryAt: Math.min(...resets) } : {}),
       audits,
     };
-  }
+  };
+  if (!eligible.length) return waitNoEligible();
 
   // R10 方案 2 硬切（pressure === "exhausted"）：第一梯队 → 第二梯队 → 均空时第三梯队残血兜底。
-  const { ordered, reasonCode, reasonText } = rankTieredCandidates(eligible, lastUsedAt, now, true)!;
+  // v0.7.13：非额度失败排除否决第三梯队；兜底目标须过可用门槛且不劣于当前账号瓶颈。
+  // 硬切路径当前账号必已耗尽（minRemaining === 0），无降级约束在此恒成立，门槛是实际守卫。
+  const ranked = rankTieredCandidates(eligible, lastUsedAt, now, !hasNonQuotaFailureExclusion(input), minRemaining);
+  if (!ranked) return waitNoEligible();
+  const { ordered, reasonCode, reasonText } = ranked;
 
   const target = ordered[0]!;
   const standby = ordered.find((a) => a.accountId !== target.accountId && a.accountId !== currentAccountId);
@@ -715,7 +759,9 @@ export function previewStandbyCandidate(input: {
   const eligible = audits.filter((a): a is ElectionCandidateAudit & { bottleneckRemaining?: number } => a.eligible);
   if (!eligible.length) return undefined;
 
-  const ranked = rankTieredCandidates(eligible, lastUsedAt, now, true);
+  // 预览以硬切时刻为锚（当前账号视为已耗尽，瓶颈 0），与实际硬切选举 100% 一致；
+  // 预览不携带事务排除列表。v0.7.13 可用门槛同样生效。
+  const ranked = rankTieredCandidates(eligible, lastUsedAt, now, true, 0);
   if (!ranked) return undefined;
   return { accountId: ranked.ordered[0]!.accountId, reasonCode: ranked.reasonCode, reasonText: ranked.previewText };
 }

@@ -1,5 +1,30 @@
 # 更新日志
 
+## v0.7.13（2026-12-17）
+
+### 切号误排除健康账号根治：凭据存储契约对齐 agy + 失败归因阶梯 + 残血兜底约束
+
+- **事故与根因**（主控在 cage 实测确认，2026-12-17 04:45–04:51 PST）：cage 的 gnome-keyring 无 default 集合（`ReadAlias("default")` 返回 `/`，仅内存临时 session 集合）。插件 `linux-cred-helper.py` 退到 `Collections[0]`（session 集合）写入并删掉文件退路 `~/.gemini/antigravity-cli/antigravity-oauth-token`；agy 只认 `aliases/default`，读不了钥匙串又无文件 → `Silent sign-in failed` → 所有会话 `Authentication required`。事务把该运行时故障误判为目标账号异常（`target-runtime-not-ready`），连续排除健康号，最终 `low-headroom-fallback` 选中周剩 0.97% 的残血号。
+- **修复 1：凭据存储契约与 agy 对齐**（`runtime/linux-cred-helper.py`）：
+  - `_open_keyring()` 只解析 `aliases/default`；别名为 `/`、读取失败、集合锁定、服务不存在一律 `KeyringUnavailable` → 文件退路。**删除 `Collections[0]` 回退**，绝不使用非 default 集合。
+  - 新增 `name_has_owner` 守卫：插件不再经 D-Bus 自动激活 `org.freedesktop.secrets`（避免激活出无 default 集合的钥匙串）；即使被其他进程激活，严格别名解析仍保证不使用坏钥匙串。
+  - **不再删除文件退路**：`write_keyring()` 移除删文件逻辑；`write_credential()` 改为双写——钥匙串写入并读回校验后，把同一凭据镜像到文件（尽力而为，失败仅 stderr 诊断）；钥匙串可用但写入失败时**不**退文件（agy 钥匙串优先，旧钥匙串值会遮蔽新文件）。取舍论证见 report-fix.md：agy 读取优先级为钥匙串→文件，双写保持一致才能保证钥匙串后来不可读时文件兜底仍是同一账号；钥匙串不可用时写文件，agy 同样读不了钥匙串而读文件，两侧视图一致。
+  - 读取路径 `read_credential()` 保持钥匙串优先→文件，与 agy 完全同口径，插件认定的"当前账号"= agy 实际登录账号。
+  - Windows 侧审计（`runtime/WinCredHelper.cs` / `server/wincred.ts`）：单一权威存储（CredReadW/CredWriteW 同一 target `gemini:antigravity`，GENERIC/LOCAL_MACHINE），写后读回校验，无文件退路、无删除动作，不存在同类"写到别处又删掉 agy 唯一可读来源"模式；Windows 生产切号一直正常亦为契约一致的运行证据。零改动。
+- **修复 2：切号失败归因阶梯**（`runtime/agy-bridge.mjs`、`server/runtime-broker.ts`、`server/transaction.ts`、`server/state.ts`、`index.server.ts`）：
+  - 桥接把原 email 日志轮询升级为运行时鉴权证据扫描（同一 64KiB 尾部读取）：`OAuth: authenticated successfully as <email>` → authenticated；`Silent sign-in failed` → runtime-auth-failed；`invalid_grant/ACCOUNT_BANNED/validation_required` → account-auth-error。证据经 state/hello 控制帧上报，子进程重生即重置重扫。
+  - broker 新增 `RuntimeAuthEvidence` 快照字段与按 agent 的证据留存（桥退出/断连后仍可取证，TTL 1h、上限 256），`authEvidence(agentId, notBefore)` 只返回本轮核验开始后的新鲜证据。
+  - `#handleIncompleteReload` 全未核验分支改为归因阶梯：(a) 运行时整体未登录或同一会话在 ≥2 个不同账号下同类失败（事务级 `sessionFailureLedger` 台账，跨兜底重置保留）→ 判为运行时/会话故障，**停止换号、不排除任何账号**，停在可恢复态并明确提示；(b) 仅账号级证据（登录邮箱不符、invalid_grant/封禁/需验证）才排除账号走兜底；(c) 运行时已核验登录目标账号但会话仍失败 → 有界重试后**仅隔离会话**（skipped: session-reload-failed），不排除账号；(d) 无结论证据 → 有界重试后停在可恢复态，**绝不在无账号级证据时排除账号**（废止旧 `target-runtime-not-ready` 两轮即排除的行为）。
+  - 事务新增 `exclusionReasons`（每账号排除原因）与 `sessionFailureLedger`（每会话跨账号失败台账，上限 16 条/会话），旧 state.json 兼容加载。
+- **修复 3：残血兜底约束**（`server/election.ts`）：
+  - 非额度失败排除否决第三梯队：`excludedAccountReasons` 中任一排除原因不是 `target-not-fresh`（额度原因）即禁用 `low-headroom-fallback`；缺失原因按失败排除 fail-closed。健康号因切号失败被排除不再成为切残血号的理由。
+  - 可用门槛：第三梯队候选须 weekly >= 1% 且 5h >= 1%（`LOW_HEADROOM_MIN_WEEKLY/5H`），低于门槛一次回合即耗尽、无实际收益（事故 0.97% 周剩号被拒）。
+  - 无降级守卫：兜底目标瓶颈 min(weekly,5h) 须严格大于当前账号瓶颈（硬切/兜底选举当前账号按定义已耗尽，瓶颈 0；预览以硬切时刻为锚传 0，保持面板预览与实际切号 100% 一致的既有契约）。
+  - 梯队核心过滤后为空时返回 `no-eligible-account` wait（修复原非空断言在池被过滤空时的潜在崩溃）。
+- **测试**：新增 `tests/bridge-auth-evidence.test.ts` 3 条进程级用例（silent-signin 证据上报+退出后留存+新鲜度过滤、authenticated 证据、invalid_grant 账号级证据）；`tests/linux-cred-helper.test.mjs` 新增别名解析/激活守卫/双写/事故复现 12 组断言（含 default 别名 `/` 仅 session 集合时写入不得删文件且落文件）；`tests/transaction.test.ts` 新增事故复现（3 会话 Authentication required → 不排除不换号、修复后收敛）、账号已核验仅隔离会话、跨账号同类失败停止换号、账号级证据仍排除兜底 4 条，重写旧"两轮即排除"用例为新契约（依据需求变更，非放宽）；`tests/election.test.ts` 新增 5 条兜底约束用例；`tests/runtime-fake-acp.mjs` 增加 TEST_RUNTIME_AUTH_FAILURE 故障模式。
+- **门禁（公司-pc Windows）**：`npm test` 主套件 506 条（504 通过 / 0 失败 / 2 条 Windows 平台既有跳过）+ ui-structure 16/16；`typecheck` 零错误；`build:check` check-host-compile PASS host=0.21.5 installedSdk=0.21.5 + UI 契约 7 文件干净；`release-selftest` 21/21。Linux 门禁由主控在 cage 另行执行。
+- 跨端底线不变：`requirements.paseo: ">=0.21.5"`；`server/runtime-assets.generated.ts` 经 `npm run generate:runtime` 同步再生成。
+
 ## v0.7.10（2026-12-16）
 
 ### open-retry 预算守卫补齐 + G2 ui-structure 运行时门禁 + SDK 0.21.5 对齐

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight, isSessionBusy, timelineHasMessageId, timelineTurnConsumed, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
 import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota, type WindowReading } from "./quota-store.ts";
-import type { BridgeSnapshot } from "./runtime-broker.ts";
+import type { BridgeSnapshot, RuntimeAuthEvidence } from "./runtime-broker.ts";
 import { gateBlockedTurnId, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord } from "./blocked-prompts.ts";
 import { deterministicResumeMessageId, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, type PendingResume, type StateStore, type SwitchTransaction } from "./state.ts";
 import { WinCredError } from "./wincred.ts";
@@ -81,6 +81,12 @@ export interface TransactionDeps {
   listAgyPids: () => Promise<number[]>;
   isManagedLaunch: () => Promise<boolean>;
   bridges: () => BridgeSnapshot[];
+  /**
+   * v0.7.13: runtime auth evidence retained by the broker (bridge log markers).
+   * `notBefore` filters out evidence from earlier attempts/accounts so only the
+   * current verification pass can attribute a failure.
+   */
+  getRuntimeAuthEvidence?: (agentId: string, notBefore: number) => RuntimeAuthEvidence | undefined;
   setGate: (blocked: boolean, options?: { allowAgentIds?: readonly string[] }) => void;
   closeBridges: (timeoutMs?: number) => Promise<string[] | void>;
   listSessions: (api?: HostApi) => Promise<ManagedSessionSummary[]>;
@@ -97,6 +103,8 @@ export interface TransactionDeps {
     priorAccountId?: string;
     priorEmail: string | null;
     excludedAccountIds: readonly string[];
+    /** v0.7.13: per-account exclusion reasonCodes; non-quota exclusions veto tier-3. */
+    exclusionReasons?: Readonly<Record<string, string>>;
     requiredGroups?: readonly string[];
     reason: string;
   }) => Promise<{ accountId: string; email: string; requiredGroups?: string[] } | null>;
@@ -235,6 +243,8 @@ export class SwitchEngine {
       originPriorEmail,
       ...(originPriorAccountId ? { originPriorAccountId } : {}),
       excludedAccountIds: [],
+      ...(prev?.phase === "recovery" && prev.exclusionReasons ? { exclusionReasons: { ...prev.exclusionReasons } } : {}),
+      ...(prev?.phase === "recovery" && prev.sessionFailureLedger ? { sessionFailureLedger: { ...prev.sessionFailureLedger } } : {}),
       attemptCount: 1,
       reloadFailureRounds: 0,
       partialRecoveryRounds: 0,
@@ -294,6 +304,7 @@ export class SwitchEngine {
       (originPriorEmail ? this.#deps.getAccountByEmail(originPriorEmail)?.id : undefined);
     const excluded = [...new Set([...(tx.excludedAccountIds ?? []), tx.accountId])];
     const allExcluded = [...new Set([...excluded, ...(originPriorAccountId ? [originPriorAccountId] : [])])];
+    const exclusionReasons = { ...(tx.exclusionReasons ?? {}), [tx.accountId]: reasonCode };
 
     if (tx.interruptedIds.length) {
       await this.#confirmInterruptedResumes(tx);
@@ -304,6 +315,7 @@ export class SwitchEngine {
           priorAccountId: originPriorAccountId,
           priorEmail: originPriorEmail,
           excludedAccountIds: allExcluded,
+          exclusionReasons,
           requiredGroups: tx.requiredGroups,
           reason: reasonCode,
         }).catch(() => null)
@@ -324,6 +336,7 @@ export class SwitchEngine {
         originPriorEmail,
         ...(originPriorAccountId ? { originPriorAccountId } : {}),
         excludedAccountIds: excluded,
+        exclusionReasons,
         ...(tx.softSwitch ? { allowInterrupt: true } : {}),
         ...(next.requiredGroups?.length ? { requiredGroups: [...next.requiredGroups] } : {}),
         outcomes: {},
@@ -348,6 +361,7 @@ export class SwitchEngine {
       ...tx,
       phase: "recovery",
       excludedAccountIds: excluded,
+      exclusionReasons,
       detail: `${failedDetail} 已排除 ${tx.targetEmail}，暂无其他可用候选账号，未回滚原账号。`,
     });
   }
@@ -383,9 +397,18 @@ export class SwitchEngine {
    * sessions get a bounded number of recovery retries (MAX_PARTIAL_RECOVERY_ROUNDS) and are then
    * auto-isolated as skipped so they can never lock the whole machine. `isRecoveryRetry` marks
    * post-write recovery rounds (#recoverPostWriteReload); the initial switch pass passes false.
+   *
+   * v0.7.13 attribution ladder for the fully-unverified remainder (incident fix): an account
+   * may be excluded ONLY on account-level evidence (login email mismatch, or runtime markers
+   * such as invalid_grant/banned/validation). A runtime-wide login failure ("Silent sign-in
+   * failed") or the same session failing with the same reason class under >=2 different targets
+   * is a runtime/session problem: stop switching, exclude nothing, stay recoverable. When the
+   * runtime proves the target account logged in but sessions still fail, isolate the sessions
+   * after bounded retries instead of excluding the account. Without conclusive evidence, bounded
+   * retries end in a recoverable stop, never in an exclusion.
    */
   async #handleIncompleteReload(
-    verifyRes: { outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[] },
+    verifyRes: { outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[]; verifyStartedAt: number },
     escalate: (input: { reasonCode: string; detail: string; nextRounds: number }) => Promise<"retry" | "stop">,
     saveRecovery: (next: SwitchTransaction) => Promise<void>,
     isRecoveryRetry: boolean,
@@ -401,20 +424,111 @@ export class SwitchEngine {
 
     if (verifiedCount === 0 && unsettled.length > 0 && !hasNativeMismatch && !unsettledAllWorkspaceMissing) {
       const nextRounds = (verifyTx.reloadFailureRounds ?? 0) + 1;
-      if (hasLoginMismatch || nextRounds >= MAX_POST_WRITE_RELOAD_ROUNDS) {
+      const evidence = unsettled.map((id) => ({
+        id,
+        ev: this.#deps.getRuntimeAuthEvidence?.(id, verifyRes.verifyStartedAt),
+      }));
+      const runtimeFault = evidence.some(({ ev }) => ev?.state === "runtime-auth-failed");
+      // Same session, same failure class under >=2 different targets: the common factor is
+      // the session/runtime, not the accounts (ledger is maintained by #reloadAndVerify).
+      const repeatedFailure = Object.values(verifyTx.sessionFailureLedger ?? {}).some((entries) => {
+        const targetsByReason = new Map<string, Set<string>>();
+        for (const entry of entries) {
+          let targets = targetsByReason.get(entry.reason);
+          if (!targets) { targets = new Set(); targetsByReason.set(entry.reason, targets); }
+          targets.add(entry.target);
+        }
+        return [...targetsByReason.values()].some((targets) => targets.size >= 2);
+      });
+
+      // (a) Runtime/credential-storage fault: stop switching, exclude nothing, stay recoverable.
+      if (runtimeFault || repeatedFailure) {
+        for (const id of unsettled) {
+          outcomes[id] = {
+            email: outcomes[id]?.email ?? null,
+            verified: false,
+            reason: runtimeFault ? "runtime-auth-failed" : (outcomes[id]?.reason ?? "reload-failed"),
+          };
+        }
+        this.#deps.setGate(true);
+        await saveRecovery({
+          ...verifyTx,
+          phase: "recovery",
+          outcomes,
+          reloadFailureRounds: 0,
+          partialRecoveryRounds: 0,
+          detail: runtimeFault
+            ? "运行时未能登录任何账号（凭据存储或运行时故障），已停止换号且未排除任何账号。请检查本机凭据存储后重试恢复。"
+            : "同一会话在不同账号下重复出现同类恢复失败，判定为会话或运行时问题，已停止换号且不再排除账号。请重试恢复或跳过异常会话。",
+        });
+        return "stop";
+      }
+
+      // (b) Account-level evidence only: login email mismatch or structured account auth
+      // errors (invalid_grant / banned / validation) may exclude the target account.
+      const accountAuthError = evidence.some(({ ev }) => ev?.state === "account-auth-error");
+      if (hasLoginMismatch || accountAuthError) {
         return escalate({
-          reasonCode: hasLoginMismatch ? "target-auth-failed" : "target-runtime-not-ready",
-          detail: hasLoginMismatch ? "新账号登录核验失败。" : "新账号会话连续多次未能就绪，判定为目标账号异常。",
+          reasonCode: "target-auth-failed",
+          detail: hasLoginMismatch ? "新账号登录核验失败。" : "运行时报告目标账号级鉴权错误（invalid_grant/封禁/需验证），判定为目标账号异常。",
           nextRounds,
         });
       }
+
+      // (c) Account verified healthy (runtime authenticated as the target) but sessions still
+      // fail: bounded retries, then isolate the sessions — never exclude the account.
+      const accountVerified = evidence.length > 0 &&
+        evidence.every(({ ev }) => ev?.state === "authenticated" && sameEmail(ev.email, verifyTx.targetEmail));
+      if (accountVerified) {
+        if (nextRounds < MAX_POST_WRITE_RELOAD_ROUNDS) {
+          await saveRecovery({
+            ...verifyTx,
+            phase: "recovery",
+            outcomes,
+            reloadFailureRounds: nextRounds,
+            partialRecoveryRounds: 0,
+            detail: "新账号本身已核验登录成功，会话恢复尚未完成，将自动重试一次；仍失败则仅隔离异常会话，不排除账号。",
+          });
+          return "stop";
+        }
+        for (const id of unsettled) {
+          outcomes[id] = { email: verifyTx.targetEmail, verified: false, skipped: true, reason: "session-reload-failed" };
+        }
+        this.#deps.setGate(false);
+        await saveRecovery({
+          ...verifyTx,
+          phase: "ready",
+          outcomes,
+          reloadFailureRounds: 0,
+          partialRecoveryRounds: 0,
+          completedAt: this.#now(),
+          detail: `新账号核验登录成功；${unsettled.length} 个会话恢复失败已自动隔离，不影响账号与其他会话使用。`,
+        });
+        this.#triggerResumes("all");
+        return "stop";
+      }
+
+      // (d) No conclusive evidence: bounded retries, then a recoverable stop WITHOUT excluding
+      // the account — exclusion requires account-level evidence (v0.7.13 incident contract).
+      if (nextRounds < MAX_POST_WRITE_RELOAD_ROUNDS) {
+        await saveRecovery({
+          ...verifyTx,
+          phase: "recovery",
+          outcomes,
+          reloadFailureRounds: nextRounds,
+          partialRecoveryRounds: 0,
+          detail: "新账号会话尚未就绪，将自动重试一次；若仍失败且无账号级证据，将停止换号等待核对，不排除账号。",
+        });
+        return "stop";
+      }
+      this.#deps.setGate(true);
       await saveRecovery({
         ...verifyTx,
         phase: "recovery",
         outcomes,
         reloadFailureRounds: nextRounds,
         partialRecoveryRounds: 0,
-        detail: "新账号会话尚未就绪，将自动重试一次，若仍失败将排除该账号并改切备用账号。",
+        detail: "会话连续多次未能就绪，且没有证据表明目标账号本身异常；已停止换号，未排除任何账号。请人工核对本机登录与凭据存储后重试恢复，或跳过异常会话。",
       });
       return "stop";
     }
@@ -1123,6 +1237,7 @@ export class SwitchEngine {
     ): Promise<"retry" | "stop"> => {
       if (this.#disposed) return "stop";
       excluded.add(failedId);
+      const exclusionReasons = { ...(currentTx.exclusionReasons ?? {}), [failedId]: reasonCode };
       if (currentTx.interruptedIds.length) {
         await this.#confirmInterruptedResumes(currentTx);
       }
@@ -1132,6 +1247,7 @@ export class SwitchEngine {
           priorAccountId: originPriorAccountId,
           priorEmail: originPriorEmail,
           excludedAccountIds: allExcluded,
+          exclusionReasons,
           requiredGroups: currentTx.requiredGroups,
           reason: reasonCode,
         }).catch(() => null);
@@ -1152,6 +1268,7 @@ export class SwitchEngine {
             originPriorEmail,
             ...(originPriorAccountId ? { originPriorAccountId } : {}),
             excludedAccountIds: [...excluded],
+            exclusionReasons,
             ...(currentTx.softSwitch ? { allowInterrupt: true } : {}),
             ...(next.requiredGroups?.length ? { requiredGroups: [...next.requiredGroups] } : {}),
             outcomes: {},
@@ -1172,6 +1289,7 @@ export class SwitchEngine {
         ...(currentTx.softSwitch ? { allowInterrupt: true } : {}),
         phase: "recovery",
         excludedAccountIds: [...excluded],
+        exclusionReasons,
         detail: `${detail} 已排除 ${failedEmail}，暂无其他可用候选账号，未回滚原账号。`,
       };
       await this.#saveTx(currentTx);
@@ -1698,7 +1816,8 @@ export class SwitchEngine {
   async #reloadAndVerify(
     tx: SwitchTransaction,
     api?: HostApi,
-  ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[] }> {
+  ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[]; verifyStartedAt: number }> {
+    const verifyStartedAt = this.#now();
     const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
     const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
     let currentTx = pruneRes.tx;
@@ -1708,7 +1827,7 @@ export class SwitchEngine {
     );
     const isSettled = (id: string) => Boolean(outcomes[id]?.verified || outcomes[id]?.skipped);
 
-    const settleSuccess = async (): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[] }> => {
+    const settleSuccess = async (): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[]; verifyStartedAt: number }> => {
       const verifiedCount = currentTx.ids.filter((id) => outcomes[id]?.verified).length;
       const skippedCount = currentTx.ids.filter((id) => outcomes[id]?.skipped).length;
       this.#deps.setGate(false);
@@ -1728,7 +1847,7 @@ export class SwitchEngine {
       };
       await this.#saveTx(savedTx);
       this.#triggerResumes("all");
-      return { allVerified: true, outcomes, tx: savedTx, uncertainIds: [...uncertainIds] };
+      return { allVerified: true, outcomes, tx: savedTx, uncertainIds: [...uncertainIds], verifyStartedAt };
     };
 
     // Nothing left to reload after pruning (or everything already settled): release directly.
@@ -1816,17 +1935,42 @@ export class SwitchEngine {
       "native-id-mismatch": "底层记录不一致",
       "runtime-not-ready": "启动未就绪",
       "session-missing": "会话已归档或不存在",
+      "runtime-auth-failed": "运行时未登录（凭据存储/运行时故障）",
+      "session-reload-failed": "会话恢复失败（账号已核验）",
     };
     const reasons = [...new Set(unsettled.map((id) => reasonLabels[outcomes[id]?.reason ?? ""] ?? "恢复待核验"))];
     this.#syncRecoveryGate(currentTx, outcomes);
     const savedTx: SwitchTransaction = {
-      ...currentTx,
+      ...this.#withSessionFailureLedger(currentTx, outcomes),
       phase: "recovery",
       outcomes,
       detail: `${unsettled.length} 个会话尚未完成新账号核验（${reasons.join("、")}），将自动重试恢复；若该会话已失效可点击跳过异常并解锁。`,
     };
     await this.#saveTx(savedTx);
-    return { allVerified: false, outcomes, tx: savedTx, uncertainIds: [...uncertainIds] };
+    return { allVerified: false, outcomes, tx: savedTx, uncertainIds: [...uncertainIds], verifyStartedAt };
+  }
+
+  /**
+   * v0.7.13: records every unsettled session's failure (target + reason class) into the
+   * transaction's bounded per-session ledger, so the same session failing with the same
+   * reason class under two different targets can be recognized as a session/runtime problem.
+   * Consecutive duplicates (same target + reason) are collapsed; the ledger survives fallback
+   * resets because it lives on the transaction, not on the per-attempt outcomes.
+   */
+  #withSessionFailureLedger(tx: SwitchTransaction, outcomes: SwitchTransaction["outcomes"]): SwitchTransaction {
+    const unsettled = tx.ids.filter((id) => !outcomes[id]?.verified && !outcomes[id]?.skipped);
+    if (!unsettled.length) return tx;
+    const ledger: NonNullable<SwitchTransaction["sessionFailureLedger"]> = { ...(tx.sessionFailureLedger ?? {}) };
+    for (const id of unsettled) {
+      const reason = outcomes[id]?.reason ?? "reload-failed";
+      const entries = [...(ledger[id] ?? [])];
+      const last = entries.at(-1);
+      if (!last || last.target !== tx.targetEmail || last.reason !== reason) {
+        entries.push({ target: tx.targetEmail, reason });
+      }
+      ledger[id] = entries.slice(-16);
+    }
+    return { ...tx, sessionFailureLedger: ledger };
   }
 
   async #waitForBridge(

@@ -2,7 +2,15 @@ import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const logIndex = process.argv.indexOf('--log-file');
-writeFileSync(process.argv[logIndex + 1], `I1124 22:11:52.723069      36 server_oauth.go:226] OAuth: authenticated successfully as ${process.env.TEST_RUNTIME_EMAIL}\nDUMMY text says OAuth: authenticated successfully as unrelated@example.com\n`);
+// v0.7.13: optional auth-failure modes for switch-attribution tests. The log shapes
+// mirror the real agy markers captured in the 2026-12-17 incident evidence.
+const authFailure = process.env.TEST_RUNTIME_AUTH_FAILURE;
+const logText = authFailure === 'silent-signin'
+  ? `W1217 04:49:18.119348      51 composite_token_storage.go:699] Failed to load stored token from keyring, falling back to file: failed to unlock correct collection '/org/freedesktop/secrets/aliases/default'\nI1217 04:49:18.130124      51 boot.go:103] Silent sign-in failed; session requests fail with auth_required until the client signs in.\n`
+  : authFailure === 'account-error'
+    ? `E1217 04:49:18.130124      51 oauth.go:100] token refresh failed: invalid_grant (token revoked)\n`
+    : `I1124 22:11:52.723069      36 server_oauth.go:226] OAuth: authenticated successfully as ${process.env.TEST_RUNTIME_EMAIL}\nDUMMY text says OAuth: authenticated successfully as unrelated@example.com\n`;
+writeFileSync(process.argv[logIndex + 1], logText);
 
 const output = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const input = createInterface({ input: process.stdin });
@@ -35,7 +43,11 @@ input.on('line', (line) => {
     if (Array.isArray(message.params?.testReplayFrames)) {
       for (const frame of message.params.testReplayFrames) output({ jsonrpc: '2.0', ...frame });
     }
-    output({ jsonrpc: '2.0', id: message.id, result: {} });
+    if (authFailure && message.method === 'session/load') {
+      output({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Authentication required' } });
+    } else {
+      output({ jsonrpc: '2.0', id: message.id, result: {} });
+    }
   } else if (['session/prompt', 'session/cancel'].includes(message.method) && Array.isArray(message.params?.testFrames)) {
     for (const frame of message.params.testFrames) output({ jsonrpc: '2.0', ...frame });
     // v0.7.4 G2 tests: optionally settle this prompt with end_turn later (noticeExcluded shaping).

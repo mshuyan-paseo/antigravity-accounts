@@ -40,6 +40,7 @@ h = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(h)
 real_read_keyring = h.read_keyring
 real_write_keyring = h.write_keyring
+real_open_keyring = h._open_keyring
 
 def check(cond, msg):
     if not cond:
@@ -258,7 +259,9 @@ with open(fallback, "wb") as f: f.write(b"stale")
 check(h.write_keyring(payload) is True, "stub write succeeds")
 check(tr.create == 1, "CreateItem called once")
 check(tr.close == 2, "write + readback sessions closed")
-check(not os.path.exists(fallback), "stale fallback removed on success")
+check(os.path.exists(fallback), "write_keyring never deletes the fallback file (v0.7.13)")
+with open(fallback, "rb") as f:
+    check(f.read() == b"stale", "write_keyring never touches the fallback file (v0.7.13)")
 
 tr = Tracker()
 install_keyring(tr, (ITEM, "/"), b"different", [ITEM])
@@ -281,6 +284,131 @@ check(h.write_keyring(payload) is False, "empty item path rejects")
 tr = Tracker()
 install_keyring(tr, ITEM, payload, [ITEM])
 check(h.write_keyring(payload) is False, "non-tuple CreateItem result rejects")
+
+# 10. v0.7.13 dual-write contract: a verified keyring write mirrors the same bytes to
+# the fallback file (never deletes it); a keyring write failure must NOT fall back to
+# the file, because agy reads the keyring first and a stale item would shadow the file.
+tr = Tracker()
+install_keyring(tr, (ITEM, "/"), payload, [ITEM])
+with open(fallback, "wb") as f: f.write(b"stale")
+check(h.write_credential(payload) is True, "dual write verified")
+check(h.read_keyring() == payload, "keyring holds the payload")
+check(h.read_fallback() == payload, "fallback mirrored with the same bytes")
+
+tr = Tracker()
+install_keyring(tr, (ITEM, "/"), b"different", [ITEM])
+with open(fallback, "wb") as f: f.write(b"keep")
+check(h.write_credential(payload) is False, "keyring write failure fails closed")
+with open(fallback, "rb") as f:
+    check(f.read() == b"keep", "no file fallback when the keyring write failed")
+
+# 11. v0.7.13 _open_keyring: default-alias-only resolution, no Collections[0] fallback,
+# and no D-Bus auto-activation of the secret service by the plugin.
+h._open_keyring = real_open_keyring
+LOGIN = "/org/freedesktop/secrets/collection/login"
+SESSION_COLLECTION = "/org/freedesktop/secrets/collection/session"
+
+class FakeServiceIface:
+    def __init__(self, alias, raise_alias=False):
+        self.alias = alias
+        self.raise_alias = raise_alias
+        self.sessions = 0
+    def ReadAlias(self, name):
+        if self.raise_alias:
+            raise RuntimeError("alias read failed")
+        return self.alias
+    def OpenSession(self, algo, secret):
+        self.sessions += 1
+        return ("", SESSION)
+
+class FakeCollectionObj:
+    def __init__(self, locked):
+        self.locked = locked
+    def Get(self, iface, prop):
+        return self.locked
+
+class FakeKeyringBus:
+    def __init__(self, owner, service, collection):
+        self.owner = owner
+        self.service = service
+        self.collection = collection
+        self.requested = []
+    def name_has_owner(self, name):
+        return self.owner
+    def get_object(self, name, path):
+        self.requested.append(path)
+        if path == "/org/freedesktop/secrets":
+            return self.service
+        if path == SESSION:
+            return FakeSession(Tracker())
+        return self.collection
+
+class FakeDbusWithBus:
+    bus = None
+    @staticmethod
+    def SessionBus():
+        return FakeDbusWithBus.bus
+    @staticmethod
+    def Interface(obj, name):
+        return obj
+
+def install_bus(bus):
+    FakeDbusWithBus.bus = bus
+    h._import_dbus = lambda: FakeDbusWithBus
+    h._ensure_dbus_address = lambda: None
+
+def expect_unavailable(msg):
+    try:
+        h._open_keyring()
+    except h.KeyringUnavailable:
+        return
+    raise AssertionError(msg)
+
+# (a) service not running -> unavailable WITHOUT requesting the service object
+#     (the plugin must not D-Bus-activate a possibly broken keyring).
+bus = FakeKeyringBus(False, FakeServiceIface(LOGIN), FakeCollectionObj(False))
+install_bus(bus)
+expect_unavailable("absent service must be unavailable")
+check(bus.requested == [], "no get_object when the service is absent (no auto-activation)")
+
+# (b) cage incident shape: default alias "/" with only a volatile session collection
+#     -> unavailable; the session collection must NEVER be requested.
+bus = FakeKeyringBus(True, FakeServiceIface("/"), FakeCollectionObj(False))
+install_bus(bus)
+expect_unavailable("alias / must be unavailable")
+check(SESSION_COLLECTION not in bus.requested, "session collection never used")
+
+# (c) ReadAlias failure -> unavailable (no Collections[0] fallback).
+bus = FakeKeyringBus(True, FakeServiceIface(None, raise_alias=True), FakeCollectionObj(False))
+install_bus(bus)
+expect_unavailable("alias read failure must be unavailable")
+check(SESSION_COLLECTION not in bus.requested, "no collection fallback after alias failure")
+
+# (d) locked default collection -> unavailable.
+bus = FakeKeyringBus(True, FakeServiceIface(LOGIN), FakeCollectionObj(True))
+install_bus(bus)
+expect_unavailable("locked default must be unavailable")
+
+# (e) unlocked default alias -> resolves exactly that collection and opens a session.
+coll = FakeCollectionObj(False)
+svc = FakeServiceIface(LOGIN)
+bus = FakeKeyringBus(True, svc, coll)
+install_bus(bus)
+_dbus, _bus, _svc, collection, session_path = h._open_keyring()
+check(collection is coll, "default alias collection resolved")
+check(session_path == SESSION, "session opened")
+check(svc.sessions == 1, "OpenSession called once")
+
+# 12. v0.7.13 incident replay: no default collection -> the write goes to the fallback
+# file, the file is NOT deleted, and reads resolve the same file (plugin view == agy view).
+def raise_no_default(*a, **k):
+    raise h.KeyringUnavailable("no default collection alias")
+h._open_keyring = raise_no_default
+with open(fallback, "wb") as f: f.write(b"old-credential")
+check(h.write_credential(payload) is True, "incident: write falls back to the file")
+check(os.path.exists(fallback), "incident: fallback file NOT deleted")
+check(h.read_fallback() == payload, "incident: file holds the new credential")
+check(h.read_credential() == payload, "incident: read resolves the file")
 
 print("ALL_OK")
 `;

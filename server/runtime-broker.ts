@@ -13,6 +13,22 @@ export interface BridgeSnapshot {
   ready: boolean;
   starting: boolean;
   sessionIds: string[];
+  /** v0.7.13: runtime auth evidence reported by the bridge (absent = unknown). */
+  auth?: RuntimeAuthEvidence;
+}
+
+/**
+ * v0.7.13: runtime-level auth evidence parsed by the bridge from the agy log.
+ * - authenticated: agy signed in as `email` (account itself is usable);
+ * - runtime-auth-failed: agy could not log in AT ALL ("Silent sign-in failed") —
+ *   a credential-storage/runtime fault that hits every account;
+ * - account-auth-error: structured account-level markers (invalid_grant / banned /
+ *   validation_required) — evidence about the account itself.
+ */
+export interface RuntimeAuthEvidence {
+  state: "authenticated" | "runtime-auth-failed" | "account-auth-error";
+  email: string | null;
+  at: number;
 }
 
 export interface BridgeQuotaStop {
@@ -71,11 +87,24 @@ interface ConnectionState extends BridgeSnapshot {
 
 const MAX_FRAME = 64 * 1024;
 const STALE_LOG_AGE_MS = 60 * 60_000;
+/** v0.7.13: retained auth evidence older than this is discarded (switch attribution
+ * only trusts evidence from the current verification attempt anyway). */
+const AUTH_EVIDENCE_TTL_MS = 60 * 60_000;
+const AUTH_EVIDENCE_MAX_AGENTS = 256;
+const AUTH_STATES = new Set(["authenticated", "runtime-auth-failed", "account-auth-error"]);
 
 function emailOf(value: unknown): string | null {
   return typeof value === "string" && value.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value)
     ? value.toLowerCase()
     : null;
+}
+
+function authOf(value: unknown): RuntimeAuthEvidence | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const v = value as Record<string, unknown>;
+  if (typeof v.state !== "string" || !AUTH_STATES.has(v.state)) return undefined;
+  if (typeof v.at !== "number" || !Number.isFinite(v.at) || v.at <= 0) return undefined;
+  return { state: v.state as RuntimeAuthEvidence["state"], email: emailOf(v.email), at: v.at };
 }
 
 function pidOf(value: unknown): number | null {
@@ -107,6 +136,12 @@ export class RuntimeBroker {
   readonly #endpointFile: string;
   readonly #connections = new Map<Socket, ConnectionState>();
   readonly #sockets = new Set<Socket>();
+  /**
+   * v0.7.13: last auth evidence per agent, retained after the bridge disconnects or
+   * exits so a reload failure can still be attributed (the bridge deletes its log on
+   * exit). In-memory only; pruned by TTL and bounded in size.
+   */
+  readonly #lastAuthByAgent = new Map<string, RuntimeAuthEvidence>();
   readonly #onChanged?: () => void;
   readonly #onQuotaStop?: (event: BridgeQuotaStop) => void;
   readonly #onPokeQuotaCheck?: (event: PokeQuotaCheckEvent) => void;
@@ -188,6 +223,7 @@ export class RuntimeBroker {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
+    this.#lastAuthByAgent.clear();
     const server = this.#server;
     this.#server = null;
     if (!server) return;
@@ -253,6 +289,30 @@ export class RuntimeBroker {
         ...rest,
         sessionIds: [...rest.sessionIds],
       }));
+  }
+
+  /**
+   * v0.7.13: retained runtime auth evidence for an agent. `notBefore` filters out
+   * stale evidence from earlier attempts/accounts: only evidence observed at or
+   * after the current verification start may attribute a failure.
+   */
+  authEvidence(agentId: string, notBefore = 0): RuntimeAuthEvidence | undefined {
+    const evidence = this.#lastAuthByAgent.get(agentId);
+    return evidence && evidence.at >= notBefore ? evidence : undefined;
+  }
+
+  #rememberAuth(agentId: string | null, auth: RuntimeAuthEvidence | undefined): void {
+    if (!agentId || !auth) return;
+    this.#lastAuthByAgent.set(agentId, auth);
+    const cutoff = Date.now() - AUTH_EVIDENCE_TTL_MS;
+    for (const [id, entry] of this.#lastAuthByAgent) {
+      if (entry.at < cutoff) this.#lastAuthByAgent.delete(id);
+    }
+    while (this.#lastAuthByAgent.size > AUTH_EVIDENCE_MAX_AGENTS) {
+      const oldest = this.#lastAuthByAgent.keys().next().value;
+      if (oldest === undefined) break;
+      this.#lastAuthByAgent.delete(oldest);
+    }
   }
 
   isQuiescent(): boolean {
@@ -403,7 +463,9 @@ export class RuntimeBroker {
         sessionIds: Array.isArray(msg.sessionIds)
           ? msg.sessionIds.filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 128).slice(0, 128)
           : [],
+        auth: authOf(msg.auth),
       };
+      this.#rememberAuth(state.agentId, state.auth);
       this.#connections.set(socket, state);
       writeJson(socket, { type: "gate", blocked: this.#isConnectionBlocked(state) });
       if (this.#autoContinueConfig) {
@@ -425,6 +487,8 @@ export class RuntimeBroker {
         existing.sessionIds = Array.isArray(msg.sessionIds)
           ? msg.sessionIds.filter((s): s is string => typeof s === "string" && s.length > 0 && s.length <= 128).slice(0, 128)
           : [];
+        existing.auth = authOf(msg.auth);
+        this.#rememberAuth(existing.agentId, existing.auth);
         if (existing.agentId !== prevAgentId && this.#blocked) {
           writeJson(existing.socket, { type: "gate", blocked: this.#isConnectionBlocked(existing) });
         }

@@ -53,6 +53,21 @@ export const transactionSchema = z.object({
   originPriorAccountId: z.string().min(1).max(160).optional(),
   originPriorEmail: z.string().nullable().optional(),
   excludedAccountIds: z.array(z.string()).optional(),
+  /**
+   * v0.7.13: why each excluded account was excluded (reasonCode per account). The
+   * fallback election only lets the residual tier-3 pool win when every exclusion
+   * is quota-driven; a non-quota switch-failure exclusion must never unlock it.
+   */
+  exclusionReasons: z.record(z.string(), z.string()).optional(),
+  /**
+   * v0.7.13: per-session reload-failure history across the targets of this switch
+   * chain (bounded). The same session failing with the same reason class under two
+   * different accounts identifies a session/runtime problem, not an account problem.
+   */
+  sessionFailureLedger: z.record(z.string(), z.array(z.object({
+    target: z.string().min(1).max(254),
+    reason: z.string().min(1).max(64),
+  })).max(16)).optional(),
   attemptCount: z.number().int().nonnegative().optional(),
   reloadFailureRounds: z.number().int().nonnegative().optional(),
   partialRecoveryRounds: z.number().int().min(0).optional(),
