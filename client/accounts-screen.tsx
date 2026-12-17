@@ -1,10 +1,11 @@
 import { displayedUnavailability, safeGoogleAccountUrl } from "../shared/account-health";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { openExternalUrl, useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { openExternalUrl, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { ActivityIndicator, AppState, Pressable, StyleSheet, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { control, getSnapshot, statusUpdates, type Account, type OperationInput, type Snapshot } from "../shared/contracts";
+import { useStatusSubscription } from "./use-status-subscription";
 import {
   accountGridSlots, accountHealthPresentation, accountQuotaRefreshPresentation, accountReadFailurePresentation,
   activeQuotaPresentation, authorizationCompletion,
@@ -112,10 +113,11 @@ function HostAccounts({ theme, host, layout, navigation }: PluginSurfaceProps) {
     }
   }, [applySnapshot]);
 
-  const subscription = useSubscription(statusUpdates, noInput, (next) => {
+  // 断线自愈订阅：closed/error 按有界退避重连，host online / AppState active 恢复沿重置退避。
+  const subscription = useStatusSubscription(statusUpdates, noInput, (next) => {
     applySnapshot(next);
     if (alive.current) setConnectionError(false);
-  });
+  }, host.id);
 
   useEffect(() => {
     alive.current = true;
@@ -129,6 +131,7 @@ function HostAccounts({ theme, host, layout, navigation }: PluginSurfaceProps) {
     };
   }, [read]);
 
+  // 4 秒兜底轮询仅在非 live 时运行；订阅恢复 live 的瞬间 effect 重跑并清理 interval，立即停轮询。
   useEffect(() => {
     if (subscription.status === "live") return;
     const timer = setInterval(() => { void read(); }, 4000);

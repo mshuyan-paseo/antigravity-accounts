@@ -130,6 +130,25 @@ function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
       };
       return [hookState[index], setState];
     },
+    // use-status-subscription 自愈 hook 所需的其余 hook 表面。本套件只保护侧栏行的 UI 契约
+    // （订阅状态恒 live），重连时序由 tests/client-status-subscription.test.mjs 确定性覆盖，
+    // 因此 effect 在此记录但不执行，ref/memo/callback 提供真实持久语义。
+    useRef(initial) {
+      const index = hookIndex++;
+      if (!(index in hookState)) hookState[index] = { current: initial };
+      return hookState[index];
+    },
+    useMemo(factory) {
+      hookIndex++;
+      return factory();
+    },
+    useCallback(fn) {
+      hookIndex++;
+      return fn;
+    },
+    useEffect() {
+      hookIndex++;
+    },
   };
   const jsx = (type, props) => ({ type, props: props ?? {} });
   const externals = new Map([
@@ -139,9 +158,11 @@ function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
       Platform: { OS: platformOS },
       Pressable: "Pressable", View: "View", Text: "Text",
       StyleSheet: { create: (styles) => styles },
+      AppState: { addEventListener: () => ({ remove() {} }) },
     }],
     ["@getpaseo/plugin/client", {
-      useSubscription: (_contract, _input, setSnapshot) => { setSnapshot(snapshot); },
+      useSubscription: (_contract, _input, setSnapshot) => { setSnapshot(snapshot); return { status: "live" }; },
+      useHosts: () => [],
     }],
     ["@getpaseo/plugin/client/ui", { ProviderIcon: "ProviderIcon", SidebarRow: "SidebarRow" }],
     ["./client/accounts-screen", { AccountsScreen }],
@@ -154,12 +175,29 @@ function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
     if (!externals.has(specifier)) throw new Error(`unexpected import in index.client.tsx: ${specifier}`);
     return externals.get(specifier);
   };
+  // 加载真实的 use-status-subscription hook（同一套替身表面），保证 contribute 接线被真实执行。
+  const hookFile = path.join(repoRoot, "client", "use-status-subscription.ts");
+  const { outputText: hookOutput } = ts.transpileModule(readFileSync(hookFile, "utf8"), {
+    fileName: hookFile,
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+  });
+  const hookModule = { exports: {} };
+  new Function("require", "module", "exports", hookOutput)(localRequire, hookModule, hookModule.exports);
+  externals.set("./client/use-status-subscription", hookModule.exports);
   new Function("require", "module", "exports", outputText)(localRequire, module, module.exports);
   const render = (Component, props) => {
+    // 真实宿主的 PluginSidebarItemProps 恒带 host（PluginHostProps）；夹具缺省时补上，
+    // 供 use-status-subscription 自愈 hook 识别当前 host。
+    const merged = { host: { id: "host-1", label: "测试主机" }, ...props };
     hookIndex = 0;
-    Component(props); // prime the subscription (writes the hook cell)
+    Component(merged); // prime the subscription (writes the hook cell)
     hookIndex = 0;
-    return Component(props); // read the subscribed snapshot
+    return Component(merged); // read the subscribed snapshot
   };
   return { contribute: module.exports.default, source, AccountsScreen, render };
 }

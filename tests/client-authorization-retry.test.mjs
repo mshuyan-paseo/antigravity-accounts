@@ -129,6 +129,8 @@ function createHarness() {
       subscriptionCallbacks.push(callback);
       return { status: "live" };
     },
+    // use-status-subscription 自愈 hook 的 host 恢复沿监听所需；本套件订阅恒 live，空列表即可。
+    useHosts: () => [],
     openExternalUrl: async (url) => { openExternalCalls.push(url); return openExternalImpl(url); },
   };
   const uiMock = {

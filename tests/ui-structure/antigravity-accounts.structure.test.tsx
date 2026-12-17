@@ -503,3 +503,68 @@ test("移动端屏幕：recovery 错误态——危险横幅+重试恢复动作�
   assert.ok(texts.includes("全账号周剩余额度汇总"), "错误态全池周卡片不缺失");
   await unmountStructure(renderer);
 });
+
+// ---------------------------------------------------------------------------
+// 订阅断线自愈接入后的硬约束保护（closed / error 态渲染不塌缩）
+// ---------------------------------------------------------------------------
+
+test("PC 底栏：订阅 closed（守护进程重启）仍单行原生风格、缓存额度不塌缩（硬约束①②）", async () => {
+  harness.subscriptionState = { status: "closed", error: null };
+  const { client, registrations } = recordingClient();
+  contribute(client as any);
+  const footer = registrations.find((r) => r.api === "addSidebarFooterItem")!;
+  assert.equal(footer.def.Component.name, "AccountsItem");
+  const renderer = await renderStructure(h(footer.def.Component, footerProps()));
+  await pushSnapshot(staleSnapshot());
+  const tree = renderer.toJSON() as JsonNode;
+  assertHygiene(renderer);
+  assert.equal(tree.type, "Pressable", "断线态整行仍是单个 Pressable");
+  assert.equal(renderer.root.findAll((n: any) => n.type === "Pressable").length, 1);
+  assert.equal(renderer.root.findAll((n: any) => n.type === "SidebarRow").length, 0, "PC 底栏绝不渲染 SidebarRow");
+  assert.deepEqual(fillWidths(tree).sort(), ["36%", "59%"], "断线态缓存读数保留");
+  await unmountStructure(renderer);
+});
+
+test("PC 底栏：订阅 error 态空池仍保留可发现标题、点击直进账号面板（硬约束①）", async () => {
+  harness.subscriptionState = { status: "error", error: new Error("模拟订阅错误") };
+  const { client, registrations } = recordingClient();
+  contribute(client as any);
+  const footer = registrations.find((r) => r.api === "addSidebarFooterItem")!;
+  const opened: any[] = [];
+  const renderer = await renderStructure(h(footer.def.Component, footerProps({
+    openScreen: (input: any) => opened.push(input),
+  })));
+  await pushSnapshot(emptySnapshot());
+  const tree = renderer.toJSON() as JsonNode;
+  assertHygiene(renderer);
+  assert.ok(textsOf(tree).includes("Antigravity 账号"));
+  await act(async () => { tree.props.onPress(); });
+  assert.deepEqual(opened, [{ screenId: "accounts" }]);
+  await unmountStructure(renderer);
+});
+
+test("移动端屏幕：订阅 closed 态顶部 5h+全池周缓存额度不缺失（硬约束②）", async () => {
+  harness.subscriptionState = { status: "closed", error: null };
+  harness.rpcImpls[getSnapshot.name] = async () => liveSnapshot();
+  const renderer = await renderStructure(h(AccountsScreen, screenProps()));
+  assertHygiene(renderer);
+  const texts = textsOf(renderer.toJSON());
+  const blocks = textBlocksOf(renderer.toJSON());
+  assert.ok(texts.includes("当前生效账号"), "断线态当前账号卡片仍在顶部");
+  assert.ok(texts.includes("全账号周剩余额度汇总"), "断线态全池周卡片仍在顶部");
+  assert.ok(texts.includes("36%"), "5h 缓存读数保留");
+  assert.ok(blocks.includes("剩余 59%"), "全池周缓存均值保留");
+  await unmountStructure(renderer);
+});
+
+test("移动端屏幕：订阅 error 态首读缓存仍渲染双英雄卡（硬约束②）", async () => {
+  harness.subscriptionState = { status: "error", error: new Error("模拟订阅错误") };
+  harness.rpcImpls[getSnapshot.name] = async () => staleSnapshot();
+  const renderer = await renderStructure(h(AccountsScreen, screenProps()));
+  assertHygiene(renderer);
+  const texts = textsOf(renderer.toJSON());
+  assert.ok(texts.includes("当前生效账号"));
+  assert.ok(texts.includes("全账号周剩余额度汇总"));
+  assert.ok(texts.includes("36%"));
+  await unmountStructure(renderer);
+});

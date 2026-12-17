@@ -1,10 +1,10 @@
 import type { PluginIconProps } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { useSubscription } from "@getpaseo/plugin/client";
 import { ProviderIcon, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { AccountsScreen } from "./client/accounts-screen";
+import { useStatusSubscription } from "./client/use-status-subscription";
 import { quotaSummaries } from "./shared/quota-summary";
 import { statusUpdates, type Snapshot } from "./shared/contracts";
 
@@ -81,9 +81,10 @@ function meterWidth(value: number | null): number {
  * entry discoverable. This PC footer row never renders `SidebarRow`; the mobile `...` More
  * drawer entry is `MobileAccountsMenuItem` below, which uses the native `SidebarRow`.
  */
-function AccountsItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
+function AccountsItem({ currentScreen, openScreen, theme, host }: PluginSidebarItemProps) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  useSubscription(statusUpdates, emptyInput, setSnapshot);
+  // 断线自愈订阅：守护进程重启/插件热升级后按有界退避自动重连（host online / AppState 恢复沿兜底）。
+  useStatusSubscription(statusUpdates, emptyInput, setSnapshot, host.id);
   const { fiveHour, overallWeekly } = quotaSummaries(snapshot);
   const selected = currentScreen?.screenId === screenId;
   const hasPool = Boolean(snapshot && (snapshot.accounts.length > 0 || snapshot.activeEmail));

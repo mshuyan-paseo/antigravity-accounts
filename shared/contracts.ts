@@ -176,4 +176,13 @@ export const control = defineRpc({
   input: operationSchema,
   output: z.object({ snapshot: snapshotSchema, authorizationUrl: z.string().optional(), authorizationClaim: z.string().optional() }),
 });
-export const statusUpdates = defineSubscription({ name: "accounts.status", input: z.object({}), event: snapshotSchema });
+export const statusUpdates = defineSubscription({
+  name: "accounts.status",
+  input: z.object({
+    // 客户端重订阅令牌：useSubscription 按输入浅比较决定是否重订阅，断线自愈重连靠此字段
+    // 变化触发（有界退避，见 client/use-status-subscription.ts）。服务端不消费该字段；
+    // 可选以向后兼容不发送它的旧客户端。不得删除（对齐 dsh-orchestrator statusUpdates 契约）。
+    reconnectSeq: z.number().int().nonnegative().optional(),
+  }),
+  event: snapshotSchema,
+});
