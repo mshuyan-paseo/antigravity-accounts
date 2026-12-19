@@ -13,6 +13,12 @@ import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 const testDir = dirname(fileURLToPath(import.meta.url));
 const fakeChildScript = join(testDir, "runtime-fake-acp.mjs");
 const MARKER = "<!-- paseo-agy-auto-continue:v1 -->";
+// agy 1.6.1 binary confirms the generation-retry exhaustion signature is UNCHANGED from 1.5.31:
+//   "agent executor error"                                       @101219533
+//   "A response attempt was discarded due to a generation error" @102800633
+//   "Output retries exhausted after %d attempts"                 @102467979
+// 1.6.x adds other discard reasons (unspecified provider stop reason / improperly formatted
+// function call / output-token-limit) — different failure modes, intentionally NOT auto-continued.
 const ERR_LINE1 = "⚠ agent executor error: generating and executing: A response attempt was discarded due to a generation error";
 const ERR_LINE2 = "Output retries exhausted after 4 attempts";
 
@@ -176,6 +182,34 @@ test("v0.7.4 G2: quota error, quota notice and noticeExcluded all take priority 
   });
   await h.waitFrame(7);
   await waitFor(() => h.quotaStops.filter((q) => q.kind === "notice").length >= 2);
+  // b3) agy 1.6.x scoped soft-quota notice（binary @102482983 "You've reached your %s quota limit.
+  // Resets %s."）：同样走 notice 机制，额度优先不续跑。
+  h.send({
+    id: 8, method: "session/prompt",
+    params: {
+      sessionId: "native-1",
+      testFrames: [
+        { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done.\n\nYou've reached your Gemini 2.5 Pro quota limit. Resets in 2h3m4s." } } } },
+        { id: 8, result: { stopReason: "end_turn" } },
+      ],
+    },
+  });
+  await h.waitFrame(8);
+  await waitFor(() => h.quotaStops.filter((q) => q.kind === "notice").length >= 3);
+  // b4) agy credits 硬停（binary @102512250）作为错误帧：额度错误优先于续跑。
+  h.send({
+    id: 9, method: "session/prompt",
+    params: {
+      sessionId: "native-1",
+      testFrames: [
+        ...errorTailFrames(9).slice(0, 2),
+        { id: 9, error: { code: 429, message: "Your AI credits balance is too low to continue." } },
+      ],
+    },
+  });
+  const creditsRes = await h.waitFrame(9);
+  assert.equal(creditsRes.error?.code, 429);
+  await waitFor(() => h.quotaStops.filter((q) => q.kind === "error").length >= 2);
   // c) noticeExcluded：同会话第二个 prompt 使外层被排除，即使尾文本命中也不续跑。
   h.send({ id: 5, method: "session/prompt", params: { sessionId: "native-1", testFrames: errorTailFrames(5).slice(0, 2), testResultDelayMs: 200 } });
   await sleep(30);

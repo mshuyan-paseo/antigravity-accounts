@@ -24,11 +24,23 @@ const PASSIVE_UPDATES = new Set([
   'usage_update', 'config_option_update', 'available_commands_update', 'current_mode_update', 'session_info_update',
 ]);
 // Tolerates wording/spacing variants and hour/minute-only reset durations (seconds optional).
-// Covers both the legacy "Individual quota reached" notice and the agy 1.5.31 soft-quota wording
-// "You've reached your quota limit. Resets %s." (binary evidence; reset spec may be a duration,
-// a clock time or a date, with optional "in"/"at"). The final-line, blank-preceding-line and
-// code-fence guards in isQuotaNotice still apply unchanged.
-const NOTICE_RE = /^(?:\u26a0\uFE0F?\s*)?(?:Individual quota reached\.?(?:\s+Please upgrade your subscription to increase your limits\.?)?(?:\s+Resets in (?:\d{1,4}\s*h(?:\s*\d{1,2}\s*m)?(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*m(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*s)\.?)?|You['\u2019]ve reached your quota limit\.?(?:\s+Resets (?:in |at )?(?:\d{1,4}\s*h(?:\s*\d{1,2}\s*m)?(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*m(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*s|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap]\.?[Mm]\.?)?|\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?)\.?)?)\s*$/iu;
+// Covers the legacy "Individual quota reached" notice, the agy 1.5.31 soft-quota wording
+// "You've reached your quota limit. Resets %s.", and the agy 1.6.x SCOPED variant
+// "You've reached your %s quota limit. Resets %s." (a model/scope name fills %s; the optional
+// bounded scope below matches both the unscoped and scoped forms). Reset spec may be a duration,
+// a clock time or a date, with optional "in"/"at". Also covers the agy credits hard stop
+// "Your AI credits balance is too low to continue." — the CLI's immediate turn message when plan
+// quota is used up and the AI-credit balance cannot cover it (replaces the generic turn error).
+// Binary evidence (agy 1.6.1, %LOCALAPPDATA%\agy\bin\agy.EXE, `agy --version` = 1.6.1):
+//   "You've reached your quota limit. Resets %s."     @102388482
+//   "You've reached your %s quota limit."             @102094462
+//   "You've reached your %s quota limit. Resets %s."  @102482983
+//   "Your AI credits balance is too low to continue." @102512250
+// The TUI recovery-menu labels ("Quota limit reached", "Out of AI credits", "Upgrade to keep
+// going") are interactive-only and never reach the ACP notice path, so they are deliberately
+// NOT matched here. The final-line, blank-preceding-line and code-fence guards in isQuotaNotice
+// still apply unchanged.
+const NOTICE_RE = /^(?:\u26a0\uFE0F?\s*)?(?:Individual quota reached\.?(?:\s+Please upgrade your subscription to increase your limits\.?)?(?:\s+Resets in (?:\d{1,4}\s*h(?:\s*\d{1,2}\s*m)?(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*m(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*s)\.?)?|You['\u2019]ve reached your (?:[^\n]{1,60}? )?quota limit\.?(?:\s+Resets (?:in |at )?(?:\d{1,4}\s*h(?:\s*\d{1,2}\s*m)?(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*m(?:\s*\d{1,2}\s*s)?|\d{1,2}\s*s|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap]\.?[Mm]\.?)?|\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?)\.?)?|Your AI credits balance is too low to continue\.?)\s*$/iu;
 
 const keyOf = (id) => `${typeof id}:${String(id)}`;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -151,8 +163,13 @@ function isQuotaError(frame) {
       : '';
     if (/^(?:Your (?:account|model) quota (?:has been |is )?(?:exhausted|exceeded)|You have exhausted your (?:account quota|model quota|quota on this model))\b/i.test(msg) ||
         /^You have exhausted your capacity on this model\.\s+Your quota will (?:be )?reset (?:after|at|in)\s+\S/i.test(msg) ||
-        // agy 1.5.31 soft-quota wording (binary: "You've reached your quota limit. Resets %s.").
-        /^You['\u2019]ve reached your quota limit\b/i.test(msg) ||
+        // agy 1.5.31 soft-quota wording + 1.6.x scoped variant (binary @102388482 / @102094462 /
+        // @102482983: "You've reached your quota limit. Resets %s." and "You've reached your %s
+        // quota limit. Resets %s." — a model/scope name fills %s).
+        /^You['\u2019]ve reached your (?:[^\n]{1,60}? )?quota limit\b/i.test(msg) ||
+        // agy credits hard stops (binary @102512250 personal balance; @103263493 org prepaid).
+        /^Your AI credits balance is too low to continue\b/i.test(msg) ||
+        /^Your organization is out of prepaid AI credits\b/i.test(msg) ||
         // Google's generic quota rejection, e.g. "Resource has been exhausted (e.g. check quota)."
         (/^Resource has been exhausted\b/i.test(msg) && /\bquota\b/i.test(msg)) ||
         /^Quota (?:exceeded|exhausted)\b/i.test(msg)) {

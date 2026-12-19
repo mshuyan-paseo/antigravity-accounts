@@ -397,6 +397,16 @@ test("agy-bridge tolerates notice wording/duration variants and Google generic e
       "Done.\n\nYou've reached your quota limit. Resets 2h3m.",
       "Done.\n\nYou've reached your quota limit. Resets at 10:30.",
       "Done.\n\nYou've reached your quota limit. Resets 2026-12-17T10:00.",
+      // agy 1.6.x SCOPED soft-quota variant (binary @102094462 / @102482983: "You've reached your
+      // %s quota limit. Resets %s." — a model/scope name fills %s; "Gemini 2.5 Pro" is a real agy
+      // model string, used here as a representative multi-word scope). Bare / ⚠ / in / at forms.
+      "Done.\n\nYou've reached your Gemini 2.5 Pro quota limit.",
+      "Done.\n\n⚠️ You've reached your Gemini 2.5 Pro quota limit. Resets in 2h3m4s.",
+      "Done.\n\nYou've reached your model quota limit. Resets in 45s.",
+      "Done.\n\nYou've reached your account quota limit. Resets at 10:30.",
+      // agy credits hard stop (binary @102512250; changelog 1.2.15: the CLI's immediate turn
+      // message when plan quota is used up and the AI-credit balance cannot cover it).
+      "Done.\n\nYour AI credits balance is too low to continue.",
     ];
     let expected = 0;
     for (const [index, text] of variants.entries()) {
@@ -429,6 +439,32 @@ test("agy-bridge tolerates notice wording/duration variants and Google generic e
     await waitFor(() => quotaStops.length === beforeErr1531 + 1);
     assert.equal(quotaStops.at(-1)!.kind, "error");
 
+    // agy 1.6.x scoped soft-quota wording in an error frame is a quota error stop (binary @102482983).
+    const beforeErrScoped = quotaStops.length;
+    send({
+      id: 27, method: "session/prompt",
+      params: {
+        sessionId: "native-v",
+        testFrames: [{ id: 27, error: { code: 429, message: "You've reached your Gemini 2.5 Pro quota limit. Resets in 2h." } }],
+      },
+    });
+    await waitFrame(27);
+    await waitFor(() => quotaStops.length === beforeErrScoped + 1);
+    assert.equal(quotaStops.at(-1)!.kind, "error");
+
+    // agy credits hard stop in an error frame is a quota error stop (binary @102512250).
+    const beforeErrCredits = quotaStops.length;
+    send({
+      id: 28, method: "session/prompt",
+      params: {
+        sessionId: "native-v",
+        testFrames: [{ id: 28, error: { code: 429, message: "Your AI credits balance is too low to continue." } }],
+      },
+    });
+    await waitFrame(28);
+    await waitFor(() => quotaStops.length === beforeErrCredits + 1);
+    assert.equal(quotaStops.at(-1)!.kind, "error");
+
     // Guard: notice followed by another non-empty line is NOT a terminal notice.
     const prior = quotaStops.length;
     await promptWithNotice(21, "Done.\n\n⚠️ Individual quota reached. Resets in 45s.\nHere is more output after the notice.");
@@ -448,6 +484,16 @@ test("agy-bridge tolerates notice wording/duration variants and Google generic e
 
     // Guard: agy 1.5.31 wording followed by another non-empty line is NOT terminal.
     await promptWithNotice(25, "Done.\n\nYou've reached your quota limit. Resets in 45s.\nHere is more output after the notice.");
+    await sleep(100);
+    assert.equal(quotaStops.length, prior);
+
+    // Guard: agy 1.6.x scoped wording inside a closed code fence is an example, not a notice.
+    await promptWithNotice(29, "Example:\n```text\nYou've reached your Gemini 2.5 Pro quota limit. Resets in 2h.\n```");
+    await sleep(100);
+    assert.equal(quotaStops.length, prior);
+
+    // Guard: agy credits hard stop followed by another non-empty line is NOT terminal.
+    await promptWithNotice(30, "Done.\n\nYour AI credits balance is too low to continue.\nHere is more output after the notice.");
     await sleep(100);
     assert.equal(quotaStops.length, prior);
 
