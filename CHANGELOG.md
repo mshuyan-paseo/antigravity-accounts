@@ -1,5 +1,14 @@
 # 更新日志
 
+## v0.7.14（2026-12-19）
+
+### 共享本机守护进程连接模块 + account-provider 审计日志分级（R10 第一组修复，派单 27A/29A）
+
+- **共享连接模块**：接入舰队统一的 `server/local-daemon-connection.ts`（由 `scripts/templates/local-daemon-connection.ts` 经 sync-gates 同步，5 个连接插件逐字节一致，仅依赖 `node:` 内置模块）。地址解析（owner IPC → `pid.listen` → `config daemon.listen` → `127.0.0.1:6767`，多监听逗号拆分、通配映射、本地性过滤）、就绪/无地址错误分类、统一就绪重试与凭据读取集中到该模块；`server/paseo-client.ts` 的 `selectLoopbackDaemonAddress`/`resolvePaseoHome`/`normalizeLocalIpcEndpoint`/`readLocalCredentialSafe`/`resolveLocalDaemonEndpoint` 改为委托。保留 antigravity「只认字面回环、不映射通配」的旧契约（`mapWildcards:false`）与连接类 `PaseoLocalClient`/`#resolveAttempt`/IPC 拨号的源码文本门禁；凭据单函数注释标明 0.21.7 `legacyLocalCredential` 迁移点（本次不改 SDK pin、不迁移）。
+- **审计日志分级（缺陷修复）**：`server/account-provider.ts` 默认审计 sink 由 `console.warn` 改为 `console.log`（stdout），仅失败用 `console.warn`（stderr）；`#audit` 按 `result==="ok"` 分流。消除健康采集器把正常 `result=ok` 审计行计为错误的误报。注入单一 `log` sink 的调用方（测试/结构化采集）仍同时收到两类行，除非另注入 `warn`。
+- **测试**：新增 `tests/local-daemon-connection.test.ts`（多监听/null 就绪/非回环拒绝/owner 优先/字面回环契约）；`tests/account-provider.test.ts` 追加「ok→stdout sink、失败→warn sink」分级用例。既有测试与门禁全部保留，未削弱。
+- **版本理由**：纯缺陷修复与内部重构（连接模块统一、日志定级），无新增用户可感知功能，升 patch。`requirements.paseo` 保持 `>=0.21.5`，SDK pin 不变。
+
 ## v0.7.13（2026-12-17）
 
 ### 切号误排除健康账号根治：凭据存储契约对齐 agy + 失败归因阶梯 + 残血兜底约束
