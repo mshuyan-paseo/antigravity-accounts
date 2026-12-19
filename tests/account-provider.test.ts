@@ -573,3 +573,37 @@ test("stale sockets: provider sockets of dead processes are removed on start, li
   assert.ok(names.includes(liveSock), "live owner socket kept");
   assert.ok(names.includes(unrelated), "the runtime broker owns agy-* sockets");
 });
+
+test("dispatch 27: result=ok audit goes to the stdout sink, failures to the warn sink", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-log-level-"));
+  const accountsDir = join(dir, "accounts");
+  await mkdir(accountsDir, { recursive: true });
+  const info: string[] = [];
+  const warn: string[] = [];
+  const provider = new AccountProvider({
+    dataDir: dir,
+    backend: makeBackend(accountsDir),
+    log: (line) => info.push(line),
+    warn: (line) => warn.push(line),
+  });
+  await provider.start();
+  t.after(async () => { await provider.dispose(); await rm(dir, { recursive: true, force: true }); });
+
+  // Failure: a wrong-token hello is rejected with UNAUTHORIZED and audited to the warn sink.
+  const bad = await dial(provider.address);
+  const br = reader(bad);
+  await hello(bad, br, "f".repeat(64));
+  await closed(bad);
+
+  // Success: hello + listAccounts are audited as result=ok to the stdout sink.
+  const ok = await dial(provider.address);
+  const or = reader(ok);
+  await hello(ok, or, provider.token);
+  await call(ok, or, { op: "listAccounts" });
+  ok.destroy();
+
+  assert.ok(info.some((l) => /op=hello email=- result=ok/.test(l)), "ok hello on stdout sink");
+  assert.ok(info.some((l) => /op=listAccounts email=- result=ok/.test(l)), "ok listAccounts on stdout sink");
+  assert.ok(warn.some((l) => /op=hello email=- result=UNAUTHORIZED/.test(l)), "failure on warn sink");
+  assert.ok(!info.some((l) => /result=UNAUTHORIZED/.test(l)), "failure must not reach the stdout sink");
+});

@@ -45,8 +45,10 @@ export interface AccountProviderBackend {
 export interface AccountProviderOptions {
   dataDir: string;
   backend: AccountProviderBackend;
-  /** Audit sink; defaults to console.warn. Never receives token material or plaintext emails. */
+  /** Success audit sink (stdout); defaults to console.log. Never receives token material or plaintext emails. */
   log?: (line: string) => void;
+  /** Failure audit sink (stderr); defaults to console.warn. Dispatch 27: only failures use warn. */
+  warn?: (line: string) => void;
   perAccountBudgetMs?: number;
   totalBudgetMs?: number;
   /**
@@ -155,6 +157,7 @@ export class AccountProvider {
   readonly transport: "unix" | "pipe";
   readonly #backend: AccountProviderBackend;
   readonly #log: (line: string) => void;
+  readonly #warn: (line: string) => void;
   readonly #refreshQuotaShared: AccountProviderOptions["refreshQuotaShared"];
   readonly #perAccountBudgetMs: number;
   readonly #totalBudgetMs: number;
@@ -166,7 +169,12 @@ export class AccountProvider {
   constructor(options: AccountProviderOptions) {
     this.dataDir = options.dataDir;
     this.#backend = options.backend;
-    this.#log = options.log ?? ((line) => console.warn(line));
+    // Dispatch 27: by default successful ops go to stdout (console.log) and only
+    // failures to stderr (console.warn). A caller that injects a single `log` sink
+    // (tests / structured collectors) keeps receiving BOTH levels through it unless
+    // it also injects a distinct `warn` sink.
+    this.#log = options.log ?? ((line) => console.log(line));
+    this.#warn = options.warn ?? options.log ?? ((line) => console.warn(line));
     this.#refreshQuotaShared = options.refreshQuotaShared;
     this.#perAccountBudgetMs = options.perAccountBudgetMs ?? DEFAULT_PER_ACCOUNT_BUDGET_MS;
     this.#totalBudgetMs = options.totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS;
@@ -274,7 +282,11 @@ export class AccountProvider {
   #audit(op: string, email: string | null, result: string): void {
     // Never log frames, tokens, or credential material — op / result / time only, and the email
     // is masked through the repo's shared redaction (v0.7.0: no plaintext email in audit lines).
-    this.#log(`[antigravity-accounts] account-provider op=${op} email=${email ? maskEmails(email) : "-"} result=${result} at=${new Date().toISOString()}`);
+    // Dispatch 27: successful ops are normal stdout logs; only failures go to stderr (warn), so
+    // health collectors no longer count routine result=ok audit lines as errors.
+    const line = `[antigravity-accounts] account-provider op=${op} email=${email ? maskEmails(email) : "-"} result=${result} at=${new Date().toISOString()}`;
+    if (result === "ok") this.#log(line);
+    else this.#warn(line);
   }
 
   #accept(socket: Socket): void {
