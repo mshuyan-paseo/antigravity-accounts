@@ -53,7 +53,9 @@ test("loaded runtime ignores the stale config after deleting its checkout", asyn
     const dataDir = join(tmp, "plugin-data", "antigravity-accounts");
     await mkdir(server, { recursive: true });
     await mkdir(runtime);
-    for (const name of ["wincred.ts", "credential-diagnostics.ts", "runtime-paths.ts", "runtime-assets.generated.ts"]) {
+    // error-log.ts is wincred's redaction-funnel dependency (C2 convergence); the minimal
+    // checkout must carry every module wincred.ts imports at load time.
+    for (const name of ["wincred.ts", "credential-diagnostics.ts", "error-log.ts", "runtime-paths.ts", "runtime-assets.generated.ts"]) {
       await copyFile(new URL("../server/" + name, import.meta.url), join(server, name));
     }
     for (const name of ["linux-cred-helper.py", "WinCredHelper.cs", "agy-bridge.mjs"]) {

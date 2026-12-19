@@ -1,0 +1,76 @@
+// C2 convergence structural regression (dispatch 65-C closing commit): every runtime ERROR-text
+// console output in this repo must go through the repo redaction funnel (maskEmails + 300-char
+// cap). Repo pattern: source-structure assertions (contribute() cannot be safely instantiated in
+// a unit test — see unhandled-rejection-wiring.test.ts). Operational structured lines (election /
+// quota / auto-continue / open-retry / audit) are account-free or pre-masked by construction and
+// are covered by their own suites; this gate locks the free-text ERROR outputs.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath, URL } from "node:url";
+import test from "node:test";
+
+const indexSource = readFileSync(fileURLToPath(new URL("../index.server.ts", import.meta.url)), "utf8");
+const wincredSource = readFileSync(fileURLToPath(new URL("../server/wincred.ts", import.meta.url)), "utf8");
+const transactionSource = readFileSync(fileURLToPath(new URL("../server/transaction.ts", import.meta.url)), "utf8");
+
+/** Every console.error/warn call in the source, with its full (possibly multi-line) argument text. */
+function consoleCalls(source: string, method: "error" | "warn"): string[] {
+  const calls: string[] = [];
+  const marker = `console.${method}(`;
+  let idx = source.indexOf(marker);
+  while (idx !== -1) {
+    let depth = 1;
+    let i = idx + marker.length;
+    while (i < source.length && depth > 0) {
+      const ch = source[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+      i += 1;
+    }
+    calls.push(source.slice(idx, i));
+    idx = source.indexOf(marker, i);
+  }
+  return calls;
+}
+
+test("C2 wiring: every console.error in index.server.ts redacts emails and caps length", () => {
+  const calls = consoleCalls(indexSource, "error");
+  assert.ok(calls.length >= 3, "expected the startup/tick readEmail + syncAccounts error outputs");
+  for (const call of calls) {
+    assert.match(call, /maskEmails\(/, `console.error must redact emails: ${call.slice(0, 120)}`);
+    assert.match(call, /\.slice\(0,\s*300\)/, `console.error must cap length at 300: ${call.slice(0, 120)}`);
+  }
+});
+
+test("C2 wiring: the startup/tick failure outputs no longer print raw err.message", () => {
+  assert.ok(!indexSource.includes('failed:", err instanceof Error ? err.message : String(err)'),
+    "raw err.message must not reach console.error unredacted");
+  assert.match(indexSource, /startup readEmail failed:", maskEmails\(/);
+  assert.match(indexSource, /startup syncAccounts failed:", maskEmails\(/);
+  assert.match(indexSource, /tick readEmail failed:", maskEmails\(/);
+});
+
+test("C2 wiring: the legacy cleanup pending warning redacts and caps its error text", () => {
+  const calls = consoleCalls(indexSource, "warn").filter((c) => c.includes("legacy launch cleanup pending"));
+  assert.equal(calls.length, 1, "exactly one cleanup-pending warning");
+  assert.match(calls[0]!, /maskEmails\(cleanup\.error\)\.slice\(0,\s*300\)/);
+});
+
+test("C2 wiring: the wincred rebuild warning redacts and caps the helper error text", () => {
+  const calls = consoleCalls(wincredSource, "warn").filter((c) => c.includes("WinCred helper will be rebuilt"));
+  assert.equal(calls.length, 1, "exactly one rebuild warning");
+  assert.match(calls[0]!, /maskEmails\(error\.message\)\.slice\(0,\s*300\)/);
+  assert.match(wincredSource, /import \{ maskEmails \} from "\.\/error-log\.ts"/);
+});
+
+test("C2 wiring: the async failure funnel and job-failure texts keep the redaction authority", () => {
+  // logAsyncFailure (fire-and-forget entries) and safeJobErrorMessage (job/spool failures) are the
+  // two existing funnels; every console.error in transaction.ts must route through the latter.
+  assert.match(indexSource, /function logAsyncFailure[\s\S]*?maskEmails\(message\)\.slice\(0,\s*300\)/);
+  assert.match(transactionSource, /function safeJobErrorMessage[\s\S]*?maskEmails\(message\)\.slice\(0,\s*300\)/);
+  const calls = consoleCalls(transactionSource, "error");
+  assert.ok(calls.length >= 3, "expected job/recovery/spool failure outputs");
+  for (const call of calls) {
+    assert.match(call, /safeJobErrorMessage\(/, `transaction console.error must use the funnel: ${call.slice(0, 120)}`);
+  }
+});

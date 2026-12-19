@@ -8,6 +8,8 @@
 - **R2-G3-02（辅助端点启动失败纳入有界重试）**：`accountProvider.start()` 失败不再吞错后永不重试——独立阶段标志 + 下次重试时间（`ProviderStartRetryState`），tick 按与 launch-init 相同的有界退避权威（`launchInitRetryDelayMs`，10s 起、60s 封顶）自动补启动；保持「辅助端点失败不降级 launch 管理」语义（绝不设 hostProblem、绝不抛出），成功后清重试态且阶段标志保证不重复 start()。新增 `tests/provider-start-retry.test.ts`（行为级 7 例，含接线结构断言）。
 - **文档同步**：OVERVIEW 增补两段现时态行为说明；REQUIREMENTS 新增 REQ-08（quota-stop 持久登记）、修订 REQ-05 验收口径（provider 启动失败属瞬时可重试）并绑定新测试。
 - 既有测试与门禁全部保留，未削弱；`runtime/` 未改动（桥接 spool 写入形状未变，仅服务端新增同目录读取/写入）。
+- **C2 同类收敛（收尾提交）**：全仓错误文本 console 输出统一经本仓脱敏漏斗（maskEmails + 300 字限长）——index.server.ts 启动 readEmail/syncAccounts 失败、tick readEmail 失败、legacy cleanup pending 警告与 wincred.ts 助手重建警告共 5 处 raw 错误文本收敛；结构化运行日志（选举/额度/续跑/open-retry/审计）本就不含账号明文或已按构造脱敏，保持不变；共享母版 local-daemon-connection.ts 自带 redactAndCapLog 漏斗且须舰队同步，不在本仓单边改动。新增 `tests/error-log-funnel-wiring.test.ts` 结构断言 5 例锁定漏斗接线。
+- **历史条目补齐（收尾提交）**：依据 git log/tag 实际改动忠实补写缺失的 v0.7.11、v0.7.12 条目（见下）。
 
 ## v0.7.16（2026-12-20）
 
@@ -72,6 +74,27 @@
 - **测试**：新增 `tests/bridge-auth-evidence.test.ts` 3 条进程级用例（silent-signin 证据上报+退出后留存+新鲜度过滤、authenticated 证据、invalid_grant 账号级证据）；`tests/linux-cred-helper.test.mjs` 新增别名解析/激活守卫/双写/事故复现 12 组断言（含 default 别名 `/` 仅 session 集合时写入不得删文件且落文件）；`tests/transaction.test.ts` 新增事故复现（3 会话 Authentication required → 不排除不换号、修复后收敛）、账号已核验仅隔离会话、跨账号同类失败停止换号、账号级证据仍排除兜底 4 条，重写旧"两轮即排除"用例为新契约（依据需求变更，非放宽）；`tests/election.test.ts` 新增 5 条兜底约束用例；`tests/runtime-fake-acp.mjs` 增加 TEST_RUNTIME_AUTH_FAILURE 故障模式。
 - **门禁（公司-pc Windows）**：`npm test` 主套件 506 条（504 通过 / 0 失败 / 2 条 Windows 平台既有跳过）+ ui-structure 16/16；`typecheck` 零错误；`build:check` check-host-compile PASS host=0.21.5 installedSdk=0.21.5 + UI 契约 7 文件干净；`release-selftest` 21/21。Linux 门禁由主控在 cage 另行执行。
 - 跨端底线不变：`requirements.paseo: ">=0.21.5"`；`server/runtime-assets.generated.ts` 经 `npm run generate:runtime` 同步再生成。
+
+## v0.7.12（2026-12-17）
+
+### 状态订阅断线自愈 + >=0.21.5 底线（提交 16cfe17、2724b30，发布 05ea650）
+
+- **订阅重启自愈**：新增 `client/use-status-subscription.ts` 共享 hook（参照 dsh-orchestrator 设置屏已验证的 subscriptionEpoch + 有界退避模式）：订阅 closed/error 时按 2s/5s/10s 有界退避递增 `reconnectSeq` 重订阅；恢复 live 立即清零退避计数并停止账号屏 4 秒兜底轮询；退避上限耗尽后监听当前主机恢复 online 的上升沿或 AppState active，重置退避并立即重连，避免永久僵死。接线 PC 侧栏底部 AccountsItem 与账号屏；`accounts.status` 订阅输入向后兼容允许可选 `reconnectSeq`（服务端不消费）。
+- **底线提升**：`requirements.paseo` 提升至 `>=0.21.5`；OVERVIEW 同步。版本号、4 个模板脚本、`runtime/`、rankTieredCandidates 选举核心、审计 op 白名单与凭据隔离均未触碰；`embed-runtime --check` 零差异。
+- **测试**：新增 `tests/client-status-subscription.test.mjs` 确定性假定时器套件（退避递增、live 清零、host-online/AppState 恢复沿、轮询即停）；sidebar-entry harness 表面扩展；新增 4 条 G2 closed/error 硬约束场景（G2 共 16 例）；ui-structure 场景扩充。
+- **门禁模板同步**：统一 check-ui-contract 模板同步（0.21.5 provenance，提交 2724b30）。
+- **版本理由**：缺陷修复（守护进程重启/热升级后订阅不自愈），升 patch。
+
+## v0.7.11（2026-12-17）
+
+### R10 方案 2 三梯队选举 + agy 1.5.31 额度文案覆盖（提交 2a9269b，发布 83baf72）
+
+- **三梯队选号（R10 方案 2）**：`server/election.ts` 新增 CANDIDATE_MIN_WEEKLY/CANDIDATE_MIN_5H/PRIMARY_MIN_WEEKLY/PRIMARY_MIN_5H/EXPIRING_SOON_WINDOW_MS 常量；唯一权威梯队划分 + 排序核心由硬切、空闲软切与面板预览（previewStandbyCandidate）共用，面板预告与实际切号 100% 一致。第一梯队 = 主力健康号（周剩 >= 20% 且 5h >= 15%）∪ 48h 临期收尾健康号；第二梯队 = 其余健康号（周剩 > 5% 且 5h >= 10%），仅当第一梯队为空时启用；第三梯队 = 残血兜底按剩余瓶颈能力降序（仅硬切/预览，静默预切永不切入）。健康梯队内保持锚定核心顺序：24h 周重置档 → 周剩余档 → 5h 档 → 平局决胜。
+- **软切准入收紧**：`hasSoftSwitchCandidateHeadroom` 统一为 5h >= 20% 且周剩严格 > 5%，与切号前目标活体核验共用单一权威（index.server.ts）。
+- **agy 1.5.31 额度文案覆盖**：`runtime/agy-bridge.mjs` NOTICE_RE/isQuotaError 新增软额度变体 `You've reached your quota limit. Resets ...`（与 Individual quota reached 并列）；末行/空行/代码围栏守卫不变；`server/runtime-assets.generated.ts` 再生成（embed-runtime --check 零差异）。
+- **文档**：OVERVIEW 同步（方案 2 梯队 + 软切周剩严格下限 + 硬约束 5 升级说明；硬约束 1–4 不变）。
+- **测试**：election.test.ts R10 契约调整（残血抢位夹具）+ 10 条新回归（5%/3% 边界、5h-2% 抢位、24h 临期第一梯队、72h 尾料第二梯队、48h 窗口边界、第二梯队降级、全残血 soft-keep/hard-fallback、软切严格 ->5%、跨梯队预览一致、常量/headroom 权威）；bridge-reload.test.ts 1.5.31 notice 变体 + 闭合/未闭合围栏隔离 + 尾随行守卫 + 非 end_turn 守卫 + 错误消息分支；auto-continue.test.ts G2 新通知优先于续跑。
+- **版本理由**：选举策略按用户拍板的 R10 方案 2 升级 + 文案兼容，无新增用户可感知功能面，升 patch。
 
 ## v0.7.10（2026-12-16）
 

@@ -907,7 +907,7 @@ export default function contribute(server: PluginServerContext) {
           legacyOverrideActive = true;
           wrapEnabled = false;
           launchReconcileCache = null; // pending cleanup must keep its tick retry
-          if (cleanup.error) console.warn("[antigravity-accounts] legacy launch cleanup pending: " + cleanup.error);
+        if (cleanup.error) console.warn("[antigravity-accounts] legacy launch cleanup pending: " + maskEmails(cleanup.error).slice(0, 300));
           return;
         }
         legacyOverrideActive = false;
@@ -981,11 +981,12 @@ export default function contribute(server: PluginServerContext) {
   // Slow phase: account state. Its failure must not disable launch management; the tick retries.
   async function runAccountInit(): Promise<void> {
     activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
-      console.error("[antigravity-accounts] startup readEmail failed:", err instanceof Error ? err.message : String(err));
+      // C2: error text goes through the repo redaction funnel (maskEmails + 300-char cap).
+      console.error("[antigravity-accounts] startup readEmail failed:", maskEmails(err instanceof Error ? err.message : String(err)).slice(0, 300));
       return null;
     });
     await quotaStore.syncAccounts().catch((err) => {
-      console.error("[antigravity-accounts] startup syncAccounts failed:", err instanceof Error ? err.message : String(err));
+      console.error("[antigravity-accounts] startup syncAccounts failed:", maskEmails(err instanceof Error ? err.message : String(err)).slice(0, 300));
     });
     lastSyncedAccountsAt = Date.now();
     sessionsCache = await paseoClient.listAntigravitySessions().catch(() => []);
@@ -1109,7 +1110,7 @@ export default function contribute(server: PluginServerContext) {
           await engine.maybeAutoRecover().catch(() => undefined);
         }
         activeEmail = await wincred.readEmail({ force: false }).catch((err) => {
-          console.error("[antigravity-accounts] tick readEmail failed:", err instanceof Error ? err.message : String(err));
+          console.error("[antigravity-accounts] tick readEmail failed:", maskEmails(err instanceof Error ? err.message : String(err)).slice(0, 300));
           return activeEmail;
         });
         sessionsCache = await paseoClient.listAntigravitySessions().catch(() => sessionsCache);
