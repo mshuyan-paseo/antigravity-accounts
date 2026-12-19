@@ -6,6 +6,13 @@ import type { BridgeSnapshot, RuntimeAuthEvidence } from "./runtime-broker.ts";
 import { gateBlockedTurnId, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord } from "./blocked-prompts.ts";
 import { deterministicResumeMessageId, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, type PendingResume, type StateStore, type SwitchTransaction } from "./state.ts";
 import { WinCredError } from "./wincred.ts";
+import { maskEmails } from "./error-log.ts";
+
+// G3-01: sanitized, length-capped error text for job-failure logs (never leaks emails/credentials).
+function safeJobErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return maskEmails(message).slice(0, 300);
+}
 
 export const CONTINUATION_PROMPT =
   "请从中断处继续当前会话中最近的任务。先核对已有进度和实际结果，确认哪些步骤已完成。若已完成，直接报告结果。不要重复已完成的操作，尤其是会产生外部影响的操作。继续遵守原任务的范围和权限，需要额外授权时先等待确认。";
@@ -147,6 +154,9 @@ export class SwitchEngine {
   #cancelWaiter: (() => void) | null = null;
   #disposed = false;
   #recoveryAttempts = { txId: "", count: 0, nextAt: 0 };
+  // G3-01: in-memory recoverable transaction kept when a job fails AND the recovery persist itself
+  // fails (e.g. the ledger write is still erroring). Superseded by the next successful #saveTx.
+  #recoveryOverride: SwitchTransaction | null = null;
 
   constructor(deps: TransactionDeps) {
     this.#deps = deps;
@@ -159,7 +169,7 @@ export class SwitchEngine {
   }
 
   get transaction(): SwitchTransaction | null {
-    return this.#deps.state.current.transaction;
+    return this.#recoveryOverride ?? this.#deps.state.current.transaction;
   }
 
   get canCancel(): boolean {
@@ -792,17 +802,45 @@ export class SwitchEngine {
 
   #startJob(fn: () => Promise<void>): Promise<void> {
     this.#afterJobResume = null;
-    const job = fn().finally(() => {
-      if (this.#job === job) this.#job = null;
-      this.#deps.onChanged?.();
-      const target = this.#afterJobResume;
-      this.#afterJobResume = null;
-      if (target && !this.#disposed) {
-        void this.processResumes(target === "all" ? undefined : target).catch(() => undefined);
-      }
-    });
+    // G3-01: uniform top-level guard for #runSwitch and every recovery job. An unexpected failure
+    // (e.g. a state-write rejection) must never escape through the `void #startJob(...)` entries as
+    // an unhandledRejection that crashes the plugin worker; it falls to a recoverable transaction.
+    const job = fn()
+      .catch((error) => this.#handleJobFailure(error))
+      .finally(() => {
+        if (this.#job === job) this.#job = null;
+        this.#deps.onChanged?.();
+        const target = this.#afterJobResume;
+        this.#afterJobResume = null;
+        if (target && !this.#disposed) {
+          void this.processResumes(target === "all" ? undefined : target).catch(() => undefined);
+        }
+      });
     this.#job = job;
     return job;
+  }
+
+  // G3-01: settle a failed job into a recoverable state. Never rejects itself (it is the job's last
+  // catch). If the recovery persist also fails, keep the recoverable transaction in memory and log.
+  async #handleJobFailure(error: unknown): Promise<void> {
+    try {
+      console.error("[antigravity-accounts] switch job unexpected failure: " + safeJobErrorMessage(error));
+      const tx = this.transaction;
+      if (!tx || tx.phase === "ready" || tx.phase === "canceled") return;
+      const recovery: SwitchTransaction = {
+        ...tx,
+        phase: "recovery",
+        detail: "切号任务意外中断，已转入可恢复态，将自动重试。",
+      };
+      this.#recoveryOverride = recovery;
+      try {
+        await this.#saveTx(recovery);
+      } catch (persistError) {
+        console.error("[antigravity-accounts] recovery state persist failed; kept in memory: " + safeJobErrorMessage(persistError));
+      }
+    } catch {
+      // The failure handler must never become a new unhandledRejection source.
+    }
   }
 
   #triggerResumes(target: string[] | "all"): void {
@@ -1034,11 +1072,15 @@ export class SwitchEngine {
    * Serializes concurrent calls so explicit `processResumes()` callers settle deterministically.
    */
   async processResumes(onlyAgentIds?: readonly string[]): Promise<void> {
-    if (this.#resumePromise) {
+    // G3-02: loop-recheck so that several callers awaiting the SAME in-flight round resume strictly
+    // one at a time. With a single `if`, two waiters queued on the same round both created their own
+    // run after it settled (overlapping rounds). The while re-checks after every await: once a waiter
+    // creates the next run, later waiters see it and queue behind it instead of starting a parallel run.
+    while (this.#resumePromise) {
       await this.#resumePromise.catch(() => undefined);
     }
-    // The check-and-set of #resumePromise MUST stay synchronous (no awaits between the wait
-    // above and the assignment below), or concurrent callers dispatch the same entry twice.
+    // The check-and-set of #resumePromise MUST stay synchronous (no awaits between the loop exit
+    // and the assignment below), or concurrent callers dispatch the same entry twice.
     // v0.7.3 defect B: ingestion runs INSIDE the serialized round — registration never waits
     // for settlement, and every dispatch path (tick, post-settlement trigger, manual RPC) sees
     // the same unified ledger.
@@ -2306,6 +2348,8 @@ export class SwitchEngine {
     await this.#deps.state.update((draft) => {
       draft.transaction = tx;
     });
+    // G3-01: a successful persist supersedes any in-memory recovery override.
+    this.#recoveryOverride = null;
     this.#deps.onChanged?.();
   }
 }

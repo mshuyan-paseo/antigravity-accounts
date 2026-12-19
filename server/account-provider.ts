@@ -19,6 +19,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { formatAgyTokenFile, type AgyTokenFile } from "./agy-token-format.ts";
 import { maskEmails } from "./error-log.ts";
+import { hardenWindowsTokenFile } from "./windows-acl.ts";
 import type { BackendAccount, BackendQuota } from "./managed-backend.ts";
 import type { NormalizedAccountQuota } from "./quota-store.ts";
 
@@ -268,6 +269,8 @@ export class AccountProvider {
       try {
         const handle = await open(this.#endpointFile, "wx", 0o600);
         try { await handle.writeFile(payload); } finally { await handle.close(); }
+        // G3-05: best-effort Windows DACL hardening (grant current user, then strip inheritance).
+        await hardenWindowsTokenFile(this.#endpointFile);
         return;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST" && attempt === 0) {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { accessSync, constants as fsConstants } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,6 +10,24 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { RuntimeBroker } from "../server/runtime-broker.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
+
+// G3-06: cmd.exe reads .cmd shims in the OEM code page, so a non-ASCII temp path (e.g. a Chinese
+// Windows user profile) cannot be resolved inside the shim and the test would time out misleadingly.
+// Prefer an ASCII temp base; if none is writable, skip the .cmd-shim test with an explicit reason.
+function isAsciiPath(value: string): boolean {
+  return /^[\x00-\x7F]*$/.test(value);
+}
+function asciiTempBase(): string | null {
+  const base = tmpdir();
+  if (isAsciiPath(base)) return base;
+  const candidate = join(process.env.SystemRoot || "C:\\Windows", "Temp");
+  try {
+    accessSync(candidate, fsConstants.W_OK);
+    return isAsciiPath(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const fakeChildScript = join(testDir, "runtime-fake-acp.mjs");
@@ -41,7 +60,12 @@ function spawnBridge(bridgeScript: string, dir: string, launcherArgs: string[], 
 }
 
 test("wrap-mode bare executable name resolves via PATH and a Windows .cmd shim runs through cmd.exe", { timeout: 20_000 }, async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "bridge-launch-"));
+  const base = process.platform === "win32" ? asciiTempBase() : tmpdir();
+  if (process.platform === "win32" && !base) {
+    t.skip("非 ASCII 临时目录且无可用 ASCII 回退：cmd.exe OEM 代码页无法解析 shim 内路径，跳过以避免超时误报");
+    return;
+  }
+  const dir = await mkdtemp(join(base!, "bridge-launch-"));
   const binDir = join(dir, "bin");
   await mkdir(binDir, { recursive: true });
   // cmd.exe reads .cmd files in the OEM code page: keep every path inside the shim ASCII

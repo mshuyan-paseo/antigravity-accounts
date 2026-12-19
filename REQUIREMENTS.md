@@ -1,0 +1,109 @@
+# Antigravity 账号中心 — 原始需求档案
+
+- 插件 ID：`antigravity-accounts`
+- 最后更新：`2026-12-20`
+- 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
+
+## 需求条目
+
+### REQ-01：从 Paseo 查看本机 AGY 登录并管理多账号与额度
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` 首段、`CHANGELOG.md` v0.1.x–v0.7.x；本机回环 Antigravity Tools 后台与只读账号端点。
+- 原始需求：用户能在 Paseo 账号页看到本机当前生效的 AGY 登录账号、已保存账号列表与各账号额度；账号列表/授权/额度由本机回环后台提供，账号端点只读且经令牌鉴权，任何日志与审计不出现明文邮箱或凭据。
+- 验收场景与真实宿主契约：
+  1. 真实本机回环后台经严格配置校验（auto_refresh/startup_refresh/warmup 关闭、allow_lan_access=false、auth_mode=strict、端口非 7897）启动；账号端点错误令牌拒绝并关闭连接，契约主版本不符拒绝。
+  2. 审计行仅含 op/脱敏邮箱/result/时间；成功走 stdout、失败走 stderr；伪造 op 经白名单归一为 unknown，绝不记录令牌或明文邮箱。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/account-provider.test.ts` :: `auth: wrong token is rejected with UNAUTHORIZED`
+  - `tests/account-provider.test.ts` :: `listAccounts: complete contract shape and no token-like keys anywhere`
+  - `tests/account-provider.test.ts` :: `audit log: op/result recorded with masked email`
+
+### REQ-02：额度耗尽自动切号并安全续接原会话
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` 自动切换段、`CHANGELOG.md` v0.7.0 R10 方案 2 三梯队选号。
+- 原始需求：开启自动切换后，当前账号所需模型组额度耗尽（0%）或明确限额时自动切到更充裕的备用账号，给正在运行的回合最多 5 秒自然结束后安全中止，切号核验新账号后自动续接原任务；选号按三梯队（主力健康/48h 临期收尾 → 远期健康 → 残血兜底）与周重置档→周剩余→5h 剩余顺序，静默预切永不切入残血号。
+- 验收场景与真实宿主契约：
+  1. 真实选举核心 `electAccount` 在 0% 触发切号、<=10% 仅预警、>10% 保持；空额度读失败（EMPTY_QUOTA）绝不锁定账号或阻断自动化，按有界 store 重试后确认通知并选号。
+  2. 切号事务前向-only：写凭据前关闭失败重试不回滚原账号，耗尽落 recovery；写后部分重载失败仅重试失败会话不重写凭据。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/election.test.ts` :: `triggers switch only at 0%, warns at <= 10%, keeps above 10%`
+  - `tests/auto-switch-chain.test.ts` :: `EMPTY_QUOTA never gates automation`
+  - `tests/transaction.test.ts` :: `normal auto-switch interrupts running turn after 5s, persists cooldown, reloads, and resumes once`
+
+### REQ-03：切号闸门拒绝的消息持久登记并恰好一次补发
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` 闸门补发段、`CHANGELOG.md` v0.7.3 defect B/B2。
+- 原始需求：切号闸门期间被拒绝的 prompt/steer 在拒绝点持久化登记（扛住插件重启），事务结算后按原顺序原样自动补发恰好一次；已被人工或其他会话重新投递的消息经时间线权威核实后不再重复补发。
+- 验收场景与真实宿主契约：
+  1. 闸门补发经确定性 messageId 与宿主判重（同 id 同 fingerprint 返回既有回执）保证恰好一次；两阶段 prepared→dispatched→confirm 状态机扛住崩溃。
+  2. 多个并发调用方等待同一在途轮次时严格单 run 串行，绝不重叠派发（G3-02）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/transaction.test.ts` :: `Rule 1: pre-write close failure retries without rolling back`
+  - `tests/job-failure-recovery.test.ts` :: `G3-02: concurrent processResumes waiters never overlap rounds and dispatch a resume exactly once`
+
+### REQ-04：状态写盘失败绝不崩溃插件，事务落可恢复态
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20 `paseo-island/dispatch-51c-agy-rws-fix.md` §一.1 G3-01；依据 `artifacts/goal-zero/r1-audit-G3.md` G3-01 必修）。
+- 原始需求：选举审计或切号事务遭遇 state.json 写盘失败（损坏/磁盘满/Windows 文件锁 EPERM）时，插件绝不因 unhandledRejection 崩溃；审计失败降级为一条脱敏警告并保留内存决策、不阻断 tick；切号 job 失败统一落可恢复态（写盘本身失败则保留内存恢复态并记脱敏 error）；所有 fire-and-forget 异步入口（runTick/pushLoop/initialized.then）带脱敏 catch 兜底；onQuotaStop 失败不再静默吞错。
+- 验收场景与真实宿主契约：
+  1. 真实宿主以默认 execArgv fork 插件 worker 且无 unhandledRejection 处理器，Node 默认对未处理拒绝退出进程；注入 state.update 拒绝替身并监听 process unhandledRejection，手动切号路径（无人 await job）0 次未处理拒绝、事务落 recovery、引擎可继续使用。
+  2. 恢复态写盘成功则持久化；写盘仍失败则保留内存恢复态；index.server 全部 void 异步入口带 catch，审计写盘 try/catch 降级脱敏 warn。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/job-failure-recovery.test.ts` :: `G3-01: a state-write failure inside the switch job never escapes as unhandledRejection and falls to recovery`
+  - `tests/job-failure-recovery.test.ts` :: `G3-01: when the recovery persist succeeds the recoverable transaction is durably saved`
+  - `tests/unhandled-rejection-wiring.test.ts` :: `G3-01 wiring: every void runTick() entry carries a .catch`
+  - `tests/unhandled-rejection-wiring.test.ts` :: `G3-01 wiring: onQuotaStop no longer silently swallows failures`
+
+### REQ-05：初始化失败区分永久与瞬时并有界重试
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20 `dispatch-51c-agy-rws-fix.md` §一.3 G3-04；依据 `r1-audit-G3.md` G3-04）。
+- 原始需求：不支持的平台（非 Windows/Linux）为永久 hostProblem，停止 30s tick 空转重排；瞬时初始化失败由 tick 按有界退避（5s→60s 封顶）重试恢复，重试不重复启动已成功的 broker/provider 监听。
+- 验收场景与真实宿主契约：
+  1. 永久 hostProblem 时 tick finally 不再重排、wakeTick 不再唤醒；瞬时失败按 nextInitRetryAt 门控重试，成功后清 hostProblem 并重跑慢阶段。
+  2. broker/provider start() 重复调用会抛错，故阶段标志跳过已成功步骤，重试只补失败部分。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/launch-init-retry.test.ts` :: `G3-04: launch-init retry backoff is bounded, monotonic and caps at 60s`
+  - `tests/launch-init-retry.test.ts` :: `G3-04 wiring: the tick stops re-arming for a permanent hostProblem`
+  - `tests/launch-init-retry.test.ts` :: `G3-04 wiring: a transient hostProblem is retried with bounded backoff from the tick`
+
+### REQ-06：Windows 令牌发现文件 ACL 收紧不暴露给宽 principal
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20 `dispatch-51c-agy-rws-fix.md` §一.4 G3-05；依据 `r1-audit-G3.md` G3-05）。
+- 原始需求：Windows 写令牌发现文件（account-provider.json/runtime-endpoint.json）后尽力经系统 icacls（显式参数数组、无 shell 拼接）先授予当前用户完全控制再移除继承，避免共享目录宽 principal 继承暴露令牌；失败仅记脱敏警告并回退继承 ACL，绝不阻断默认路径；PASEO_HOME 应置于用户私有目录。
+- 验收场景与真实宿主契约：
+  1. 真实 Windows icacls 先 /grant:r 当前用户:(F) 再 /inheritance:r（顺序保证插件不被锁出）；收紧后文件无 Everyone/Users/Authenticated Users 等宽 principal，当前用户保留访问。
+  2. 注入失败 runner 时 harden 不抛错、仅一条脱敏 warn（仅 errno/code，不泄露原始 stderr）；非 Windows 为 no-op。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/windows-acl.test.ts` :: `G3-05: hardening grants the current user first, then strips inheritance, via explicit arg arrays`
+  - `tests/windows-acl.test.ts` :: `G3-05: a hardening failure is best-effort`
+  - `tests/account-provider.test.ts` :: `discovery file: contract fields, permissions, and deletion on dispose`
+
+### REQ-07：状态订阅断线自愈
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）——`OVERVIEW.md` 订阅自愈段、`CHANGELOG.md` v0.7.11。
+- 原始需求：守护进程重启或插件热升级致状态订阅 closed/error 时，按 2s/5s/10s 有界退避递增 reconnectSeq 自动重订阅，恢复 live 立即清零并停止账号屏 4 秒兜底轮询；退避耗尽后监听主机恢复 online 上升沿或应用回前台立即重连，避免永久僵死。
+- 验收场景与真实宿主契约：
+  1. live 订阅不携带 reconnectSeq、不 arm 重连定时器；closed/error 按表递增、上限耗尽停表；恢复 live 清零。
+  2. 订阅契约 accounts.status 输入向后兼容允许可选 reconnectSeq（服务端不消费），旧客户端不受影响。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/client-status-subscription.test.mjs` :: `live 订阅不携带 reconnectSeq、不 arm 任何重连定时器`
+  - `tests/client-status-subscription.test.mjs` :: `closed 按 2s/5s/10s 有界退避递增 reconnectSeq，上限耗尽后停表`
+  - `tests/client-status-subscription.test.mjs` :: `恢复 live 清零退避计数：再次断线从 2s 重新开始`
+
+## 非目标与显式取舍
+
+- 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
+- 自动续跑是对闭源 agy 生成重试耗尽缺陷的受控缓解而非根治（每回合上限/熔断/额度优先/可中断），非 agy 缺陷本身修复。
+- 插件不读取任何推送 token；通知经 Paseo 官方通知服务，邮箱脱敏。
+- 切号失败绝不回滚切回原账号（前向-only），非新账号问题自动重走切号流程。
+
+## 需求变更记录
+
+- `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-01 unhandledRejection 全量根除）、REQ-05（G3-04 hostProblem 永久/瞬时区分）、REQ-06（G3-05 Windows 令牌文件 ACL 收紧）；REQ-03 增补 G3-02 并发串行化验收与测试绑定；REQ-01/02/07 为历史需求忠实还原（待用户核对）。对应提交：dispatch 51-C dev 修复（G3-01/02/04/05/06 + G3-06 测试非 ASCII tmpdir 健壮性）。

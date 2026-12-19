@@ -52,6 +52,25 @@ const POST_TURN_CHECK_THRESHOLD = 0.15;
 const SOFT_SWITCH_ABORT_COOLDOWN_MS = 30_000;
 const TARGET_FRESH_FETCH_TIMEOUT_MS = 12_000;
 
+/**
+ * G3-01: single sanitized funnel for unexpected async failures on fire-and-forget entries
+ * (runTick / pushLoop / bootstrap). A rejection here must never escape as an unhandledRejection
+ * that crashes the plugin worker; it is masked (emails) and length-capped, then logged as a warn.
+ */
+function logAsyncFailure(where: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  console.warn("[antigravity-accounts] " + where + ": " + maskEmails(message).slice(0, 300));
+}
+
+/**
+ * G3-04: bounded exponential backoff for transient launch-init retries (5s → 10s → 20s → 40s → 60s
+ * cap). Pure and exported so the retry cadence is unit-testable without instantiating contribute().
+ */
+export function launchInitRetryDelayMs(attempt: number): number {
+  const step = Math.max(0, Math.min(attempt, 4));
+  return Math.min(60_000, 5_000 * 2 ** step);
+}
+
 /** Canonical groups of the synthetic prior quota used by fallback election (stable group ids, not model versions). */
 const FALLBACK_ELECTION_GROUPS: NormalizedGroup[] = [
   { groupId: "gemini", name: "Gemini Models", w5h: null, weekly: null },
@@ -284,6 +303,14 @@ export default function contribute(server: PluginServerContext) {
   let wrapEnabled = false;
   let legacyOverrideActive = false;
   let hostProblem = "";
+  // G3-04: a permanent hostProblem (unsupported platform) stops the idle tick re-arm; a transient
+  // one (fast-phase init failure) is retried by the tick with bounded backoff. Stage flags make the
+  // fast phase resumable: broker/provider start() throw if already started, so only retry what failed.
+  let hostProblemPermanent = false;
+  let brokerStarted = false;
+  let providerStarted = false;
+  let initRetryAttempts = 0;
+  let nextInitRetryAt = 0;
   const launchManaged = () => !hostProblem && (wrapEnabled || legacyOverrideActive);
   let activeEmail: string | null = null;
   let sessionsCache: Awaited<ReturnType<PaseoLocalClient["listAntigravitySessions"]>> = [];
@@ -447,7 +474,7 @@ export default function contribute(server: PluginServerContext) {
         forceActivePoll = true;
         activePollRequiredAfter = Math.max(activePollRequiredAfter, Date.now() - 1_000);
         wakeTick();
-      })().catch(() => undefined);
+      })().catch((error) => logAsyncFailure("quota-stop recording failed", error));
     },
   });
 
@@ -472,31 +499,38 @@ export default function contribute(server: PluginServerContext) {
     );
     if (duplicateWaitAudit) return;
     const currentSnapshot = summarizeCurrentQuota(currentQuota, decision.requiredGroups);
-    await stateStore.update((draft) => {
-      draft.recentElections.push({
-        at: Date.now(),
-        currentAccountId,
-        pressure: decision.pressure,
-        action: decision.action,
-        targetAccountId: decision.targetAccountId,
-        ...(decision.requiredGroups.length ? { requiredGroups: [...decision.requiredGroups] } : {}),
-        ...(triggerSource ? { triggerSource } : {}),
-        ...(currentSnapshot ? { currentAccountQuota: currentSnapshot } : {}),
-        ...(excludedAccountIds?.length ? { excludedAccountIds: [...excludedAccountIds] } : {}),
-        reasonCode: decision.reasonCode,
-        reasonText: decision.reasonText,
-        candidates: decision.audits.map((a) => ({
-          accountId: a.accountId,
-          source: a.source,
-          eligible: a.eligible,
-          reason: a.reason,
-          shortResetAt: a.shortResetAt,
-          weeklyResetAt: a.weeklyResetAt,
-          shortRemaining: a.shortRemaining,
-          weeklyRemaining: a.weeklyRemaining,
-        })),
+    // G3-01: the audit ledger write is best-effort observability. A write failure (corrupt ledger,
+    // ENOSPC, Windows rename EPERM) must degrade to one sanitized warn and keep the in-memory
+    // decision — it must never reject out of evaluateAutoSwitch into the void runTick() entry.
+    try {
+      await stateStore.update((draft) => {
+        draft.recentElections.push({
+          at: Date.now(),
+          currentAccountId,
+          pressure: decision.pressure,
+          action: decision.action,
+          targetAccountId: decision.targetAccountId,
+          ...(decision.requiredGroups.length ? { requiredGroups: [...decision.requiredGroups] } : {}),
+          ...(triggerSource ? { triggerSource } : {}),
+          ...(currentSnapshot ? { currentAccountQuota: currentSnapshot } : {}),
+          ...(excludedAccountIds?.length ? { excludedAccountIds: [...excludedAccountIds] } : {}),
+          reasonCode: decision.reasonCode,
+          reasonText: decision.reasonText,
+          candidates: decision.audits.map((a) => ({
+            accountId: a.accountId,
+            source: a.source,
+            eligible: a.eligible,
+            reason: a.reason,
+            shortResetAt: a.shortResetAt,
+            weeklyResetAt: a.weeklyResetAt,
+            shortRemaining: a.shortRemaining,
+            weeklyRemaining: a.weeklyRemaining,
+          })),
+        });
       });
-    });
+    } catch (error) {
+      logAsyncFailure("election audit write failed (decision kept in memory)", error);
+    }
   }
 
   function startBackgroundStandbyPrefetch(excludeAccountId: string): void {
@@ -869,31 +903,31 @@ export default function contribute(server: PluginServerContext) {
   }
 
   // Fast phase: everything the launch wrap needs. The open hook waits only for this (bounded).
-  const launchReady = (async () => {
-    try {
-      if (process.platform !== "win32" && process.platform !== "linux") {
-        hostProblem = "antigravity-accounts 仅支持 Windows 与 Linux 主机。";
-        return;
-      }
+  // G3-04: resumable — stage flags skip an already-started broker/provider (start() throws if re-run),
+  // so a transient failure can be retried without double-starting the listeners.
+  async function runLaunchInit(): Promise<void> {
+    if (process.platform !== "win32" && process.platform !== "linux") {
+      hostProblem = "antigravity-accounts 仅支持 Windows 与 Linux 主机。";
+      hostProblemPermanent = true;
+      return;
+    }
+    if (!brokerStarted) {
       await broker.start();
-      await accountProvider.start().catch((error) => {
+      brokerStarted = true;
+    }
+    if (!providerStarted) {
+      await accountProvider.start().then(() => { providerStarted = true; }).catch((error) => {
         console.warn("[antigravity-accounts] account-provider start failed: " + (error instanceof Error ? error.message : String(error)));
       });
-      await engine.initialize();
-      // v0.7.4 G5：把持久化的自动续跑配置同步给已连接/将重连的桥接层。
-      broker.setAutoContinueConfig(stateStore.current.autoContinue);
-      await reconcileLaunchMode();
-    } catch (error) {
-      hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
-    } finally {
-      resolveLaunchReady();
     }
-  })();
+    await engine.initialize();
+    // v0.7.4 G5：把持久化的自动续跑配置同步给已连接/将重连的桥接层。
+    broker.setAutoContinueConfig(stateStore.current.autoContinue);
+    await reconcileLaunchMode();
+  }
 
   // Slow phase: account state. Its failure must not disable launch management; the tick retries.
-  const initialized = (async () => {
-    await launchReady;
-    if (hostProblem) return;
+  async function runAccountInit(): Promise<void> {
     activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
       console.error("[antigravity-accounts] startup readEmail failed:", err instanceof Error ? err.message : String(err));
       return null;
@@ -903,7 +937,41 @@ export default function contribute(server: PluginServerContext) {
     });
     lastSyncedAccountsAt = Date.now();
     sessionsCache = await paseoClient.listAntigravitySessions().catch(() => []);
+  }
+
+  const launchReady = (async () => {
+    try {
+      await runLaunchInit();
+    } catch (error) {
+      hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
+    } finally {
+      resolveLaunchReady();
+    }
   })();
+
+  const initialized = (async () => {
+    await launchReady;
+    if (hostProblem) return;
+    await runAccountInit();
+  })();
+
+  // G3-04: transient fast-phase failure → bounded-backoff retry from the tick. On success clear
+  // hostProblem and re-run the slow phase; on failure keep hostProblem and schedule the next attempt.
+  async function retryLaunchInit(): Promise<void> {
+    try {
+      await runLaunchInit();
+      if (hostProblemPermanent) return;
+      hostProblem = "";
+      initRetryAttempts = 0;
+      nextInitRetryAt = 0;
+      await runAccountInit();
+    } catch (error) {
+      hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
+      initRetryAttempts += 1;
+      nextInitRetryAt = Date.now() + launchInitRetryDelayMs(initRetryAttempts);
+      logAsyncFailure("launch init retry failed", error);
+    }
+  }
   registerHooks();
 
   // Native usage panel source (plan A1): one fixed pool account backed by the in-memory quota
@@ -937,10 +1005,10 @@ export default function contribute(server: PluginServerContext) {
   }));
 
   function wakeTick() {
-    if (disposed) return;
+    if (disposed || hostProblemPermanent) return;
     if (tickRunning) { wakeRequested = true; return; }
     if (tickTimer) { clearTimeout(tickTimer); tickTimer = undefined; }
-    tickTimer = setTimeout(() => { void runTick(); }, 50);
+    tickTimer = setTimeout(() => { void runTick().catch((error) => logAsyncFailure("tick failed", error)); }, 50);
   }
 
   async function runTick() {
@@ -950,7 +1018,20 @@ export default function contribute(server: PluginServerContext) {
     let nextDelay = TICK_NORMAL_MS;
     try {
       await initialized;
-      if (disposed || hostProblem) return;
+      if (disposed) return;
+      if (hostProblem) {
+        // G3-04: transient init failure → bounded-backoff retry from the tick; permanent unsupported
+        // platform → no retry and (in finally) no idle re-arm.
+        if (!hostProblemPermanent && Date.now() >= nextInitRetryAt) {
+          await retryLaunchInit();
+        }
+        if (hostProblem) {
+          nextDelay = hostProblemPermanent
+            ? TICK_NORMAL_MS
+            : Math.min(60_000, Math.max(5_000, nextInitRetryAt - Date.now()));
+          return;
+        }
+      }
 
       // v0.7.3 defect B: ingest gate-rejected prompt registrations even mid-transaction, so
       // the ledger and UI stay current while the gate is closed; dispatch waits for settlement.
@@ -1257,8 +1338,8 @@ export default function contribute(server: PluginServerContext) {
       notifySubscribers();
     } finally {
       tickRunning = false;
-      if (!disposed) {
-        tickTimer = setTimeout(() => { void runTick(); }, wakeRequested ? 250 : nextDelay);
+      if (!disposed && !hostProblemPermanent) {
+        tickTimer = setTimeout(() => { void runTick().catch((error) => logAsyncFailure("tick failed", error)); }, wakeRequested ? 250 : nextDelay);
       }
     }
   }
@@ -1416,7 +1497,9 @@ export default function contribute(server: PluginServerContext) {
     return decision;
   }
 
-  void initialized.then(() => { if (!disposed) void runTick(); });
+  void initialized.then(() => {
+    if (!disposed) void runTick().catch((error) => logAsyncFailure("tick failed", error));
+  }).catch((error) => logAsyncFailure("startup bootstrap failed", error));
 
   async function buildSnapshot(refreshMeta = false): Promise<Snapshot> {
     await initialized;
@@ -1644,16 +1727,16 @@ export default function contribute(server: PluginServerContext) {
         pushing = false;
         if (timer) { clearTimeout(timer); timer = undefined; }
         if (!context.signal.aborted && !disposed) {
-          timer = setTimeout(() => { void pushLoop(false); }, KEEP_ALIVE_PUSH_MS);
+          timer = setTimeout(() => { void pushLoop(false).catch((error) => logAsyncFailure("status push failed", error)); }, KEEP_ALIVE_PUSH_MS);
         }
       }
     };
     const trigger = () => {
       if (timer) { clearTimeout(timer); timer = undefined; }
-      void pushLoop(true);
+      void pushLoop(true).catch((error) => logAsyncFailure("status push failed", error));
     };
     pushSubscribers.add(trigger);
-    void pushLoop(true);
+    void pushLoop(true).catch((error) => logAsyncFailure("status push failed", error));
     context.signal.addEventListener("abort", () => {
       pushSubscribers.delete(trigger);
       if (timer) { clearTimeout(timer); timer = undefined; }

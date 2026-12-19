@@ -4,7 +4,7 @@
 
 此版本适用于使用官方 `agy` 的 Windows 与 Ubuntu Linux（x64/arm64）主机，依赖 Paseo 0.21.5 及以上内置的 `antigravity` 执行器，不再依赖任何第三方 Antigravity provider 插件（迁移说明见 CHANGELOG）。插件运行时通过官方 `agent.open.before` 启动包装（wrap）自动接管内置 antigravity 会话：进程以 `[node, agy-bridge.mjs, dataDir, agy, acp, ...]` 启动，无需手动接入，也不改写主机配置；停用本插件即恢复官方直连。旧版本写入 config.json 的 bridge 启动覆写会在插件启动时经官方配置接口一次性还原（原文件备份在插件数据目录的 config-backups 下），用户自定义的启动命令一律不碰。非 antigravity 会话的打开不受任何等待影响。
 
-账号列表、Google 授权和统一额度查询由本机回环 Antigravity Tools 5.0.4 后台提供（Windows 经官方 MSI、Linux 经官方 `.deb` 免 root 解包部署，均校验 SHA-256）。活动登录在 Windows 使用预编译 Win32 原生凭据助手读写系统凭据库，在 Linux 使用 `python3` 助手读写 GNOME Keyring（无头或锁定时回退到 `~/.gemini/antigravity-cli/antigravity-oauth-token`）。运行中的会话进程在插件热重载时保持不断开。
+账号列表、Google 授权和统一额度查询由本机回环 Antigravity Tools 5.0.4 后台提供（Windows 经官方 MSI、Linux 经官方 `.deb` 免 root 解包部署，均校验 SHA-256）。活动登录在 Windows 使用预编译 Win32 原生凭据助手读写系统凭据库，在 Linux 使用 `python3` 助手读写 GNOME Keyring（无头或锁定时回退到 `~/.gemini/antigravity-cli/antigravity-oauth-token`）。运行中的会话进程在插件热重载时保持不断开。本机令牌发现文件（`account-provider.json`、`runtime-endpoint.json`）在 Windows 上写入后会尽力通过系统 `icacls`（显式参数数组、无 shell 拼接）先授予当前用户完全控制、再移除继承，避免共享目录的宽 principal 继承暴露令牌；收紧失败仅记一条脱敏警告并回退到继承 ACL，绝不阻断默认路径。`PASEO_HOME` 仍应置于用户私有目录（默认 `~/.paseo`），不要放在授予 `Authenticated Users` 等宽 principal 的共享目录下。
 
 额度采样为事件驱动：回合结束、额度类报错、切号选主与手动刷新按需采样；后台兜底刷新为小时级，对 5xx、空额度、限流等失败按账号指数退避，同一账号同一时刻仅一个采样在飞。切号选主采样另有 35 秒总预算与取消信号：上游抖动时单轮选主不再可能阻塞分钟级，预算耗尽或插件卸载立即中止在飞读取，未完成账号按最近有效缓存（≤15 分钟）兜底或跳过（budget-exceeded/timeout），绝不因此写入账号不可用锁，切号前的活体核验安全链不变；每次选主采样结束向 daemon 日志写一条不含账号信息的结构化摘要（候选/活体/缓存/跳过计数、首试失败重试成功数、是否超预算、决策原因码与耗时），便于区分「抖动已自愈」与「选号真失败」。额度耗尽、自动切号结果、所有账号不可用通过 Paseo 官方通知服务提醒（稳定 key 防重复、邮箱脱敏；插件不读取任何推送 token）。自动切号通知报告的是最终实际切入（或最后尝试）的账号与最初切出的账号：降级改选后不会错报为最初请求的目标；失败原因正文中的全部邮箱同样脱敏，任何推送都不会出现明文邮箱。
 

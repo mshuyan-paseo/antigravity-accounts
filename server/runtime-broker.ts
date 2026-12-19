@@ -3,6 +3,7 @@ import { chmod, mkdir, open, readdir, readFile, stat, unlink } from "node:fs/pro
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { hardenWindowsTokenFile } from "./windows-acl.ts";
 
 export interface BridgeSnapshot {
   agentId: string | null;
@@ -219,6 +220,8 @@ export class RuntimeBroker {
     }
 
     this.#server = server;
+    // G3-05: best-effort Windows DACL hardening of the broker token discovery file.
+    await hardenWindowsTokenFile(this.#endpointFile);
   }
 
   async dispose(): Promise<void> {
