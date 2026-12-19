@@ -9,7 +9,7 @@ import {
 } from "./server/election.ts";
 import { AccountProvider } from "./server/account-provider.ts";
 import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
-import { ackBlockedPromptSpool, readBlockedPromptSpool } from "./server/blocked-prompts.ts";
+import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
 import { maskEmails, readErrorLogTail } from "./server/error-log.ts";
@@ -69,6 +69,49 @@ function logAsyncFailure(where: string, error: unknown): void {
 export function launchInitRetryDelayMs(attempt: number): number {
   const step = Math.max(0, Math.min(attempt, 4));
   return Math.min(60_000, 5_000 * 2 ** step);
+}
+
+/**
+ * R2-G3-02: independent retry state for the auxiliary account-provider endpoint. A start failure
+ * never degrades launch management (no hostProblem), but is no longer swallowed forever either:
+ * the tick retries on this bounded deadline until the endpoint is up.
+ */
+export interface ProviderStartRetryState {
+  started: boolean;
+  attempts: number;
+  nextRetryAt: number;
+}
+
+/** Retry gate: only an unstarted provider past its deadline is retried (stage flag guards double-start). */
+export function shouldRetryProviderStart(state: ProviderStartRetryState, now: number): boolean {
+  return !state.started && now >= state.nextRetryAt;
+}
+
+/**
+ * One provider start attempt. Success sets the stage flag and clears the retry state; failure
+ * schedules the next bounded backoff (same cadence authority as launch-init retries) and reports
+ * one sanitized warning. NEVER throws and never touches hostProblem — the endpoint is auxiliary,
+ * so launch management proceeds regardless (account-provider start() itself throws if re-run
+ * after success, which the stage flag prevents).
+ */
+export async function attemptAccountProviderStart(
+  state: ProviderStartRetryState,
+  start: () => Promise<void>,
+  now: number,
+  warn: (message: string) => void,
+): Promise<void> {
+  if (state.started) return;
+  try {
+    await start();
+    state.started = true;
+    state.attempts = 0;
+    state.nextRetryAt = 0;
+  } catch (error) {
+    state.attempts += 1;
+    state.nextRetryAt = now + launchInitRetryDelayMs(state.attempts);
+    const message = error instanceof Error ? error.message : String(error);
+    warn(maskEmails(message).slice(0, 300));
+  }
 }
 
 /** Canonical groups of the synthetic prior quota used by fallback election (stable group ids, not model versions). */
@@ -308,7 +351,8 @@ export default function contribute(server: PluginServerContext) {
   // fast phase resumable: broker/provider start() throw if already started, so only retry what failed.
   let hostProblemPermanent = false;
   let brokerStarted = false;
-  let providerStarted = false;
+  // R2-G3-02: provider start failures retry independently of hostProblem (auxiliary endpoint).
+  const providerRetry: ProviderStartRetryState = { started: false, attempts: 0, nextRetryAt: 0 };
   let initRetryAttempts = 0;
   let nextInitRetryAt = 0;
   const launchManaged = () => !hostProblem && (wrapEnabled || legacyOverrideActive);
@@ -724,6 +768,13 @@ export default function contribute(server: PluginServerContext) {
       read: () => readBlockedPromptSpool(dataDir),
       ack: (files) => ackBlockedPromptSpool(dataDir, files),
     },
+    // R2-G3-01: quota-stop registrations spool through the SAME mechanism when the ledger write
+    // fails; the engine replays them via ingestQuotaStopSpool once the ledger recovers.
+    quotaStopSpool: {
+      read: () => readQuotaStopSpool(dataDir),
+      ack: (files) => ackQuotaStopSpool(dataDir, files),
+      write: (record) => writeQuotaStopSpool(dataDir, record),
+    },
     onChanged: notifySubscribers,
   });
 
@@ -915,16 +966,17 @@ export default function contribute(server: PluginServerContext) {
       await broker.start();
       brokerStarted = true;
     }
-    if (!providerStarted) {
-      await accountProvider.start().then(() => { providerStarted = true; }).catch((error) => {
-        console.warn("[antigravity-accounts] account-provider start failed: " + (error instanceof Error ? error.message : String(error)));
-      });
-    }
+    // R2-G3-02: auxiliary endpoint — a failure never degrades launch management, but schedules an
+    // independent bounded retry (the tick picks it up) instead of being swallowed forever.
+    await attemptAccountProviderStart(providerRetry, () => accountProvider.start(), Date.now(), warnProviderStartFailure);
     await engine.initialize();
     // v0.7.4 G5：把持久化的自动续跑配置同步给已连接/将重连的桥接层。
     broker.setAutoContinueConfig(stateStore.current.autoContinue);
     await reconcileLaunchMode();
   }
+
+  const warnProviderStartFailure = (message: string) =>
+    console.warn("[antigravity-accounts] account-provider start failed (bounded retry scheduled): " + message);
 
   // Slow phase: account state. Its failure must not disable launch management; the tick retries.
   async function runAccountInit(): Promise<void> {
@@ -1033,9 +1085,17 @@ export default function contribute(server: PluginServerContext) {
         }
       }
 
+      // R2-G3-02: retry a failed auxiliary provider start on its own bounded deadline. This never
+      // sets hostProblem and never blocks launch management; success clears the retry state.
+      if (shouldRetryProviderStart(providerRetry, Date.now())) {
+        await attemptAccountProviderStart(providerRetry, () => accountProvider.start(), Date.now(), warnProviderStartFailure);
+      }
+
       // v0.7.3 defect B: ingest gate-rejected prompt registrations even mid-transaction, so
       // the ledger and UI stay current while the gate is closed; dispatch waits for settlement.
       await engine.ingestBlockedPrompts().catch(() => undefined);
+      // R2-G3-01: replay quota-stop registrations spooled during a ledger write-failure window.
+      await engine.ingestQuotaStopSpool().catch(() => undefined);
 
       const now = Date.now();
       if (!quotaStore.accounts().length || now - lastSyncedAccountsAt >= 60_000) {

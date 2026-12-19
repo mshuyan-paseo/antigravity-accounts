@@ -1,4 +1,5 @@
-import { readdir, readFile, stat, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 
@@ -42,6 +43,69 @@ export function blockedPromptSpoolDir(dataDir: string): string {
 const STALE_TMP_AGE_MS = 60 * 60_000;
 
 /**
+ * R2-G3-01: durable spool of quota-stop registrations whose ledger write failed. SAME mechanism
+ * as the gate-blocked spool (same directory, same ordered scan, same ack-after-durable-register,
+ * same stale-tmp cleanup) — only the record shape and a `qstop-` file prefix differ, so the two
+ * readers never consume each other's files. Written by the engine when `state.update` rejects
+ * (corrupt ledger / ENOSPC / Windows rename EPERM); replayed by `ingestQuotaStopSpool` once the
+ * ledger recovers. sentKeys/turn dedup in the shared registration mutator makes replay idempotent,
+ * so a crash at any point neither loses nor duplicates a registration.
+ */
+export const quotaStopSpoolRecordSchema = z.object({
+  version: z.literal(1),
+  kind: z.literal("quota-stop"),
+  agentId: z.string().min(1).max(256),
+  turnId: z.string().min(1).max(256),
+  origin: z.enum(["quota-error", "quota-notice"]),
+  nativeIds: z.array(z.string().min(1).max(256)).max(64),
+  failedEmail: z.string().email().optional(),
+  modelId: z.string().min(1).max(256).optional(),
+  timelineSeqEnd: z.number().int().nonnegative(),
+  lastUserMessageAt: z.string().optional(),
+  createdAt: z.number().int().nonnegative(),
+  at: z.number().int().nonnegative(),
+  seq: z.number().int().nonnegative(),
+});
+export type QuotaStopSpoolRecord = z.infer<typeof quotaStopSpoolRecordSchema>;
+
+export interface QuotaStopSpoolEntry {
+  /** File name inside the spool directory (identity for the ack step). */
+  file: string;
+  record: QuotaStopSpoolRecord;
+}
+
+/** File prefix separating quota-stop records from gate-blocked records in the shared directory. */
+export const QUOTA_STOP_FILE_PREFIX = "qstop-";
+
+let quotaStopSeq = 0;
+/** Per-process ordering counter within the same millisecond (mirrors the bridge's blockedSeq). */
+export function nextQuotaStopSeq(): number {
+  quotaStopSeq += 1;
+  return quotaStopSeq;
+}
+
+/**
+ * Writes one quota-stop record atomically (tmp + rename, 0o600), mirroring the bridge's
+ * persistBlockedPrompt shape. The final name is deterministic per (agentId, turnId, at, seq);
+ * a repeated write of the same record simply overwrites itself, never duplicates.
+ */
+export async function writeQuotaStopSpool(dataDir: string, record: QuotaStopSpoolRecord): Promise<void> {
+  const dir = blockedPromptSpoolDir(dataDir);
+  const identity = createHash("sha256").update(record.agentId).update("\0").update(record.turnId).digest("hex").slice(0, 16);
+  const file = `${QUOTA_STOP_FILE_PREFIX}${String(record.at).padStart(13, "0")}-${String(record.seq).padStart(6, "0")}-${identity}.json`;
+  const full = join(dir, file);
+  const tmp = `${full}.tmp`;
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  try {
+    await writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
+    await rename(tmp, full);
+  } catch (error) {
+    await unlink(tmp).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
  * Reads every valid spool record in rejection order (at, per-bridge seq, blockedId). Corrupt or
  * partial files are skipped, never thrown; orphaned `.tmp` files from a crashed bridge write
  * are cleaned once they are older than an hour.
@@ -59,6 +123,8 @@ export async function readBlockedPromptSpool(dataDir: string): Promise<readonly 
       continue;
     }
     if (!name.endsWith(".json")) continue;
+    // Quota-stop records share this directory but belong to the other reader (R2-G3-01).
+    if (name.startsWith(QUOTA_STOP_FILE_PREFIX)) continue;
     try {
       const record = blockedPromptSpoolRecordSchema.parse(JSON.parse(await readFile(full, "utf8")));
       entries.push({ file: name, record });
@@ -73,11 +139,52 @@ export async function readBlockedPromptSpool(dataDir: string): Promise<readonly 
   return entries;
 }
 
-/** Deletes spool files whose records are durably registered (or deduped) in state.json. */
-export async function ackBlockedPromptSpool(dataDir: string, files: readonly string[]): Promise<void> {
+/**
+ * Reads every valid quota-stop spool record in registration order (at, seq, agentId, turnId).
+ * Same scan/cleanup semantics as readBlockedPromptSpool; only `qstop-` files are considered.
+ */
+export async function readQuotaStopSpool(dataDir: string): Promise<readonly QuotaStopSpoolEntry[]> {
   const dir = blockedPromptSpoolDir(dataDir);
+  const names = await readdir(dir).catch(() => [] as string[]);
+  const entries: QuotaStopSpoolEntry[] = [];
+  const now = Date.now();
+  for (const name of names) {
+    const full = join(dir, name);
+    if (name.endsWith(".tmp")) {
+      const info = await stat(full).catch(() => null);
+      if (info && now - info.mtimeMs > STALE_TMP_AGE_MS) await unlink(full).catch(() => undefined);
+      continue;
+    }
+    if (!name.endsWith(".json") || !name.startsWith(QUOTA_STOP_FILE_PREFIX)) continue;
+    try {
+      const record = quotaStopSpoolRecordSchema.parse(JSON.parse(await readFile(full, "utf8")));
+      entries.push({ file: name, record });
+    } catch {
+      // Unparseable record: leave the file for manual inspection; ingestion must not crash.
+    }
+  }
+  entries.sort((a, b) =>
+    a.record.at - b.record.at ||
+    a.record.seq - b.record.seq ||
+    a.record.agentId.localeCompare(b.record.agentId) ||
+    a.record.turnId.localeCompare(b.record.turnId));
+  return entries;
+}
+
+/** Shared ack guard: only plain .json file names inside the spool directory are ever deleted. */
+async function ackSpoolFiles(dir: string, files: readonly string[]): Promise<void> {
   for (const file of files) {
     if (!file.endsWith(".json") || file.includes("/") || file.includes("\\") || file.includes("..")) continue;
     await unlink(join(dir, file)).catch(() => undefined);
   }
+}
+
+/** Deletes spool files whose records are durably registered (or deduped) in state.json. */
+export async function ackBlockedPromptSpool(dataDir: string, files: readonly string[]): Promise<void> {
+  await ackSpoolFiles(blockedPromptSpoolDir(dataDir), files);
+}
+
+/** Deletes quota-stop spool files whose registrations are durably registered (or deduped). */
+export async function ackQuotaStopSpool(dataDir: string, files: readonly string[]): Promise<void> {
+  await ackSpoolFiles(blockedPromptSpoolDir(dataDir), files);
 }

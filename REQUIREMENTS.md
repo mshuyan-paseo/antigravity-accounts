@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-20`
+- 最后更新：`2026-12-20`（派单 65-C：REQ-05 修订 + 新增 REQ-08）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -61,15 +61,19 @@
 ### REQ-05：初始化失败区分永久与瞬时并有界重试
 - 状态：`active`
 - 来源：用户原始指令（2026-12-20 `dispatch-51c-agy-rws-fix.md` §一.3 G3-04；依据 `r1-audit-G3.md` G3-04）。
-- 原始需求：不支持的平台（非 Windows/Linux）为永久 hostProblem，停止 30s tick 空转重排；瞬时初始化失败由 tick 按有界退避（5s→60s 封顶）重试恢复，重试不重复启动已成功的 broker/provider 监听。
+- 原始需求：不支持的平台（非 Windows/Linux）为永久 hostProblem，停止 30s tick 空转重排；瞬时初始化失败由 tick 按有界退避（5s→60s 封顶）重试恢复，重试不重复启动已成功的 broker/provider 监听。辅助只读端点（account-provider）启动失败同样属于可重试的瞬时失败：保持「不降级 launch 管理」语义（不设 hostProblem、不阻断接管），但由独立阶段标志与下次重试时间按同一有界退避自动补启动，不得吞错后永不重试（2026-12-20 派单 65-C 修订，依据 `r2-audit-G3.md` R2-G3-02）。
 - 验收场景与真实宿主契约：
   1. 永久 hostProblem 时 tick finally 不再重排、wakeTick 不再唤醒；瞬时失败按 nextInitRetryAt 门控重试，成功后清 hostProblem 并重跑慢阶段。
   2. broker/provider start() 重复调用会抛错，故阶段标志跳过已成功步骤，重试只补失败部分。
+  3. provider 单独启动失败时：runLaunchInit 不抛出、不设 hostProblem，launch 管理照常继续；失败按有界退避（首次失败 10s、60s 封顶、单调不降）排定下次重试，tick 到期自动补启动；成功后清重试态且绝不重复调用 start()；每次失败仅一条脱敏限长警告。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/launch-init-retry.test.ts` :: `G3-04: launch-init retry backoff is bounded, monotonic and caps at 60s`
   - `tests/launch-init-retry.test.ts` :: `G3-04 wiring: the tick stops re-arming for a permanent hostProblem`
   - `tests/launch-init-retry.test.ts` :: `G3-04 wiring: a transient hostProblem is retried with bounded backoff from the tick`
+  - `tests/provider-start-retry.test.ts` :: `R2-G3-02: a provider start failure never throws and schedules bounded monotonic backoff capped at 60s`
+  - `tests/provider-start-retry.test.ts` :: `R2-G3-02: success after failures sets the stage flag, resets the retry state, and never double-starts`
+  - `tests/provider-start-retry.test.ts` :: `R2-G3-02 wiring: the tick retries a failed provider start on the independent deadline`
 
 ### REQ-06：Windows 令牌发现文件 ACL 收紧不暴露给宽 principal
 - 状态：`active`
@@ -97,6 +101,20 @@
   - `tests/client-status-subscription.test.mjs` :: `closed 按 2s/5s/10s 有界退避递增 reconnectSeq，上限耗尽后停表`
   - `tests/client-status-subscription.test.mjs` :: `恢复 live 清零退避计数：再次断线从 2s 重新开始`
 
+### REQ-08：额度中断登记写盘失败持久兜底并恰好一次重放
+- 状态：`active`
+- 来源：用户原始指令（2026-12-20 `paseo-island/dispatch-65-goal-r2-fix.md` 65-C；依据 `artifacts/goal-zero/r2-audit-G3.md` R2-G3-01）。
+- 原始需求：额度错误/限额提示回合的 quota-stop 登记遭遇 state.json 写盘失败（损坏/磁盘满/Windows 文件锁 EPERM）时不得丢失：登记进入与闸门拒绝消息同型复用的持久 spool（同一目录、同一原子写与「登记成功后才删文件」语义），账本恢复后自动重放恰好一次，切号后的自动续接不因瞬时写盘失败而缺席；任何日志不出现明文邮箱或凭据。
+- 验收场景与真实宿主契约：
+  1. 真实 StateStore 失败路径（损坏账本致 update 拒绝）下 recordQuotaStop 不丢失登记：spool 文件落盘，账本修复后启动/tick 摄取重放为 confirmed/pending 的 pendingResumes 条目并删除文件；重复摄取不重复登记。
+  2. 重放仍失败时保留文件待下一轮；sentKeys 已结算的回合重放被判重且文件照常删除；quota-notice 保持未确认形状、同回合后续 quota-error 原位升级；与闸门 spool 同目录共存互不消费；损坏 spool 文件跳过不抛错；插件重启后文件仍可完整读回。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/quota-stop-spool.test.ts` :: `R2-G3-01: a ledger write failure spools the quota-stop registration instead of losing it`
+  - `tests/quota-stop-spool.test.ts` :: `R2-G3-01: after the ledger recovers the spooled registration replays exactly once and the file is acked`
+  - `tests/quota-stop-spool.test.ts` :: `R2-G3-01: a replay that still fails keeps the spool file for the next round (crash-safe, no loss)`
+  - `tests/quota-stop-spool.test.ts` :: `R2-G3-01: quota-stop and gate-blocked spool records coexist in one dir without cross-ingestion`
+
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
@@ -107,3 +125,4 @@
 ## 需求变更记录
 
 - `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-01 unhandledRejection 全量根除）、REQ-05（G3-04 hostProblem 永久/瞬时区分）、REQ-06（G3-05 Windows 令牌文件 ACL 收紧）；REQ-03 增补 G3-02 并发串行化验收与测试绑定；REQ-01/02/07 为历史需求忠实还原（待用户核对）。对应提交：dispatch 51-C dev 修复（G3-01/02/04/05/06 + G3-06 测试非 ASCII tmpdir 健壮性）。
+- `2026-12-20`（派单 65-C）：新增 REQ-08（R2-G3-01 quota-stop 登记持久 spool 与恰好一次重放，与闸门 spool 同型复用）；修订 REQ-05 原始需求与验收场景 3（R2-G3-02 辅助端点启动失败纳入独立有界重试，保持不降级 launch 管理语义），绑定 tests/provider-start-retry.test.ts 与 tests/quota-stop-spool.test.ts。对应提交：dispatch 65-C dev 修复（R2-G3-01/02）。

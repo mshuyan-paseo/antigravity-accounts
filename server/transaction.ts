@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight, isSessionBusy, timelineHasMessageId, timelineTurnConsumed, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
 import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota, type WindowReading } from "./quota-store.ts";
 import type { BridgeSnapshot, RuntimeAuthEvidence } from "./runtime-broker.ts";
-import { gateBlockedTurnId, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord } from "./blocked-prompts.ts";
-import { deterministicResumeMessageId, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, type PendingResume, type StateStore, type SwitchTransaction } from "./state.ts";
+import { gateBlockedTurnId, nextQuotaStopSeq, writeQuotaStopSpool, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord, type QuotaStopSpoolEntry, type QuotaStopSpoolRecord } from "./blocked-prompts.ts";
+import { deterministicResumeMessageId, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, type PendingResume, type PluginState, type StateStore, type SwitchTransaction } from "./state.ts";
 import { WinCredError } from "./wincred.ts";
 import { maskEmails } from "./error-log.ts";
 
@@ -125,6 +126,16 @@ export interface TransactionDeps {
     read: () => Promise<readonly BlockedPromptSpoolEntry[]>;
     ack: (files: readonly string[]) => Promise<void>;
   };
+  /**
+   * R2-G3-01: durable spool of quota-stop registrations whose ledger write failed. Same mechanism
+   * as blockedPromptSpool (same directory, ack only after a durable state update). Optional so
+   * pure engine tests keep the historical reject behavior; production always wires it.
+   */
+  quotaStopSpool?: {
+    read: () => Promise<readonly QuotaStopSpoolEntry[]>;
+    ack: (files: readonly string[]) => Promise<void>;
+    write?: (record: QuotaStopSpoolRecord) => Promise<void>;
+  };
   onChanged?: () => void;
 }
 
@@ -193,6 +204,9 @@ export class SwitchEngine {
     // v0.7.3 defect B: register any gate-rejected prompts spooled before this plugin instance
     // started (survives plugin restarts and bridge deaths); dispatch waits for settlement.
     await this.ingestBlockedPrompts().catch(() => undefined);
+    // R2-G3-01: replay quota-stop registrations spooled before this instance started (a ledger
+    // write-failure window may have outlived the previous instance).
+    await this.ingestQuotaStopSpool().catch(() => undefined);
     const tx = this.transaction;
     if (!tx) {
       this.#deps.setGate(false);
@@ -871,19 +885,20 @@ export class SwitchEngine {
     timelineSeqEnd: number;
     lastUserMessageAt?: string;
   }): Promise<void> {
-    const dedup = resumeDedupKey(input.agentId, input.turnId);
     const createdAt = this.#now();
-    await this.#deps.state.update((draft) => {
-      if (draft.sentKeys.includes(dedup)) return;
-      const existing = draft.pendingResumes.find((r) => r.agentId === input.agentId && r.turnId === input.turnId);
-      if (existing) {
-        if (input.origin === "quota-error" && existing.origin !== "quota-error") {
-          existing.origin = "quota-error";
-          existing.confirmed = true;
-        }
-        return;
-      }
-      draft.pendingResumes.push({
+    try {
+      await this.#deps.state.update((draft) => this.#applyQuotaStop(draft, input, createdAt));
+    } catch (error) {
+      // R2-G3-01: a ledger write failure (corrupt ledger / ENOSPC / Windows rename EPERM) must not
+      // lose the registration — spool it durably with the SAME mechanism as gate-blocked prompts
+      // and let ingestQuotaStopSpool replay it once the ledger recovers. Without a spool wired
+      // (standalone/test use) the historical reject behavior is preserved.
+      const spool = this.#deps.quotaStopSpool;
+      if (!spool) throw error;
+      const write = spool.write ?? ((record: QuotaStopSpoolRecord) => writeQuotaStopSpool(dirname(this.#deps.state.filePath), record));
+      const record: QuotaStopSpoolRecord = {
+        version: 1,
+        kind: "quota-stop",
         agentId: input.agentId,
         turnId: input.turnId,
         origin: input.origin,
@@ -893,12 +908,94 @@ export class SwitchEngine {
         timelineSeqEnd: input.timelineSeqEnd,
         ...(input.lastUserMessageAt ? { lastUserMessageAt: input.lastUserMessageAt } : {}),
         createdAt,
-        confirmed: input.origin === "quota-error",
-        dispatchState: "pending",
-        messageId: deterministicResumeMessageId(input.agentId, input.turnId),
-      });
-    });
+        at: this.#now(),
+        seq: nextQuotaStopSeq(),
+      };
+      try {
+        await write(record);
+      } catch (spoolError) {
+        console.error("[antigravity-accounts] quota-stop spool persist failed: " + safeJobErrorMessage(spoolError));
+        throw error;
+      }
+      console.warn("[antigravity-accounts] quota-stop spooled (ledger write failed) " + JSON.stringify({
+        agentId: input.agentId, turnId: input.turnId, origin: input.origin,
+      }));
+      return;
+    }
     this.#deps.onChanged?.();
+  }
+
+  /**
+   * Single registration mutator shared by the live path and the spool replay: sentKeys/turn dedup
+   * and the quota-notice → quota-error upgrade make every replay idempotent (R2-G3-01).
+   */
+  #applyQuotaStop(
+    draft: PluginState,
+    input: {
+      agentId: string;
+      turnId: string;
+      origin: "quota-error" | "quota-notice";
+      nativeIds: readonly string[];
+      failedEmail?: string;
+      modelId?: string;
+      timelineSeqEnd: number;
+      lastUserMessageAt?: string;
+    },
+    createdAt: number,
+  ): void {
+    const dedup = resumeDedupKey(input.agentId, input.turnId);
+    if (draft.sentKeys.includes(dedup)) return;
+    const existing = draft.pendingResumes.find((r) => r.agentId === input.agentId && r.turnId === input.turnId);
+    if (existing) {
+      if (input.origin === "quota-error" && existing.origin !== "quota-error") {
+        existing.origin = "quota-error";
+        existing.confirmed = true;
+      }
+      return;
+    }
+    draft.pendingResumes.push({
+      agentId: input.agentId,
+      turnId: input.turnId,
+      origin: input.origin,
+      nativeIds: [...new Set(input.nativeIds)],
+      ...(input.failedEmail ? { failedEmail: input.failedEmail } : {}),
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+      timelineSeqEnd: input.timelineSeqEnd,
+      ...(input.lastUserMessageAt ? { lastUserMessageAt: input.lastUserMessageAt } : {}),
+      createdAt,
+      confirmed: input.origin === "quota-error",
+      dispatchState: "pending",
+      messageId: deterministicResumeMessageId(input.agentId, input.turnId),
+    });
+  }
+
+  /**
+   * R2-G3-01: replay quota-stop registrations spooled during a ledger write-failure window.
+   * Mirrors ingestBlockedPrompts: files are acked only after the state update succeeds (or the
+   * record dedups against sentKeys/an existing entry); a still-failing ledger keeps the file for
+   * the next round. Runs at startup and on every tick, so recovery never waits for a manual action.
+   */
+  async ingestQuotaStopSpool(): Promise<void> {
+    const spool = this.#deps.quotaStopSpool;
+    if (!spool || this.#disposed) return;
+    let entries: readonly QuotaStopSpoolEntry[];
+    try {
+      entries = await spool.read();
+    } catch {
+      return;
+    }
+    if (!entries.length) return;
+    const acked: string[] = [];
+    for (const { file, record } of entries) {
+      try {
+        await this.#deps.state.update((draft) => this.#applyQuotaStop(draft, record, record.createdAt));
+        acked.push(file);
+      } catch {
+        // Ledger still failing: keep the file; the next round re-ingests it (dedup-safe).
+      }
+    }
+    if (acked.length) await spool.ack(acked).catch(() => undefined);
+    if (acked.length) this.#deps.onChanged?.();
   }
 
   /**

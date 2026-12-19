@@ -1,5 +1,28 @@
 # 更新日志
 
+## Unreleased
+
+### R2 复查根治：quota-stop 登记持久 spool + 辅助端点启动有界重试（派单 65-C，R2-G3-01 / R2-G3-02）
+
+- **R2-G3-01（quota-stop 登记写盘失败不再丢失）**：选举/额度错误回合的 quota-stop 登记（宿主 `agent.turn.after` 钩子与桥接 `quota-stop` 事件两条路径）在 state.json 写盘失败（损坏/磁盘满/Windows rename EPERM）时，进入与闸门消息**同型复用**的持久 spool（`server/blocked-prompts.ts` 同一 `blocked-prompts` 目录、同一 tmp+rename 原子写、同一「登记成功后才 ack」语义，仅记录形状与 `qstop-` 文件前缀不同，两类读取器互不消费对方文件）；账本恢复后由 `ingestQuotaStopSpool` 在启动与每次 tick 自动重放，sentKeys/回合判重与 notice→error 升级共用同一登记 mutator，重放恰好一次、崩溃任何点不丢不重。未接 spool 的独立/测试用法保留历史拒绝行为。新增 `tests/quota-stop-spool.test.ts`（真实 StateStore 失败路径 + 真实文件 spool，9 例）。
+- **R2-G3-02（辅助端点启动失败纳入有界重试）**：`accountProvider.start()` 失败不再吞错后永不重试——独立阶段标志 + 下次重试时间（`ProviderStartRetryState`），tick 按与 launch-init 相同的有界退避权威（`launchInitRetryDelayMs`，10s 起、60s 封顶）自动补启动；保持「辅助端点失败不降级 launch 管理」语义（绝不设 hostProblem、绝不抛出），成功后清重试态且阶段标志保证不重复 start()。新增 `tests/provider-start-retry.test.ts`（行为级 7 例，含接线结构断言）。
+- **文档同步**：OVERVIEW 增补两段现时态行为说明；REQUIREMENTS 新增 REQ-08（quota-stop 持久登记）、修订 REQ-05 验收口径（provider 启动失败属瞬时可重试）并绑定新测试。
+- 既有测试与门禁全部保留，未削弱；`runtime/` 未改动（桥接 spool 写入形状未变，仅服务端新增同目录读取/写入）。
+
+## v0.7.16（2026-12-20）
+
+### R1 复查根治：unhandledRejection 全量根除 + 续跑串行化 + hostProblem 分级重试 + Windows 令牌 ACL 收紧（派单 51-C/53，R1 G3-01/02/04/05/06）
+
+- **G3-01（必修）**：选举审计与切号事务的 state 写盘失败不再经 `void runTick()`/`void #startJob()` 逃逸为 unhandledRejection 崩溃插件 worker——全部 fire-and-forget 入口带脱敏 catch（maskEmails+300 字限长漏斗）；审计写盘 try/catch 降级为一条脱敏 warn 并保留内存决策；`#startJob` 统一兜底落 recovery，recovery 写盘再失败保留内存恢复态（`#recoveryOverride`）；`onQuotaStop` 静默吞错改脱敏 warn。
+- **G3-02**：`processResumes` 入口 if→while 循环复查，多等待者同轮恢复严格单 run 串行，补并发等待者回归（慢 recheck 替身、恰好一次派发）。
+- **G3-04**：hostProblem 区分永久（不支持平台，停 tick 空转与 wakeTick）与瞬时（初始化失败，tick 按 5s→60s 有界退避重试）；阶段标志保证 broker/provider 不重复启动，重试只补失败部分。
+- **G3-05**：Windows 令牌发现文件（account-provider.json/runtime-endpoint.json）写后尽力经系统 icacls 先授予当前用户完全控制再移除继承（显式参数数组、无 shell 拼接），失败仅一条脱敏 warn 回退继承 ACL；OVERVIEW 增补 PASEO_HOME 须用户私有目录约束。
+- **G3-06**：bridge-launch .cmd shim 测试非 ASCII tmpdir 优先 ASCII 回退（SystemRoot\Temp），无回退时显式 skip 注明原因。
+- **门禁同步（派单 53）**：新增 `scripts/check-requirements.mjs` 需求门禁并接入 release；check-host-compile 采用精确 ASAR pickle 读取；共享 `server/local-daemon-connection.ts` 同步脱敏限长日志（redactAndCapLog）。
+- **需求档案**：首次建立 REQUIREMENTS.md（7 条 REQ，requirements-spec 规范）。
+- **门禁（公司-pc Windows，宿主 0.22.0）**：typecheck 零错误；主套件 533 tests/531 pass/0 fail/2 平台跳过 + ui-structure 16/16；build:check/managed-install/check-requirements/client-register web+ios 全 PASS（派单 64-G3 复核实测）。
+- **版本理由**：纯缺陷修复与健壮性加固，无新增用户可感知功能，升 patch；`requirements.paseo` 保持 `>=0.21.5`。
+
 ## v0.7.15（2026-12-19）
 
 ### Paseo 0.22.0 适配 + agy 1.6.x 额度文案识别 + zod-aot 托管安装修复（R13，派单 34/36）
