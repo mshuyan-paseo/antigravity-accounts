@@ -1,5 +1,21 @@
 # 更新日志
 
+## v0.7.15（2026-12-19）
+
+### Paseo 0.22.0 适配 + agy 1.6.x 额度文案识别 + zod-aot 托管安装修复（R13，派单 34/36）
+
+- **SDK 0.22.0 对齐**：`@getpaseo/plugin`（devDep）与 `@getpaseo/client`（dep）0.21.6→0.22.0。`server/paseo-client.ts` 唯一拨号边界由被上游删除的逐尝试 `localCredential`（async 函数）迁移到 0.22.0 的静态 `legacyLocalCredential`（字符串）：按初始 track 一次性决定——owner IPC 预准入保持无 token，TCP-only（0.21.6 混合窗口）读一次文件 token；逐尝试 endpoint 重解析（Windows 重启换随机管）不变。hello `auth.kind="localCredential"` 线上格式与 0.21.x 一致，IPC 场景 A/B/C/C2/D 断言不变，新增 C3 覆盖 TCP-only 带 token、C 改为 0.22.0 tokenless 回退契约。
+- **agy 1.6.x 额度/credits 文案识别**（`runtime/agy-bridge.mjs`，文案取自公司-pc 已安装 agy **1.6.1** 二进制，`agy --version`=1.6.1，非猜测）：
+  - NOTICE_RE / isQuotaError 新增**带范围名的软额度变体** `You've reached your %s quota limit. Resets %s.`（二进制 @102094462/@102482983，%s=模型/范围名，有界通配容纳）与 **credits 硬停** `Your AI credits balance is too low to continue.`（@102512250，changelog 1.2.15 证实为回合级即时消息）、`Your organization is out of prepaid AI credits…`（@103263493）。末行/前置空行/代码围栏/end_turn 守卫原样保留。
+  - 生成重试耗尽两行特征、OAuth 成功行、`Silent sign-in failed` 鉴权证据经核实 **1.6.1 未变**，自动续跑与切号匹配无需改文案（补回归说明）。
+  - TUI 恢复菜单标签（`Quota limit reached`/`Out of AI credits`/`Upgrade to keep going`）经二进制上下文证明为**交互专用、不到达 ACP 路径**，刻意不加入匹配以免误报（修正 32B §6 的担忧）。
+- **zod-aot 运行时依赖（托管安装修复，舰队统一决策）**：0.22.0 `@getpaseo/protocol` 的 `ws-outbound.aot.d.ts` 新增 `import type … from "zod-aot"`，而 zod-aot 仅是上游 devDep；manifest build 为 `npm ci --omit=dev`，托管安装不装 devDep → 宿主编译器类型扫描硬失败。按主控决策把 **zod-aot 移入 `dependencies` 精确 pin 公共源 `0.21.9`**（导出 CompiledSchema、无 install 脚本、registry 全主机可达；不用 GitHub tarball、不放 devDep）。zod-aot 为纯类型依赖，**不进 bundle**（托管模拟实测 0 处运行时 import/require，仅 2 处注释）。
+- **托管安装门禁同步**：`scripts/check-host-compile.mjs` 经 sync-gates 同步舰队模板，新增 `--managed-install`（复制插件树→`npm ci --omit=dev`→真实宿主编译器编译该树），捕获 dev 树掩盖的 dev-only 类型依赖。
+- **0.22.0 内置子代理化交互核实（无需改动）**：antigravity provider subagent（subsession）以父 agent children 存储、走 `provider_subagent` 事件，**不触发 `agent.turn.after`**（仅父 agent 发射）；bridge/quota-stop/settleTurnOutcome 均作用于父 agent。真机 subsession 回归仍建议。
+- **测试**：`tests/bridge-reload.test.ts` 加 1.6.x 范围/credits notice 与错误帧正例 + 围栏/尾随文本守卫；`tests/auto-continue.test.ts` G2 加范围 notice/credits 额度优先用例；`tests/paseo-client-ipc.test.ts` 场景 C/C3 与 forward-contract 更新。既有测试与门禁全部保留，未削弱。
+- **门禁（公司-pc Windows，宿主 0.22.0）**：`typecheck` 零错误；`npm test` 主套件 515 通过/0 失败/2 平台跳过 + ui-structure 16/16；`build:check` check-host-compile PASS host=0.22.0 installedSdk=0.22.0；`paseo-upgrade-check --repos antigravity-accounts` RESULT: PASS（含 managed-install PASS）；`release-selftest` 全过。
+- **版本理由**：本版为 agy 1.6.x 与 Paseo 0.22.0 的**兼容适配**（额度文案识别、SDK 静态凭据迁移、zod-aot 托管安装修复），无新增用户可感知功能；`requirements.paseo` 保持 `>=0.21.5`、未用 0.22.0-only 宿主 API、向后兼容 0.21.5+，**未提高最低宿主版本** → 升 **patch**。`server/runtime-assets.generated.ts` 经 `npm run generate:runtime` 同步再生成。
+
 ## v0.7.14（2026-12-19）
 
 ### 共享本机守护进程连接模块 + account-provider 审计日志分级（R10 第一组修复，派单 27A/29A）
