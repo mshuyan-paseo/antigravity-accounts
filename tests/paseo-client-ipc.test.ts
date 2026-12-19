@@ -1,7 +1,7 @@
 // v0.7.9 (#13415): REAL OS-level local IPC integration tests (IPC-CONTRACT section 3).
 // No fake WebSocket: node:http + the `ws` WebSocketServer listen on a REAL Windows named
 // pipe (win32) or a REAL Unix domain socket file (linux), and the plugin's actual
-// PaseoLocalClient dials through @getpaseo/client 0.21.4 (createLeanHostClient +
+// PaseoLocalClient dials through @getpaseo/client 0.22.0 (createLeanHostClient +
 // createHostTransportFactory). The fake daemon answers hello with a minimal server_info
 // status so the real SDK handshake completes.
 //
@@ -9,7 +9,9 @@
 //   A  — new-daemon owner IPC: no localCredential in hello even when the file exists;
 //   B  — no ownerEndpoint + no local-credential: TCP loopback connects, never throws ENOENT;
 //   C  — stale ownerEndpoint (nothing listens) + live loopback listen: automatic one-shot
-//        fallback, and the fallback hello carries the file token;
+//        fallback; 0.22.0 static legacyLocalCredential is decided from the initial owner-IPC
+//        track, so the fallback hello is tokenless (no-password 0.22.0 TCP admits unprotected);
+//   C3 — TCP-only daemon (no ownerEndpoint, 0.21.6 mixed window): hello carries the file token;
 //   C2 — daemon restart publishes a NEW random pipe: the SDK reconnect re-reads paseo.pid
 //        and dials the new endpoint (never loops on the dead pipe name);
 //   D  — forward safety: remote IPs / remote UNC / traversal / non-local forms are rejected.
@@ -192,7 +194,7 @@ test("scenario B: no ownerEndpoint and no local-credential connects over loopbac
   assert.equal(daemon.hellos[0]!.auth, undefined, "credential-less hello omits auth entirely");
 });
 
-test("scenario C: stale ownerEndpoint falls back once to the live loopback listen (with file token)", { timeout: 30_000 }, async (t) => {
+test("scenario C: stale ownerEndpoint falls back once to the live loopback listen (0.22.0: tokenless)", { timeout: 30_000 }, async (t) => {
   const home = await makeHome(t);
   const tcp = await startDaemon(t, "tcp");
   const stale = process.platform === "win32"
@@ -203,6 +205,8 @@ test("scenario C: stale ownerEndpoint falls back once to the live loopback liste
     JSON.stringify({ ownerEndpoint: stale, listen: tcp.address }),
     "utf8",
   );
+  // A residual local-credential file may exist, but the initial track is owner IPC, so the
+  // static legacyLocalCredential is omitted (owner IPC must never carry a file token).
   await writeFile(join(home, "local-credential"), "FAKE_FALLBACK_TOKEN_MARKER", "utf8");
   const client = makeClient(home);
   t.after(async () => {
@@ -211,10 +215,31 @@ test("scenario C: stale ownerEndpoint falls back once to the live loopback liste
 
   await client.connect();
   assert.ok(tcp.hellos.length >= 1, "the loopback fallback daemon must receive the hello");
+  // 0.22.0 contract: legacyLocalCredential is a STATIC string decided once from the initial
+  // (owner-IPC) track, so the one-shot TCP fallback is tokenless. A no-password 0.22.0 TCP
+  // listener admits `unprotected` and the daemon no longer writes local-credential, so no token
+  // is required. The 0.21.6 TCP-only token path is covered by scenario C3.
+  assert.equal(tcp.hellos[0]!.auth, undefined, "owner-IPC-first fallback stays tokenless under 0.22.0");
+});
+
+test("scenario C3: TCP-only daemon (no ownerEndpoint) authenticates with the safely-read file token", { timeout: 30_000 }, async (t) => {
+  // 0.21.6 mixed-version window: the daemon publishes no ownerEndpoint, so the initial track is
+  // TCP and the static legacyLocalCredential is read once from local-credential and sent in hello.
+  const home = await makeHome(t);
+  const tcp = await startDaemon(t, "tcp");
+  await writeFile(join(home, "paseo.pid"), JSON.stringify({ listen: tcp.address }), "utf8");
+  await writeFile(join(home, "local-credential"), "FAKE_TCP_TOKEN_MARKER", "utf8");
+  const client = makeClient(home);
+  t.after(async () => {
+    await client.dispose();
+  });
+
+  await client.connect();
+  assert.ok(tcp.hellos.length >= 1, "the TCP-only daemon must receive the hello");
   assert.deepEqual(tcp.hellos[0]!.auth, {
     kind: "localCredential",
-    token: "FAKE_FALLBACK_TOKEN_MARKER",
-  }, "the TCP fallback track authenticates with the safely-read file token");
+    token: "FAKE_TCP_TOKEN_MARKER",
+  }, "a TCP-only dial authenticates with the safely-read file token");
 });
 
 test("scenario C2: daemon restart with a NEW random pipe — reconnect re-reads paseo.pid", { timeout: 30_000 }, async (t) => {
@@ -371,7 +396,7 @@ test("forward contract: local-credential has exactly one guarded read and owner 
   assert.match(fnBody, /try \{/, "the read must be wrapped in try/catch");
   assert.match(fnBody, /catch \{/, "the read must be wrapped in try/catch");
   assert.match(fnBody, /return undefined;/, "failure/ENOENT must resolve undefined, never throw");
-  assert.match(code, /if \(resolved\.isOwnerIpc\) return undefined;/, "owner IPC must skip the credential");
+  assert.match(code, /initial\.isOwnerIpc\s*\?\s*undefined\s*:\s*await readLocalCredentialSafe/, "owner IPC must skip the credential (static legacyLocalCredential)");
   // The upstream-removed HostTransportOptions.localCredential entry must never be used.
   assert.equal(/HostTransportOptions/.test(code), false);
   // Every attempt re-resolves the endpoint (Windows random pipe restart contract).
