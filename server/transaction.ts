@@ -28,6 +28,14 @@ const MAX_PARTIAL_RECOVERY_ROUNDS = 2;
 const PID_EXIT_POLL_ATTEMPTS = 25;
 const PID_EXIT_POLL_INTERVAL_MS = 150;
 
+// R37 (dispatch 107-C): synthetic goal-engine continuation/relay messageId prefixes owned by
+// session-workbench (its shared/goal/contracts.ts GOAL_MESSAGE_PREFIX + sendGoal action segment).
+// A gate-rejected message carrying one of these is the goal engine's own automatic continuation,
+// never user content: registering it for blind verbatim redelivery after the switch would race
+// the switch plugin's own resume and duplicate the continuation. Human messages and the
+// goal-set/goal-update/goal-pause/goal-exit/goal-complete-exit notifications stay registered.
+const SYNTHETIC_GOAL_RESUME_PREFIXES = ["session-workbench:goal-continue:", "session-workbench:goal-relay:"];
+
 const sameEmail = (a: string | null | undefined, b: string | null | undefined) =>
   Boolean(a && b && a.toLowerCase() === b.toLowerCase());
 
@@ -177,6 +185,24 @@ export class SwitchEngine {
 
   get inFlight(): boolean {
     return this.#job !== null;
+  }
+
+  /** R37: a serialized processResumes round is in flight (guard file `resuming` authority). */
+  get isResuming(): boolean {
+    return this.#resumePromise !== null;
+  }
+
+  /**
+   * R37: sessions whose confirmed, deliverable resume the switch plugin still owns — switch
+   * interrupts, quota-error, confirmed quota-notice and deliverable gate-blocked entries.
+   * Unconfirmed notices and needs-user-check entries never constrain the goal engine.
+   */
+  get pendingResumeAgentIds(): string[] {
+    return [...new Set(
+      this.#deps.state.current.pendingResumes
+        .filter((r) => r.confirmed && r.dispatchState !== "needs-user-check")
+        .map((r) => r.agentId),
+    )].sort();
   }
 
   get transaction(): SwitchTransaction | null {
@@ -831,6 +857,9 @@ export class SwitchEngine {
         }
       });
     this.#job = job;
+    // R37: job start is a guard-relevant transition (inFlight flips true) even before the first
+    // phase save; refresh observers immediately.
+    this.#deps.onChanged?.();
     return job;
   }
 
@@ -1062,6 +1091,19 @@ export class SwitchEngine {
       }
     }
 
+    // R37 (dispatch 107-C) defense in depth: a gate-rejected synthetic goal continuation/relay
+    // (session-workbench's own automatic resume message) must NEVER enter the redelivery queue —
+    // after the switch the goal engine re-evaluates the authoritative snapshot and resumes on
+    // demand, so blind verbatim redelivery would duplicate or race the switch plugin's resume.
+    // Ack the spool file (fully consumed) and log one sanitized line (ids only, no text/email).
+    if (originalMessageId && SYNTHETIC_GOAL_RESUME_PREFIXES.some((prefix) => originalMessageId.startsWith(prefix))) {
+      console.warn("[antigravity-accounts] gate-blocked skipped synthetic goal continuation " + JSON.stringify({
+        agentId: record.agentId, blockedId: record.blockedId,
+      }));
+      this.#deps.onChanged?.();
+      return true;
+    }
+
     // Two spool records describing the SAME rejected message (e.g. the host retried one send
     // while gated) are deduped by authoritative timeline identity inside the atomic state
     // update below, never by guesswork.
@@ -1147,6 +1189,8 @@ export class SwitchEngine {
           const item = draft.pendingResumes.find((r) => r.agentId === notice.agentId && r.turnId === notice.turnId);
           if (item) item.confirmed = true;
         });
+        // R37: a freshly confirmed notice joins pendingResumeAgentIds — refresh the guard file.
+        this.#deps.onChanged?.();
       } else {
         // A fresh healthy reading observed after the notice disproves it.
         await this.#removePending(notice.agentId, notice.turnId, true);
@@ -1223,8 +1267,12 @@ export class SwitchEngine {
       }
     })().finally(() => {
       if (this.#resumePromise === run) this.#resumePromise = null;
+      // R37: resume round settled — isResuming flips false, refresh the guard file.
+      this.#deps.onChanged?.();
     });
     this.#resumePromise = run;
+    // R37: resume round started — isResuming flips true, refresh the guard file.
+    this.#deps.onChanged?.();
     await run;
   }
 

@@ -1,5 +1,14 @@
 # 更新日志
 
+## Unreleased
+
+### 派单 107-C（R37）：切号期间禁止目标续跑打扰切号与落定后按需续跑（仅推 dev 不发版）
+
+- **跨插件切号守卫（权威侧）**：新增 `server/switch-guard.ts`——`SwitchGuardFile` 契约（version 1，仅相位/闸门/放行名单/待续跑名单等协调状态，零邮箱零令牌零凭据）、`deriveSwitchGuardState` 纯函数（真实切号事务/关闸/在飞 job/续跑轮/已确认待续跑才约束；选举 wait 全耗尽与未确认 quota-notice 闲置不卡死目标模式）、`SwitchGuardWriter`（tmp+renameAtomic 原子写 0o600、序列化队列保序、相同内容心跳节流 30s、状态变更立即落盘、写盘失败降级脱敏 warn 绝不崩主流程、dispose 写回 idle 释放态防重载锁死下游）。
+- **状态机接线**：`server/transaction.ts` 新增 `isResuming`/`pendingResumeAgentIds` getter（confirmed 且非 needs-user-check，去重排序）；#startJob 与 processResumes 起落、reconcileQuotaNotices 确认补 onChanged 刷新；`server/runtime-broker.ts` 新增 `allowedAgentIds()` 只读面；`index.server.ts` 在 setGate（含放行名单变化）、每次账本/事务变更与 runTick 心跳原子刷新守卫文件，cleanup 纳入 dispose。
+- **纵深防御（合成续跑过滤）**：`#recordBlockedPrompt` 经时间线权威 originalMessageId 识别 `session-workbench:goal-continue:` / `session-workbench:goal-relay:` 合成消息——跳过登记、ack spool、记一条仅含 agentId/blockedId 的脱敏日志，杜绝切号完成后被盲目原样补发；人工消息与 goal-set/goal-update/goal-pause/goal-exit/goal-complete-exit 通知完整保留照常补发；时间线无法认定来源时保守照常登记。
+- **门禁**：新增 `tests/r37-switch-guard.test.ts`（10 条：原子写契约/序列化节流/失败降级/dispose 释放/相位判定表/getter 口径/全切号相位采样/recovery 放行/合成过滤与保留/真实 spool 端到端），先红后绿（模块缺失红 + 旧代码盲目登记合成续跑行为红探针，证据 `artifacts/wave5/r37-switch-goal/red-baseline.txt`，不入 Git）；REQ-10 新增并绑定，R34（REQ-09）行为零回归。目标引擎侧暂缓与落定按需续跑见 session-workbench REQ-23（同派单）。
+
 ## v0.7.20（2026-12-20）
 
 ### 派单 100-C（R31）：AG-1 选举预取并发 5 + AG-2 桥接顶层 stderr 脱敏根治 + L-5 底线 >=0.22.0（仅推 dev 不发版）

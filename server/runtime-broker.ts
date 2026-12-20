@@ -268,6 +268,11 @@ export class RuntimeBroker {
     return this.#blocked;
   }
 
+  /** R37 (dispatch 107-C): verified healthy sessions currently allowed through the closed gate. */
+  allowedAgentIds(): string[] {
+    return [...this.#allowedAgentIds];
+  }
+
   /**
    * v0.7.4 G5: hot-push the auto-continue configuration to every connected bridge; bridges
    * also receive it right after hello, so a reconnecting bridge never runs stale settings.

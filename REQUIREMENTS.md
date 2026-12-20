@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-21`（派单 106-C R34：软额度用尽同步转译出错态与切号续跑恢复；前次：派单 104-Rel-B 续做 renameAtomic 根治）
+- 最后更新：`2026-12-21`（派单 107-C R37：切号期间禁止目标续跑打扰切号与落定后按需续跑；前次：派单 106-C R34 软额度出错态与实测确认）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -163,6 +163,28 @@
   - `tests/transaction.test.ts` :: `R34-T8 路径4边界：手动切到 0 额度号，已确认待续跑不误发（正余额核验拦截）`
   - `tests/transaction.test.ts` :: `R34-T9 路径5：假阳性软额度通知被实测证伪即删除，绝不触发误切号，错误态交由用户手动恢复`
 
+### REQ-10：切号期间禁止目标续跑打扰切号，落定后按需续跑（跨插件协同 session-workbench）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-21 `paseo-island/dispatch-107c-r37-switch-goal-sync.md` R37；本机 cage daemon.log 第一手实证 2026-12-20T23:10:33Z–23:11:02Z：选举命中目标开始切号关闸仅 1.08 秒后，session-workbench 不知情发出 goal-continue 合成续跑撞 agy-bridge 闸门，触发假 turn_failed 与手机推送；被拦下的合成消息进入 gate-blocked 补发队列在切号完成后被盲目原样补发）。
+- 原始需求：真实切号期间目标引擎的合成续跑/接力/重试不得撞闸打扰切号；切号权威侧原子发布 switch-guard.json 协同文件（仅相位/闸门/放行名单/待续跑名单等协调状态，严禁邮箱/令牌/凭据），目标引擎据此暂缓、落定后按权威快照按需续跑；闸门拦下的合成 goal-continue/goal-relay 消息绝不登记补发（防切号后盲目原样重发），人工消息与 goal-set/goal-update/goal-pause/goal-exit/goal-complete-exit 通知完整保留照常补发。
+- 验收场景与真实宿主契约：
+  1. `server/switch-guard.ts` 守卫文件原子写入（tmp+renameAtomic、0o600、目录 0o700），序列化写队列防并发乱序；相同内容仅心跳超节流间隔（默认 30s，对齐闲置 tick）或状态变更时落盘；写盘失败降级一条脱敏 warn 绝不崩主流程，后续写入可恢复；dispose 写回 active:false/phase:idle 释放态，插件重载/停止绝不锁死下游目标引擎。
+  2. active 判定仅由真实切号事务相位（draining/switching/reloading/resuming/recovery）、关闸、在飞 job、processResumes 在跑或已确认待续跑约束；选举 wait 全耗尽（无事务、闸门开）与闲置未确认 quota-notice 保持 active:false/phase:idle，绝不卡死目标模式；recovery 相位经 broker allowedAgentIds 放行已核验健康会话；pendingResumeAgentIds 覆盖 switch/quota-error/已确认 quota-notice/可投递 gate-blocked（去重排序），排除未确认与 needs-user-check。
+  3. `#recordBlockedPrompt` 经时间线权威 originalMessageId 识别 `session-workbench:goal-continue:` / `session-workbench:goal-relay:` 前缀合成消息：跳过登记、ack spool 确认消费、记一条仅含 agentId/blockedId 的脱敏日志；时间线无法认定来源时保守照常登记；人工消息与其余目标动作消息绝不误伤。
+  4. 关键时机原子刷新：broker.setGate（含 allowAgentIds 变化）、startSwitch/#saveTx/#startJob 启动与结束、processResumes 启动与结束、recordQuotaStop/#markSent/#removePending/reconcileQuotaNotices 确认或丢弃/retryNeedsUserCheck/ingestBlockedPrompts、runTick 心跳（刷新 updatedAt 防长 recovery 被误判陈旧）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/r37-switch-guard.test.ts` :: `R37-G1: switch-guard.json 原子写入完整字段契约，零邮箱零令牌，无残留 tmp`
+  - `tests/r37-switch-guard.test.ts` :: `R37-G2: 并发更新序列化保序；相同内容按心跳节流，状态变更与超节流心跳立即落盘`
+  - `tests/r37-switch-guard.test.ts` :: `R37-G3: 写盘失败降级为脱敏 warn 且不抛出，后续写入恢复`
+  - `tests/r37-switch-guard.test.ts` :: `R37-G4: dispose 写回 active:false/phase:idle 的释放态`
+  - `tests/r37-switch-guard.test.ts` :: `R37-S1: deriveSwitchGuardState 相位判定——真实切号/关闸/恢复/待续跑才约束，wait 全耗尽与未确认通知不卡死`
+  - `tests/r37-switch-guard.test.ts` :: `R37-S2: pendingResumeAgentIds 覆盖 switch/quota-error/已确认 notice/可投递 gate-blocked，排除未确认与 needs-user-check；isResuming 随 processResumes 起落`
+  - `tests/r37-switch-guard.test.ts` :: `R37-S3: 全切号相位采样驱动守卫状态——draining/switching/reloading 约束，recovery 放行已核验会话，ready 释放，wait 不卡死`
+  - `tests/r37-switch-guard.test.ts` :: `R37-S3b: recovery 相位守卫放行已核验健康会话（allowedAgentIds），未核验会话仍被关闸约束`
+  - `tests/r37-switch-guard.test.ts` :: `R37-B1: gate-blocked 跳过 goal-continue/goal-relay 合成续跑并 ack spool，完整保留人工消息与 goal-set/update/pause/exit/complete-exit`
+  - `tests/r37-switch-guard.test.ts` :: `R37-B2: 真实 spool 文件摄取——合成 goal-continue 被跳过且文件删除，人工消息登记后可补发`
+
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
@@ -172,6 +194,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`（派单 107-C，R37，基线 dev `6f03947f` / v0.7.20，仅推 dev 不发版）：新增 REQ-10。① 新增 `server/switch-guard.ts`：SwitchGuardFile 契约（version 1，仅协调状态零凭据）、deriveSwitchGuardState 纯函数（wait 全耗尽/未确认通知不卡死）、SwitchGuardWriter 原子序列化写入（renameAtomic 复用、心跳节流、失败降级脱敏 warn、dispose 写 idle 释放态）；② `server/transaction.ts` 新增 isResuming/pendingResumeAgentIds getter，#startJob/processResumes 起落与 reconcileQuotaNotices 确认补 onChanged 刷新，#recordBlockedPrompt 跳过合成 goal-continue/goal-relay（ack spool+脱敏日志，人工与其余目标动作消息完整保留）；③ `server/runtime-broker.ts` 新增 allowedAgentIds 只读面；④ `index.server.ts` 接线 setGate/onChanged/runTick 心跳刷新与 cleanup dispose。目标引擎侧暂缓与落定按需续跑由 session-workbench REQ-23 承接（同派单）。先红后绿：红基线（新测试模块缺失红 + 旧代码盲目登记合成续跑行为红探针）落盘 artifacts/wave5/r37-switch-goal/red-baseline.txt（不入 Git）。R34（REQ-09）软额度出错态与实测确认行为零回归。
 - `2026-12-21`（派单 106-C，R34，基线 dev `6b933b2d` / v0.7.20，仅推 dev 不发版）：新增 REQ-09。① runtime/agy-bridge.mjs 软额度 end_turn 同步转译为 -32042 脱敏 JSON-RPC 错误（QUOTA_NOTICE_ERROR_CODE/toQuotaNoticeErrorFrame），外层跳过续跑判定直接输出、内层自动续跑经 frame.error 分支以结构化错误结算外层，全文件横扫无绕过出口；② index.server.ts 导出 BRIDGE_QUOTA_NOTICE_ERROR_CODE/isBridgeQuotaNoticeFailure，isExplicitQuotaFailure/isQuotaSuspectFailure 排除该码，agent.turn.after 优先登记未确认 quota-notice 并强制活体 polling（IPC 丢失兜底、幂等去重）；③ server/transaction.ts 系统审计五条路径后确认两处真实竞态缺口并以统一保护集 #quotaProtectedIds 根因修复（live 过滤/#pruneInactiveTxIds/#reloadAndVerify 三处同口径：未确认 quota-notice 会话不误裁剪、桥接脱离仍纳入重载集合）。先红后绿：红基线 10 红（桥接 3+门控 5+事务 2）落盘 artifacts/wave5/r34-ag/red-baseline.txt（不入 Git）；跨仓只读核验 paseo-island-reporter/session-workbench/dsh-orchestrator 均无需改代码。REQ-02 的切号续跑语义不变，REQ-09 为其软额度出错态前置与恢复闭环。
 - `2026-12-20`（派单 104-Rel-B 续做，R31，基线 dev `66afc81` / v0.7.19）：同一区域二次复发的 Windows 原子 rename 瞬时锁根治（v0.7.19 wincred EBUSY / 本轮 wincred prepare stage EPERM，Defender/NTFS 瞬时文件锁）：`server/runtime-paths.ts` 新增共享原语 `renameAtomic`（仅 win32 对 EPERM/EACCES/EBUSY 按 [25,50,100,200,400]ms 有界退避重试，共 6 次尝试、总等待 ≤775ms；非锁错误与非 win32 立即抛出/单次调用；达上限原样重抛原始错误对象），统一改调 server/ 下全部 6 处 `await rename(...)`（stageRuntimeFile、wincred 助手重建、bootstrap-tools atomicWriteFile 与可执行文件替换、state #writeAtomic、blocked-prompts spool），清理不再使用的 rename 导入。新增确定性单测 `tests/runtime-paths.test.ts`（注入 renameFn + 零延迟 sleepFn，先红后绿，红基线落盘不入 Git），绑定 REQ-04/REQ-08。对应提交：dispatch 104-Rel-B 续做 dev 修复。
 - `2026-12-20`（派单 100-C，R31，基线 dev `133ae1c` / v0.7.19，仅推 dev 不发版）：① AG-1 选举预取并发 2→5（quota-store.ts ELECTION_CONCURRENCY），慢时段 5 候选一波完成，stagger/预算/单飞/缓存/取消语义零改动，新增波次回归（先红后绿：旧并发 2 三波 offsets 0/258/1014/1262/2021ms 红 → 并发 5 单波 ~2000ms 绿）。② AG-2 新门禁 G1-12 检出的真实未脱敏出口根治：agy-bridge.mjs 顶层 catch process.stderr.write 接入自包含 sanitizeLogText（邮箱/Bearer/Google 令牌/URL 凭据/密钥键值/长秘密串先脱敏再限长 200），真实进程级注入回归先红后绿；全文件横扫确认无其他裸错误出口；runtime-assets.generated.ts 同步再生成并通过 embed --check。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态底线同步；G1-14 共享 local-daemon-connection.ts redactAndCapLog 严格限长经 sync-gates 母版同步。REQ-01/REQ-02 增补验收场景并绑定新测试。

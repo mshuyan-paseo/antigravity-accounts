@@ -21,6 +21,7 @@ import { asCommandArray, isAntigravityProvider, isSessionBusy, isStandardAgyLaun
 import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type ElectionSampleSummary, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry, type SwitchTransaction } from "./server/state.ts";
+import { deriveSwitchGuardState, SwitchGuardWriter } from "./server/switch-guard.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
 import { createAntigravityUsageSource, GENTLE_RECHECK_TIMEOUT_MS } from "./server/usage-source.ts";
 import { WinCredService } from "./server/wincred.ts";
@@ -651,7 +652,11 @@ export default function contribute(server: PluginServerContext) {
     isManagedLaunch: async () => launchManaged(),
     bridges: () => broker.snapshot(),
     getRuntimeAuthEvidence: (agentId, notBefore) => broker.authEvidence(agentId, notBefore),
-    setGate: (blocked, options) => broker.setGate(blocked, options),
+    setGate: (blocked, options) => {
+      broker.setGate(blocked, options);
+      // R37: every gate transition (including allowAgentIds changes) refreshes the guard file.
+      refreshSwitchGuard();
+    },
     closeBridges: (timeoutMs) => broker.closeAll(timeoutMs),
     listSessions: (api) => paseoClient.listAntigravitySessions(api),
     fetchAgent: (id) => paseoClient.fetchAgent(id),
@@ -791,8 +796,31 @@ export default function contribute(server: PluginServerContext) {
       ack: (files) => ackQuotaStopSpool(dataDir, files),
       write: (record) => writeQuotaStopSpool(dataDir, record),
     },
-    onChanged: notifySubscribers,
+    onChanged: () => {
+      notifySubscribers();
+      // R37: every ledger/transaction mutation refreshes the cross-plugin switch guard file.
+      refreshSwitchGuard();
+    },
   });
+
+  // R37 (dispatch 107-C): cross-plugin switch guard file. session-workbench's goal engine reads
+  // it to defer synthetic continuations while a real switch is in flight and to resume on demand
+  // after settlement. Only coordination state is written (never emails/tokens); atomic serialized
+  // writes with heartbeat throttling; dispose writes the idle release state on reload/stop.
+  const switchGuard = new SwitchGuardWriter(dataDir, { epoch });
+  const refreshSwitchGuard = () => {
+    if (disposed) return;
+    const tx = engine.transaction;
+    switchGuard.update(deriveSwitchGuardState({
+      inFlight: engine.inFlight,
+      txPhase: tx?.phase,
+      txId: tx?.id ?? null,
+      gateBlocked: broker.isBlocked(),
+      allowedAgentIds: broker.allowedAgentIds(),
+      isResuming: engine.isResuming,
+      pendingResumeAgentIds: engine.pendingResumeAgentIds,
+    }));
+  };
 
   const notifier = new AccountNotifier({
     send: (input) => server.notifications.send(input),
@@ -1435,6 +1463,9 @@ export default function contribute(server: PluginServerContext) {
       notifySubscribers();
     } finally {
       tickRunning = false;
+      // R37: heartbeat refresh keeps updatedAt fresh so a long recovery is never misjudged stale
+      // by the goal engine (identical content is throttled to the heartbeat interval).
+      refreshSwitchGuard();
       if (!disposed && !hostProblemPermanent) {
         tickTimer = setTimeout(() => { void runTick().catch((error) => logAsyncFailure("tick failed", error)); }, wakeRequested ? 250 : nextDelay);
       }
@@ -2112,6 +2143,7 @@ export default function contribute(server: PluginServerContext) {
     clearAuthorization();
     engine.dispose();
     await Promise.all([
+      switchGuard.dispose(),
       accountProvider.dispose(),
       broker.dispose(),
       backend.dispose(),
