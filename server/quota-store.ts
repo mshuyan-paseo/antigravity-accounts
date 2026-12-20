@@ -1168,7 +1168,7 @@ export class QuotaStore {
   }
 
   /**
-   * Refreshes standby accounts with bounded concurrency (2) for election; falls back to recent valid cache
+   * Refreshes standby accounts with bounded concurrency (5) for election; falls back to recent valid cache
    * on transient network/timeout errors so a single flaky fetch doesn't drop an earlier-reset candidate.
    *
    * The whole round is bounded by a total wall-clock budget (default ELECTION_TOTAL_BUDGET_MS) and an
