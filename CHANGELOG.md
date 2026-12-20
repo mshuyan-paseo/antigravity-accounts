@@ -1,6 +1,6 @@
 # 更新日志
 
-## Unreleased
+## v0.7.18（2026-12-20）
 
 - 对齐 Paseo SDK `0.22.1`（`@getpaseo/plugin` devDep 与 `@getpaseo/client` runtime dep 精确 pin），并移除 `0.22.0` 时期临时兼容依赖 `zod-aot`：上游 `0.22.1`（#14061）已在 `ws-outbound.aot.d.ts` 内联 `CompiledSchema` 本地接口，宿主编译器类型扫描不再需要该依赖（派单 76-B）。
 
