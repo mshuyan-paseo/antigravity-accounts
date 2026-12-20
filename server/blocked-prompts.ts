@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { renameAtomic } from "./runtime-paths.ts";
 
 /**
  * v0.7.3 defect B: durable spool of gate-rejected prompts/steers, written synchronously by
@@ -98,7 +99,7 @@ export async function writeQuotaStopSpool(dataDir: string, record: QuotaStopSpoo
   await mkdir(dir, { recursive: true, mode: 0o700 });
   try {
     await writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
-    await rename(tmp, full);
+    await renameAtomic(tmp, full);
   } catch (error) {
     await unlink(tmp).catch(() => undefined);
     throw error;

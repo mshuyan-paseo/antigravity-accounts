@@ -1,13 +1,13 @@
 import { execFile, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { access, readFile, rename, unlink } from "node:fs/promises";
+import { access, readFile, unlink } from "node:fs/promises";
 import { join, posix, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { safeStderrTail, subprocessFailure } from "./credential-diagnostics.ts";
 import { maskEmails } from "./error-log.ts";
 import { LINUX_CRED_HELPER, WIN_CRED_HELPER } from "./runtime-assets.generated.ts";
-import { isMissingPath, stageRuntimeFile } from "./runtime-paths.ts";
+import { isMissingPath, renameAtomic, stageRuntimeFile } from "./runtime-paths.ts";
 
 const execFileAsync = promisify(execFile);
 const winCredHash = createHash("sha256").update(WIN_CRED_HELPER).digest("hex").slice(0, 12);
@@ -210,7 +210,7 @@ export class WinCredService {
         { cwd: this.#binDir, windowsHide: true, timeout: compilerTimeoutMs, maxBuffer: 1024 * 1024 },
       );
       const hash = await sha256File(tempExe);
-      await rename(tempExe, targetExe);
+      await renameAtomic(tempExe, targetExe);
       // Each file is published atomically. If interrupted between the EXE and
       // receipt, a missing/mismatched checksum fails closed on the next use.
       await stageRuntimeFile(receipt, hash);

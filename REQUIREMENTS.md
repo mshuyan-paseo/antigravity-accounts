@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-20`（派单 100-C：AG-1 选举并发 5 + AG-2 桥接顶层 stderr 脱敏 + L-5 底线 >=0.22.0）
+- 最后更新：`2026-12-20`（派单 104-Rel-B 续做：Windows 原子 rename 瞬时锁共享原语 renameAtomic 根治；前次：派单 100-C AG-1/AG-2/L-5）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -68,6 +68,8 @@
   - `tests/job-failure-recovery.test.ts` :: `G3-01: when the recovery persist succeeds the recoverable transaction is durably saved`
   - `tests/unhandled-rejection-wiring.test.ts` :: `G3-01 wiring: every void runTick() entry carries a .catch`
   - `tests/unhandled-rejection-wiring.test.ts` :: `G3-01 wiring: onQuotaStop no longer silently swallows failures`
+  - `tests/runtime-paths.test.ts` :: `renameAtomic win32 transient EPERM/EACCES/EBUSY retries with bounded backoff then succeeds`
+  - `tests/runtime-paths.test.ts` :: `renameAtomic win32 persistent EPERM exhausts retries and rethrows the original error object`
 
 ### REQ-05：初始化失败区分永久与瞬时并有界重试
 - 状态：`active`
@@ -128,6 +130,8 @@
   - `tests/quota-stop-spool.test.ts` :: `R2-G3-01: after the ledger recovers the spooled registration replays exactly once and the file is acked`
   - `tests/quota-stop-spool.test.ts` :: `R2-G3-01: a replay that still fails keeps the spool file for the next round (crash-safe, no loss)`
   - `tests/quota-stop-spool.test.ts` :: `R2-G3-01: quota-stop and gate-blocked spool records coexist in one dir without cross-ingestion`
+  - `tests/runtime-paths.test.ts` :: `renameAtomic win32 transient EPERM/EACCES/EBUSY retries with bounded backoff then succeeds`
+  - `tests/runtime-paths.test.ts` :: `renameAtomic win32 persistent EPERM exhausts retries and rethrows the original error object`
 
 ## 非目标与显式取舍
 
@@ -138,6 +142,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`（派单 104-Rel-B 续做，R31，基线 dev `66afc81` / v0.7.19）：同一区域二次复发的 Windows 原子 rename 瞬时锁根治（v0.7.19 wincred EBUSY / 本轮 wincred prepare stage EPERM，Defender/NTFS 瞬时文件锁）：`server/runtime-paths.ts` 新增共享原语 `renameAtomic`（仅 win32 对 EPERM/EACCES/EBUSY 按 [25,50,100,200,400]ms 有界退避重试，共 6 次尝试、总等待 ≤775ms；非锁错误与非 win32 立即抛出/单次调用；达上限原样重抛原始错误对象），统一改调 server/ 下全部 6 处 `await rename(...)`（stageRuntimeFile、wincred 助手重建、bootstrap-tools atomicWriteFile 与可执行文件替换、state #writeAtomic、blocked-prompts spool），清理不再使用的 rename 导入。新增确定性单测 `tests/runtime-paths.test.ts`（注入 renameFn + 零延迟 sleepFn，先红后绿，红基线落盘不入 Git），绑定 REQ-04/REQ-08。对应提交：dispatch 104-Rel-B 续做 dev 修复。
 - `2026-12-20`（派单 100-C，R31，基线 dev `133ae1c` / v0.7.19，仅推 dev 不发版）：① AG-1 选举预取并发 2→5（quota-store.ts ELECTION_CONCURRENCY），慢时段 5 候选一波完成，stagger/预算/单飞/缓存/取消语义零改动，新增波次回归（先红后绿：旧并发 2 三波 offsets 0/258/1014/1262/2021ms 红 → 并发 5 单波 ~2000ms 绿）。② AG-2 新门禁 G1-12 检出的真实未脱敏出口根治：agy-bridge.mjs 顶层 catch process.stderr.write 接入自包含 sanitizeLogText（邮箱/Bearer/Google 令牌/URL 凭据/密钥键值/长秘密串先脱敏再限长 200），真实进程级注入回归先红后绿；全文件横扫确认无其他裸错误出口；runtime-assets.generated.ts 同步再生成并通过 embed --check。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态底线同步；G1-14 共享 local-daemon-connection.ts redactAndCapLog 严格限长经 sync-gates 母版同步。REQ-01/REQ-02 增补验收场景并绑定新测试。
 - `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-01 unhandledRejection 全量根除）、REQ-05（G3-04 hostProblem 永久/瞬时区分）、REQ-06（G3-05 Windows 令牌文件 ACL 收紧）；REQ-03 增补 G3-02 并发串行化验收与测试绑定；REQ-01/02/07 为历史需求忠实还原（待用户核对）。对应提交：dispatch 51-C dev 修复（G3-01/02/04/05/06 + G3-06 测试非 ASCII tmpdir 健壮性）。
 - `2026-12-20`（派单 65-C）：新增 REQ-08（R2-G3-01 quota-stop 登记持久 spool 与恰好一次重放，与闸门 spool 同型复用）；修订 REQ-05 原始需求与验收场景 3（R2-G3-02 辅助端点启动失败纳入独立有界重试，保持不降级 launch 管理语义），绑定 tests/provider-start-retry.test.ts 与 tests/quota-stop-spool.test.ts。对应提交：dispatch 65-C dev 修复（R2-G3-01/02）。

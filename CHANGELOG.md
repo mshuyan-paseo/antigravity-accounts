@@ -9,6 +9,7 @@
 - **L-5（SELF-CHECK 兼容三分法·旧宿主底线抬升）**：`requirements.paseo` `>=0.21.5` → `>=0.22.0`（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态底线同步；旧持久化数据兼容零改动。
 - **G1-14 母版同步**：`server/local-daemon-connection.ts` `redactAndCapLog` 严格限长（截断标记计入 maxLen）经 `sync-gates.mjs --apply` 同步；G1-11/G1-12 门禁模板（release 强制 --managed-install、check-log-sanitize 覆盖 process.write）同批同步。
 - **门禁**：先红后绿证据与全门禁、verify:ui 5 连跑记录见 `artifacts/optimize-check-97/fix-100c-sw-ag-dsh/`（不入 Git）。
+- **派单 104-Rel-B 续做（Windows 原子 rename 瞬时锁根治 + 测试置备同源复用）**：`server/runtime-paths.ts` 新增共享原语 `renameAtomic`——仅 win32 对 EPERM/EACCES/EBUSY 按 [25,50,100,200,400]ms 有界退避重试（共 6 次尝试、总等待 ≤775ms），非锁错误与非 win32 立即抛出/单次调用，达上限原样重抛原始错误对象；server/ 下全部 6 处 `await rename(...)` 统一改调（stageRuntimeFile、wincred 助手重建、bootstrap-tools atomicWriteFile 与可执行文件替换、state #writeAtomic、blocked-prompts spool），根治同一区域二次复发的 v0.7.19 EBUSY / 本轮 prepare EPERM（Defender/NTFS 瞬时文件锁）。测试置备同源复用：`tests/wincred.test.ts` 新增局部 `replaceFileAtomic`（同目录 tmp + renameAtomic + finally 清理），4 处直接覆写 exe 的置备语句统一改调，既有断言零削弱；新增确定性单测 `tests/runtime-paths.test.ts` 先红后绿（红基线落盘不入 Git），wincred.test.ts 10 连跑 10/10 零失败，全套门禁 PASS。
 
 ## v0.7.19（2026-12-20）
 

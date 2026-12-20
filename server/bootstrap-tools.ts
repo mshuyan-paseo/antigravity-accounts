@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { access, chmod, copyFile, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { execCommand } from "@getpaseo/plugin/server";
 import { BackendError, managedToolsPaths } from "./managed-backend.ts";
+import { renameAtomic } from "./runtime-paths.ts";
 
 export const MANAGED_TOOLS_VERSION = "5.0.4";
 export const MANAGED_TOOLS_MSI_URL =
@@ -69,7 +70,7 @@ export async function atomicWriteFile(destPath: string, content: string): Promis
   const tmp = `${destPath}.${randomUUID()}.tmp`;
   try {
     await writeFile(tmp, content, "utf8");
-    await rename(tmp, destPath);
+    await renameAtomic(tmp, destPath);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => undefined);
     throw err;
@@ -361,7 +362,7 @@ export async function ensureManagedToolsProvisioned(
         try {
           await copyFile(verifiedBinary, tmpExe);
           if (platform === "linux") await chmod(tmpExe, 0o755);
-          await rename(tmpExe, paths.executable);
+          await renameAtomic(tmpExe, paths.executable);
         } catch (err) {
           await rm(tmpExe, { force: true }).catch(() => undefined);
           throw err;

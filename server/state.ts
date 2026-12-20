@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { z } from "zod";
+import { renameAtomic } from "./runtime-paths.ts";
 
 export const QUOTA_NOTICE_TTL_MS = 30 * 60_000;
 const MAX_NOTICES = 64;
@@ -340,7 +341,7 @@ export class StateStore {
     await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
     try {
       await writeFile(tmp, JSON.stringify(validated), { mode: 0o600, flag: "wx", flush: true });
-      await rename(tmp, this.filePath);
+      await renameAtomic(tmp, this.filePath);
     } finally {
       await unlink(tmp).catch(() => undefined);
     }
