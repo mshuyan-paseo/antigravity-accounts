@@ -1,5 +1,16 @@
 # 更新日志
 
+## Unreleased
+
+### 派单 82-A：移动端设置页 L1 白屏根治 + 真实浏览器 UI 交互 E2E（G1）
+
+- **L1 根治（移动端设置页白屏）**：移动端 `addSettingsScreen` 此前复用全屏 `AccountsScreen`（根节点恒为 `ScrollView flex:1`）。Paseo 0.22.1 设置详情 PageLayout 的 `contentContainerStyle` 仅含 `paddingBottom`（无 `flexGrow`）、内容 View 自动高度——Yoga 下 `flexBasis:0` 的子节点塌陷为 0px，设置页正文整片白屏（命令中心移动端 `openSettings` 同路径受影响）。现将设置入口与桌面全屏路由解耦：新增 `AccountsSettingsScreen` 渲染自动高度普通 View（宿主 PageLayout 负责滚动，与 `archived-session-cleanup/client/cleanup-screen.tsx` 舰队契约同型），桌面 `addScreen` 保留自身有界 ScrollView；两入口共享同一 `HostAccounts` 内容组件与状态逻辑，零重复。
+- **真实 UI E2E（`tests/browser`，先红后绿）**：新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（`playwright-core`，系统 Microsoft Edge 无头回退，`CA_BROWSER_CHANNEL` 可覆盖）。忠实 0.22.1 PageLayout 壳体（ScrollView flex:1 + contentContainer 仅 paddingBottom + 自动高度内容 View + Yoga flex:1/flexBasis:0 塌陷不变式断言）内渲染移动端设置入口：修复前红（根 flexGrow:1/flexBasis:0% 且嵌套 ScrollView），修复后绿（根高度>0、双英雄卡像素可见、宿主滚动触底）。另覆盖：桌面底栏行有池/空池/缓存三态真实点击进账号屏（A1）；刷新额度 RPC、剩余优先/最早重置排序仅按周额度（A2）；切号确认 Modal 取消零 RPC、确认走 control 并更新生效账号（A2）；离线/缓存降级横幅与离线徽标像素可见、缓存额度不缺失（REQ-07）。RPC/订阅替身经真实 zod 契约校验输入输出。
+- **测试契约修正（非削弱）**：结构测试与 sidebar-entry 测试中 `settings.Component === AccountsScreen` 旧断言锁定的正是 L1 缺陷设计，按派单 82-A 契约修正为断言自动高度设置组件；新增「设置入口 0 ScrollView / 全屏路由保留 flex:1 ScrollView」结构契约测试。既有行为断言全部保留。
+- **零运行时依赖污染**：仅 devDependencies 新增 `playwright-core` + `react-dom`（安装设 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`）；`dependencies` 零改动；`verify:ui` 串入 `npm test`。
+- **门禁（公司-pc Windows，宿主 0.22.1）**：L1 红基线→全绿；typecheck 零错误；npm test 554 tests（552 pass / 2 平台跳过 / 0 fail）+ ui-structure 18/18 + verify:ui 5/5；verify:ui 5 连跑 0 失败；build:check 与 `check-host-compile --managed-install`（真实 0.22.1 宿主编译器 + npm ci --omit=dev）PASS；embed-runtime --check / check-requirements / check-docs / check-log-sanitize PASS；client DOM 静态检查 0 命中。wincred 一例首轮 EBUSY 为瞬时 Windows 文件锁，复跑与全套复跑均通过（与本次改动无关）。
+- **未验证真机项（device-only，待用户确认）**：iOS/Android 真机 Settings → Antigravity 账号页走查（M1）——移动原生设置路由/安全区/原生 ScrollView 行为需真机宿主，电脑端以忠实壳体 + 布局不变式覆盖。
+
 ## v0.7.18（2026-12-20）
 
 - 对齐 Paseo SDK `0.22.1`（`@getpaseo/plugin` devDep 与 `@getpaseo/client` runtime dep 精确 pin），并移除 `0.22.0` 时期临时兼容依赖 `zod-aot`：上游 `0.22.1`（#14061）已在 `ws-outbound.aot.d.ts` 内联 `CompiledSchema` 本地接口，宿主编译器类型扫描不再需要该依赖（派单 76-B）。

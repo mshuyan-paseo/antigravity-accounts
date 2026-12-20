@@ -35,7 +35,7 @@ import {
 } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import contribute from "../../index.client";
-import { AccountsScreen } from "../../client/accounts-screen";
+import { AccountsScreen, AccountsSettingsScreen } from "../../client/accounts-screen";
 import { control, getSnapshot, snapshotSchema, type Snapshot } from "../../shared/contracts";
 
 // ---------------------------------------------------------------------------
@@ -313,7 +313,12 @@ for (const platformOS of ["ios", "android"] as const) {
     assert.equal(settings.id, "accounts", "硬约束③：设置页入口在 Settings");
     assert.equal(settings.title, "Antigravity 账号");
     assert.equal(settings.icon, "KeyRound");
-    assert.equal(settings.Component, AccountsScreen, "Settings 页复用完整账号管理页");
+    // 派单 82-A（L1 根治）：设置入口必须用自动高度的 AccountsSettingsScreen——
+    // 宿主 PageLayout 内容容器自动高度，复用 ScrollView flex:1 的全屏组件会在
+    // Yoga 下塌陷为 0px 白屏。旧断言 settings.Component === AccountsScreen 锁定
+    // 的正是该缺陷设计，按派单契约与 cleanup-screen 同型契约修正（非削弱）。
+    assert.equal(settings.Component, AccountsSettingsScreen, "Settings 入口用自动高度设置组件（宿主 PageLayout 负责滚动）");
+    assert.notEqual(settings.Component, AccountsScreen, "Settings 入口不得复用全屏 ScrollView flex:1 组件（L1 塌陷）");
 
     const screen = registrations.find((r) => r.api === "addScreen")!.def;
     assert.equal(screen.id, "accounts");
@@ -566,5 +571,39 @@ test("移动端屏幕：订阅 error 态首读缓存仍渲染双英雄卡（硬�
   assert.ok(texts.includes("当前生效账号"));
   assert.ok(texts.includes("全账号周剩余额度汇总"));
   assert.ok(texts.includes("36%"));
+  await unmountStructure(renderer);
+});
+
+// ---------------------------------------------------------------------------
+// 派单 82-A（L1 根治）：设置入口与全屏路由的容器契约
+// 宿主设置详情 PageLayout 的 contentContainer 仅 paddingBottom（无 flexGrow）、
+// 内容 View 自动高度 → 设置入口必须是自动高度普通 View，绝不嵌套 ScrollView
+// flex:1（Yoga 塌陷 0px 白屏）；桌面全屏路由保留自身 ScrollView（有界容器）。
+// 与 archived-session-cleanup/client/cleanup-screen.tsx 的舰队契约同型。
+// ---------------------------------------------------------------------------
+
+test("移动端设置入口：自动高度 View 渲染双英雄卡，绝不嵌套 ScrollView（L1 契约）", async () => {
+  harness.rpcImpls[getSnapshot.name] = async () => liveSnapshot();
+  const renderer = await renderStructure(h(AccountsSettingsScreen, screenProps()));
+  assertHygiene(renderer);
+  assert.equal(
+    renderer.root.findAllByType("ScrollView" as any).length, 0,
+    "设置入口不得嵌套 ScrollView：宿主 PageLayout 负责滚动（L1）",
+  );
+  const texts = textsOf(renderer.toJSON());
+  assert.ok(texts.includes("当前生效账号"), "设置入口保留当前账号英雄卡");
+  assert.ok(texts.includes("全账号周剩余额度汇总"), "设置入口保留全池周英雄卡");
+  assert.ok(texts.includes("备用账号 (2)"), "设置入口保留完整账号管理内容");
+  await unmountStructure(renderer);
+});
+
+test("桌面全屏路由：AccountsScreen 保留自身 ScrollView（有界路由容器内自行滚动）", async () => {
+  harness.rpcImpls[getSnapshot.name] = async () => liveSnapshot();
+  const renderer = await renderStructure(h(AccountsScreen, screenProps()));
+  assertHygiene(renderer);
+  const scrolls = renderer.root.findAllByType("ScrollView" as any);
+  assert.equal(scrolls.length, 1, "全屏路由恰好一个自身 ScrollView");
+  const rootStyle = flattenStyle(scrolls[0].props.style);
+  assert.equal(rootStyle.flex, 1, "全屏路由 ScrollView 保持 flex:1（有界容器）");
   await unmountStructure(renderer);
 });

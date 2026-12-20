@@ -45,10 +45,27 @@ type Authorization = { epoch: string; operationId: string; url?: string; claim?:
 type ScreenSection = "accounts" | "sessions";
 
 export function AccountsScreen(props: PluginSurfaceProps) {
-  return <HostAccounts key={props.host.id} {...props} />;
+  return <HostAccounts key={props.host.id} {...props} mode="screen" />;
 }
 
-function HostAccounts({ theme, host, layout, navigation }: PluginSurfaceProps) {
+/**
+ * Mobile Settings entry (Settings → Antigravity 账号 / Command Center).
+ * The host renders plugin settings screens inside PageLayout, whose ScrollView
+ * contentContainerStyle only carries paddingBottom (no flexGrow) and whose
+ * content View is auto-height. A nested ScrollView with flex:1 (flexBasis:0)
+ * collapses to 0px under Yoga in that auto-height container (L1 white screen,
+ * dispatch 82-A). This entry therefore renders a plain auto-height View and
+ * lets the host PageLayout own scrolling — same contract as
+ * archived-session-cleanup/client/cleanup-screen.tsx. The desktop full-screen
+ * route (AccountsScreen above) keeps its own bounded ScrollView. Both entries
+ * share HostAccounts: one set of content components and state logic, zero
+ * duplication.
+ */
+export function AccountsSettingsScreen(props: PluginSurfaceProps) {
+  return <HostAccounts key={props.host.id} {...props} mode="settings" />;
+}
+
+function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: PluginSurfaceProps & { mode?: "screen" | "settings" }) {
   const toast = useToast();
   const readSnapshot = useRpc(getSnapshot);
   const invokeControl = useRpc(control);
@@ -354,10 +371,8 @@ function HostAccounts({ theme, host, layout, navigation }: PluginSurfaceProps) {
     : !snapshot.runtimeManaged ? "未接入"
     : phaseLabel(snapshot.phase);
 
-  return (
-    <ScrollView ref={scroll} style={styles.screen} contentContainerStyle={styles.scroll}
-      onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}
-      keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets={layout.platform === "ios"}>
+  const body = (
+    <>
       <View style={styles.content}>
         {/* Top Bar */}
         <View style={styles.topBar}>
@@ -759,6 +774,24 @@ function HostAccounts({ theme, host, layout, navigation }: PluginSurfaceProps) {
           </View>
         </Modal.Content>
       </Modal>
+    </>
+  );
+
+  if (mode === "settings") {
+    // Auto-height root: the host PageLayout's ScrollView owns scrolling. The
+    // scroll ref stays null in this mode, so run()'s scrollTo is a safe no-op.
+    return (
+      <View style={[styles.settingsScreen, styles.scroll]}
+        onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
+        {body}
+      </View>
+    );
+  }
+  return (
+    <ScrollView ref={scroll} style={styles.screen} contentContainerStyle={styles.scroll}
+      onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}
+      keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets={layout.platform === "ios"}>
+      {body}
     </ScrollView>
   );
 }
@@ -1442,6 +1475,8 @@ function makeStyles({ colors }: Theme, compact: boolean) {
 
   return StyleSheet.create({
     screen: { flex: 1, backgroundColor: colors.surface0 },
+    // Settings entry root: auto height (no flex), host PageLayout scrolls.
+    settingsScreen: { backgroundColor: colors.surface0 },
     scroll: { padding: compact ? 12 : 24, paddingBottom: compact ? 32 : 28 },
     content: { width: "100%", maxWidth: 1120, alignSelf: "center", gap: 14 },
 

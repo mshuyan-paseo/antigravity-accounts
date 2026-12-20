@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-20`（派单 65-C：REQ-05 修订 + 新增 REQ-08）
+- 最后更新：`2026-12-20`（派单 82-A：L1 根治 + REQ-01/REQ-07 补齐真实 UI E2E 绑定）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -13,11 +13,18 @@
 - 验收场景与真实宿主契约：
   1. 真实本机回环后台经严格配置校验（auto_refresh/startup_refresh/warmup 关闭、allow_lan_access=false、auth_mode=strict、端口非 7897）启动；账号端点错误令牌拒绝并关闭连接，契约主版本不符拒绝。
   2. 审计行仅含 op/脱敏邮箱/result/时间；成功走 stdout、失败走 stderr；伪造 op 经白名单归一为 unknown，绝不记录令牌或明文邮箱。
+  3. 移动端 Settings → Antigravity 账号入口在宿主 PageLayout（contentContainer 仅 paddingBottom、内容 View 自动高度）内渲染自动高度 View，绝不嵌套 ScrollView flex:1（Yoga 下塌陷 0px 白屏，派单 82-A L1 根治）；桌面全屏路由保留自身有界滚动；双英雄卡、刷新额度、仅周额度排序、切号确认取消/确认在真实无头浏览器中真实点击可达，离线/缓存降级横幅像素可见（G1）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/account-provider.test.ts` :: `auth: wrong token is rejected with UNAUTHORIZED`
   - `tests/account-provider.test.ts` :: `listAccounts: complete contract shape and no token-like keys anywhere`
   - `tests/account-provider.test.ts` :: `audit log: op/result recorded with masked email`
+  - `tests/browser/ui.test.mjs` :: `A3/L1: 移动端设置入口在忠实 PageLayout 壳体内无 flex:1 塌陷`
+  - `tests/browser/ui.test.mjs` :: `A1: 桌面底栏行三态`
+  - `tests/browser/ui.test.mjs` :: `A2: 账号屏真实点击`
+  - `tests/browser/ui.test.mjs` :: `A2: 切号确认 Modal`
+  - `tests/ui-structure/antigravity-accounts.structure.test.tsx` :: `移动端设置入口：自动高度 View 渲染双英雄卡`
+  - `tests/ui-structure/antigravity-accounts.structure.test.tsx` :: `移动端屏幕：活体态顶部 ActiveHeroCard(5h) + WeeklySummaryHeroCard(全池周) 同时展示`
 
 ### REQ-02：额度耗尽自动切号并安全续接原会话
 - 状态：`active`
@@ -95,11 +102,14 @@
 - 验收场景与真实宿主契约：
   1. live 订阅不携带 reconnectSeq、不 arm 重连定时器；closed/error 按表递增、上限耗尽停表；恢复 live 清零。
   2. 订阅契约 accounts.status 输入向后兼容允许可选 reconnectSeq（服务端不消费），旧客户端不受影响。
+  3. UI 降级展示：断连后账号屏「暂时无法同步主机，当前展示最近缓存。」横幅与「离线」徽标在真实浏览器中像素可见，双英雄卡缓存额度不缺失，周卡片明示「离线缓存」（派单 82-A G1 补齐）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/client-status-subscription.test.mjs` :: `live 订阅不携带 reconnectSeq、不 arm 任何重连定时器`
   - `tests/client-status-subscription.test.mjs` :: `closed 按 2s/5s/10s 有界退避递增 reconnectSeq，上限耗尽后停表`
   - `tests/client-status-subscription.test.mjs` :: `恢复 live 清零退避计数：再次断线从 2s 重新开始`
+  - `tests/browser/ui.test.mjs` :: `REQ-07: 离线/缓存降级`
+  - `tests/ui-structure/antigravity-accounts.structure.test.tsx` :: `移动端屏幕：缓存降级——刷新失败+断连后顶部 5h+全池周仍展示缓存额度（硬约束②）`
 
 ### REQ-08：额度中断登记写盘失败持久兜底并恰好一次重放
 - 状态：`active`
@@ -126,3 +136,4 @@
 
 - `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-01 unhandledRejection 全量根除）、REQ-05（G3-04 hostProblem 永久/瞬时区分）、REQ-06（G3-05 Windows 令牌文件 ACL 收紧）；REQ-03 增补 G3-02 并发串行化验收与测试绑定；REQ-01/02/07 为历史需求忠实还原（待用户核对）。对应提交：dispatch 51-C dev 修复（G3-01/02/04/05/06 + G3-06 测试非 ASCII tmpdir 健壮性）。
 - `2026-12-20`（派单 65-C）：新增 REQ-08（R2-G3-01 quota-stop 登记持久 spool 与恰好一次重放，与闸门 spool 同型复用）；修订 REQ-05 原始需求与验收场景 3（R2-G3-02 辅助端点启动失败纳入独立有界重试，保持不降级 launch 管理语义），绑定 tests/provider-start-retry.test.ts 与 tests/quota-stop-spool.test.ts。对应提交：dispatch 65-C dev 修复（R2-G3-01/02）。
+- `2026-12-20`（派单 82-A）：L1 根治——移动端设置入口与桌面全屏路由解耦（新增 AccountsSettingsScreen 自动高度 View，宿主 PageLayout 负责滚动；AccountsScreen 保留自身 ScrollView），结构/注册测试中锁定旧缺陷设计的断言按派单契约修正（非削弱）；新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（tests/browser，仅 devDependencies 引入 playwright-core + react-dom，系统 Edge 无头回退），REQ-01 补齐 UI 真实 E2E 与设置入口布局契约绑定（验收场景 3），REQ-07 补齐离线/缓存降级 UI 绑定（验收场景 3）；verify:ui 串入 npm test。对应提交：dispatch 82-A dev 修复（L1 + G1）。

@@ -3,7 +3,7 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { ProviderIcon, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
-import { AccountsScreen } from "./client/accounts-screen";
+import { AccountsScreen, AccountsSettingsScreen } from "./client/accounts-screen";
 import { useStatusSubscription } from "./client/use-status-subscription";
 import { quotaSummaries } from "./shared/quota-summary";
 import { statusUpdates, type Snapshot } from "./shared/contracts";
@@ -231,7 +231,10 @@ export default function contribute(client: PluginClientContext) {
         id: screenId,
         title,
         icon: "KeyRound",
-        Component: AccountsScreen,
+        // Auto-height settings entry: the host PageLayout owns scrolling.
+        // Reusing the full-screen AccountsScreen (ScrollView flex:1) collapses
+        // to 0px in PageLayout's auto-height content under Yoga (L1).
+        Component: AccountsSettingsScreen,
       }),
     );
   } else {

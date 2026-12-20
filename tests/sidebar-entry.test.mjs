@@ -117,6 +117,7 @@ function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
   });
 
   const AccountsScreen = function AccountsScreenStub() {};
+  const AccountsSettingsScreen = function AccountsSettingsScreenStub() {};
   // Minimal hook runtime: useState cells persist across the two render passes below, so the
   // subscription priming pass writes the snapshot and the second pass reads it (like a re-render).
   const hookState = [];
@@ -165,7 +166,7 @@ function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
       useHosts: () => [],
     }],
     ["@getpaseo/plugin/client/ui", { ProviderIcon: "ProviderIcon", SidebarRow: "SidebarRow" }],
-    ["./client/accounts-screen", { AccountsScreen }],
+    ["./client/accounts-screen", { AccountsScreen, AccountsSettingsScreen }],
     ["./shared/quota-summary", quotaSummaryModule],
     ["./shared/contracts", { statusUpdates: {} }],
   ]);
@@ -199,7 +200,7 @@ function loadEntry({ snapshot = null, platformOS = "web" } = {}) {
     hookIndex = 0;
     return Component(merged); // read the subscribed snapshot
   };
-  return { contribute: module.exports.default, source, AccountsScreen, render };
+  return { contribute: module.exports.default, source, AccountsScreen, AccountsSettingsScreen, render };
 }
 
 /** Load the footer component and expose a one-call render helper for a given snapshot. */
@@ -636,7 +637,7 @@ test("low and exhausted readings keep the quiet neutral fill instead of warning/
 
 for (const platformOS of ["ios", "android"]) {
   test(`mobile (${platformOS}) registers a native More-menu row plus the settings screen`, () => {
-    const { contribute, AccountsScreen, render } = loadEntry({ platformOS });
+    const { contribute, AccountsScreen, AccountsSettingsScreen, render } = loadEntry({ platformOS });
     assert.equal(typeof contribute, "function");
 
     const events = [];
@@ -689,7 +690,11 @@ for (const platformOS of ["ios", "android"]) {
     assert.equal(settings.id, "accounts");
     assert.equal(settings.title, "Antigravity 账号");
     assert.equal(settings.icon, "KeyRound");
-    assert.equal(settings.Component, AccountsScreen);
+    // Dispatch 82-A (L1): the settings entry must use the auto-height settings
+    // component — reusing the full-screen ScrollView flex:1 screen collapses to
+    // 0px inside the host PageLayout's auto-height content (Yoga white screen).
+    assert.equal(settings.Component, AccountsSettingsScreen);
+    assert.notEqual(settings.Component, AccountsScreen, "settings entry must not reuse the full-screen ScrollView flex:1 screen");
 
     const opened = [];
     events[3][1].onSelect({
