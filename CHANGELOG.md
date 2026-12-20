@@ -1,5 +1,9 @@
 # 更新日志
 
+## Unreleased
+
+- 对齐 Paseo SDK `0.22.1`（`@getpaseo/plugin` devDep 与 `@getpaseo/client` runtime dep 精确 pin），并移除 `0.22.0` 时期临时兼容依赖 `zod-aot`：上游 `0.22.1`（#14061）已在 `ws-outbound.aot.d.ts` 内联 `CompiledSchema` 本地接口，宿主编译器类型扫描不再需要该依赖（派单 76-B）。
+
 ## v0.7.17（2026-12-20）
 
 ### R2 复查根治：quota-stop 登记持久 spool + 辅助端点启动有界重试（派单 65-C，R2-G3-01 / R2-G3-02）
