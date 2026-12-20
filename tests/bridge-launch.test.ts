@@ -151,3 +151,38 @@ test("unresolvable bare executable exits 1 with a PATH diagnostic instead of a m
     if (b.child.exitCode === null) b.child.kill();
   }
 });
+
+/**
+ * 派单 100-C AG-2（新门禁 G1-12 检出的真实未脱敏 process.stderr.write 根治）：
+ * 顶层 catch 的 stderr 诊断必须经 sanitizeLogText 脱敏限长。PATH 未找到错误把可执行文件名
+ * 原样带入顶层 catch——注入邮箱/Bearer 令牌/密钥参数/长秘密串，真实进程级验证脱敏漏斗。
+ * 修复前：stderr 原样输出注入的敏感串 → 本用例红。
+ */
+test("AG-2: top-level catch stderr is sanitized — email/Bearer/secret params redacted and length-capped", { timeout: 15_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bridge-sanitize-"));
+  const emptyBin = join(dir, "empty-bin");
+  await mkdir(emptyBin, { recursive: true });
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const bridgeScript = await ensureStableBridgeFile(dir);
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+  const secretName = "agy-missing user@example.test Bearer shorttok123 api_key=KEYVALUE999 " + "Z".repeat(40);
+  const b = spawnBridge(bridgeScript, dir, [secretName, "acp"], {
+    ...process.env,
+    [pathKey]: emptyBin,
+  });
+  try {
+    await waitFor(() => b.child.exitCode !== null);
+    assert.equal(b.child.exitCode, 1);
+    const err = b.stderr();
+    assert.match(err, /PATH/, "the actionable diagnostic must survive sanitization");
+    assert.doesNotMatch(err, /user@example\.test/, "email must be redacted");
+    assert.doesNotMatch(err, /shorttok123/, "Bearer token must be redacted");
+    assert.doesNotMatch(err, /KEYVALUE999/, "secret param value must be redacted");
+    assert.doesNotMatch(err, /Z{40}/, "long secret-like run must be redacted");
+    assert.match(err, /REDACTED|<email>/, "redaction markers must be present");
+    assert.ok(err.trim().length <= 201, `sanitized diagnostic must be length-capped, got ${err.trim().length}`);
+  } finally {
+    b.rl.close();
+    if (b.child.exitCode === null) b.child.kill();
+  }
+});

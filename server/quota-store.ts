@@ -66,7 +66,11 @@ const PROBE_TIMEOUT_MS = 15_000;
 export const STANDBY_CACHE_MAX_AGE_MS = 15 * 60_000;
 export const ACTIVE_FRESH_MAX_AGE_MS = 3 * 60_000;
 const REFRESH_CONCURRENCY = 7;
-const ELECTION_CONCURRENCY = 2;
+// 派单 100-C AG-1（audit-98-g2 高价值优化）：选举预取并发 2→5——慢时段单账号上游读 6–8s 时
+// 5 候选一波完成（单轮 ≈ 最慢单账号时延），不再三波叠加 ~18–24s；耗尽硬切关键路径与预取新鲜度同步受益。
+// 250ms stagger、35s 总预算、单飞共享读、缓存回退与取消语义全部保留；同端点 refreshAll 并发 7 已在产运行，
+// 各账号为独立 Google 身份、配额端点按账号独立限流，提升并发不劣化（tests/election-budget.test.ts AG-1 波次回归锁定）。
+const ELECTION_CONCURRENCY = 5;
 const REFRESH_STAGGER_MS = 250;
 const DEFAULT_FETCH_TIMEOUT_MS = 45_000;
 const REFRESH_BUDGET_MS = 40_000;

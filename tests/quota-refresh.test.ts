@@ -130,29 +130,31 @@ test("refresh deadline cancels owned quota I/O and stops waiting for an existing
   assert.equal((await existing).groups[0]?.w5h?.remaining, 0.65);
 });
 
-test("election retains two workers and the existing per-attempt timeout", async () => {
-  const pair = deferred<void>();
-  const releasePair = deferred<void>();
+test("election retains five-worker concurrency (AG-1) and the existing per-attempt timeout", async () => {
+  // 派单 100-C AG-1 契约同步：ELECTION_CONCURRENCY 2→5——5 候选单波并发在飞，
+  // store 自有每尝试 30s 超时不变（原「two workers」锁定的是旧并发 2 契约，按新契约同步，非削弱）。
+  const allStarted = deferred<void>();
+  const releaseAll = deferred<void>();
   let inFlight = 0;
   let maxInFlight = 0;
   const store = new QuotaStore({
-    async listAccounts() { return list(["active", "a", "b", "c"]); },
-    async fetchQuota(id, timeoutMs) {
+    async listAccounts() { return list(["active", "a", "b", "c", "d", "e"]); },
+    async fetchQuota(_id, timeoutMs) {
       assert.equal(timeoutMs, 30_000);
       maxInFlight = Math.max(maxInFlight, ++inFlight);
-      if (id === "b") pair.resolve();
-      await releasePair.promise;
+      if (inFlight === 5) allStarted.resolve();
+      await releaseAll.promise;
       --inFlight;
       return quota;
     },
   }, { now: () => now, sleep: async () => {} });
   await store.syncAccounts();
   const sampling = store.sampleCandidatesForElection("active");
-  await pair.promise;
-  assert.equal(inFlight, 2);
-  releasePair.resolve();
-  assert.deepEqual((await sampling).map((s) => s.source), ["live", "live", "live"]);
-  assert.equal(maxInFlight, 2);
+  await allStarted.promise;
+  assert.equal(inFlight, 5);
+  releaseAll.resolve();
+  assert.deepEqual((await sampling).map((s) => s.source), ["live", "live", "live", "live", "live"]);
+  assert.equal(maxInFlight, 5);
 });
 
 test("quota reads log only anomalies, not routine successes or known account locks", () => {

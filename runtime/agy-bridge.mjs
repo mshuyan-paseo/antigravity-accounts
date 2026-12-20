@@ -276,6 +276,24 @@ function redactDiagnostic(text) {
     .slice(0, 180);
 }
 
+// 派单 100-C AG-2（新门禁 G1-12 检出的真实未脱敏出口根治）：顶层 catch 的 process.stderr.write
+// 统一经此漏斗。自包含零三方依赖，契约对齐舰队 sanitizeLogText（先脱敏再限长，防截断边界泄漏
+// 部分令牌），并覆盖本域邮箱与 Google 令牌形态（ya29./1//）。
+function sanitizeLogText(text, cap = 200) {
+  const clean = String(text)
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/ya29\.[A-Za-z0-9._-]+/g, '[REDACTED]')
+    .replace(/1\/\/[A-Za-z0-9._-]+/g, '[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1[REDACTED]@')
+    .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, '$1?[REDACTED]')
+    .replace(/\b(api[_-]?key|access[_-]?key|token|secret|password|authorization)\s*[=:]\s*(?!\[REDACTED\]|Bearer\b)\S+/gi, '$1=[REDACTED]')
+    .replace(/\b[A-Za-z0-9+/=_-]{32,}\b/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.length > cap ? `${clean.slice(0, cap)}…` : clean;
+}
+
 const MODEL_CONFIG_FAILURE_PATTERNS = [
   /failed to get model config:\s*(.+)/,
   /Failed to poll FetchAvailableModels:\s*(.+)/,
@@ -1661,6 +1679,6 @@ try {
   if (isAcp) await runAcp(resolvedPath);
   else await runPassthrough(resolvedPath);
 } catch (error) {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.stderr.write(`${sanitizeLogText(error instanceof Error ? error.message : String(error))}\n`);
   process.exitCode = 1;
 }

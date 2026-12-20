@@ -1,5 +1,15 @@
 # 更新日志
 
+## Unreleased
+
+### 派单 100-C（R31）：AG-1 选举预取并发 5 + AG-2 桥接顶层 stderr 脱敏根治 + L-5 底线 >=0.22.0（仅推 dev 不发版）
+
+- **AG-1（audit-98-g2 高价值优化）**：`ELECTION_CONCURRENCY` 2→5——慢时段单账号上游读 6–8s 时 5 候选一波完成（单轮 ≈ 最慢单账号时延，降幅约 60–65%），耗尽硬切关键路径与预取新鲜度同步受益；250ms stagger、35s 总预算、单飞共享读、缓存回退与取消语义零改动。新增波次回归（先红后绿：旧并发 2 三波 offsets 0/258/1014/1262/2021ms、总耗时 ~3000ms 红 → 并发 5 单波 ~2000ms 绿）。
+- **AG-2（新门禁 G1-12 检出的真实未脱敏出口）**：`runtime/agy-bridge.mjs` 顶层 catch 的 `process.stderr.write` 接入自包含零三方依赖 `sanitizeLogText`（邮箱/Bearer/Google ya29./1// 令牌/URL 凭据/密钥键值/≥32 位长秘密串先脱敏再限长 200）；真实进程级注入回归先红后绿（修复前 stderr 明文邮箱/Bearer/密钥红 → 修复后全脱敏且保留可行动诊断绿）；全文件横扫确认无其他裸错误出口；`server/runtime-assets.generated.ts` 经 `npm run generate:runtime` 同步再生成并通过 `embed --check`。
+- **L-5（SELF-CHECK 兼容三分法·旧宿主底线抬升）**：`requirements.paseo` `>=0.21.5` → `>=0.22.0`（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态底线同步；旧持久化数据兼容零改动。
+- **G1-14 母版同步**：`server/local-daemon-connection.ts` `redactAndCapLog` 严格限长（截断标记计入 maxLen）经 `sync-gates.mjs --apply` 同步；G1-11/G1-12 门禁模板（release 强制 --managed-install、check-log-sanitize 覆盖 process.write）同批同步。
+- **门禁**：先红后绿证据与全门禁、verify:ui 5 连跑记录见 `artifacts/optimize-check-97/fix-100c-sw-ag-dsh/`（不入 Git）。
+
 ## v0.7.19（2026-12-20）
 
 ### 派单 82-A：移动端设置页 L1 白屏根治 + 真实浏览器 UI 交互 E2E（G1）

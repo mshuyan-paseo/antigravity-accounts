@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-20`（派单 82-A：L1 根治 + REQ-01/REQ-07 补齐真实 UI E2E 绑定）
+- 最后更新：`2026-12-20`（派单 100-C：AG-1 选举并发 5 + AG-2 桥接顶层 stderr 脱敏 + L-5 底线 >=0.22.0）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -14,6 +14,7 @@
   1. 真实本机回环后台经严格配置校验（auto_refresh/startup_refresh/warmup 关闭、allow_lan_access=false、auth_mode=strict、端口非 7897）启动；账号端点错误令牌拒绝并关闭连接，契约主版本不符拒绝。
   2. 审计行仅含 op/脱敏邮箱/result/时间；成功走 stdout、失败走 stderr；伪造 op 经白名单归一为 unknown，绝不记录令牌或明文邮箱。
   3. 移动端 Settings → Antigravity 账号入口在宿主 PageLayout（contentContainer 仅 paddingBottom、内容 View 自动高度）内渲染自动高度 View，绝不嵌套 ScrollView flex:1（Yoga 下塌陷 0px 白屏，派单 82-A L1 根治）；桌面全屏路由保留自身有界滚动；双英雄卡、刷新额度、仅周额度排序、切号确认取消/确认在真实无头浏览器中真实点击可达，离线/缓存降级横幅像素可见（G1）。
+  4. 派单 100-C AG-2（新门禁 G1-12 检出的真实未脱敏出口根治）：桥接 `runtime/agy-bridge.mjs` 顶层 catch 的 `process.stderr.write` 经自包含零三方依赖 `sanitizeLogText` 漏斗——先脱敏（邮箱、Bearer、Google ya29./1// 令牌、URL 凭据、api_key/token/secret/password 键值、≥32 位长秘密串）再限长 200 字符，真实进程级注入验证 stderr 绝不出现明文敏感串且保留可行动诊断；全文件横扫无其他裸错误出口（结构化 auto-continue/open-retry 日志按构造脱敏，stdout 为 ACP/透传数据面非错误日志）。嵌入镜像 `server/runtime-assets.generated.ts` 经 `npm run generate:runtime` 同步再生成并通过 `embed --check`。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/account-provider.test.ts` :: `auth: wrong token is rejected with UNAUTHORIZED`
@@ -25,6 +26,7 @@
   - `tests/browser/ui.test.mjs` :: `A2: 切号确认 Modal`
   - `tests/ui-structure/antigravity-accounts.structure.test.tsx` :: `移动端设置入口：自动高度 View 渲染双英雄卡`
   - `tests/ui-structure/antigravity-accounts.structure.test.tsx` :: `移动端屏幕：活体态顶部 ActiveHeroCard(5h) + WeeklySummaryHeroCard(全池周) 同时展示`
+  - `tests/bridge-launch.test.ts` :: `AG-2: top-level catch stderr is sanitized`
 
 ### REQ-02：额度耗尽自动切号并安全续接原会话
 - 状态：`active`
@@ -33,11 +35,13 @@
 - 验收场景与真实宿主契约：
   1. 真实选举核心 `electAccount` 在 0% 触发切号、<=10% 仅预警、>10% 保持；空额度读失败（EMPTY_QUOTA）绝不锁定账号或阻断自动化，按有界 store 重试后确认通知并选号。
   2. 切号事务前向-only：写凭据前关闭失败重试不回滚原账号，耗尽落 recovery；写后部分重载失败仅重试失败会话不重写凭据。
+  3. 派单 100-C AG-1（audit-98-g2 高价值优化）：选举预取采样并发 `ELECTION_CONCURRENCY` 2→5——慢时段单账号上游读 6–8s 时 5 候选一波完成（单轮 ≈ 最慢单账号时延，降幅约 60–65%），不再三波叠加 ~18–24s；250ms stagger、35s 总预算、单飞共享读、缓存回退与取消语义全部保留；波次回归以 1000ms 单读锁定「5 候选全部在 stagger 日程内启动、单波总耗时 ≈2000ms」（旧并发 2 三波 ~3000ms 红基线在案）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/election.test.ts` :: `triggers switch only at 0%, warns at <= 10%, keeps above 10%`
   - `tests/auto-switch-chain.test.ts` :: `EMPTY_QUOTA never gates automation`
   - `tests/transaction.test.ts` :: `normal auto-switch interrupts running turn after 5s, persists cooldown, reloads, and resumes once`
+  - `tests/election-budget.test.ts` :: `AG-1: election sampling starts all 5 candidates`
 
 ### REQ-03：切号闸门拒绝的消息持久登记并恰好一次补发
 - 状态：`active`
@@ -134,6 +138,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`（派单 100-C，R31，基线 dev `133ae1c` / v0.7.19，仅推 dev 不发版）：① AG-1 选举预取并发 2→5（quota-store.ts ELECTION_CONCURRENCY），慢时段 5 候选一波完成，stagger/预算/单飞/缓存/取消语义零改动，新增波次回归（先红后绿：旧并发 2 三波 offsets 0/258/1014/1262/2021ms 红 → 并发 5 单波 ~2000ms 绿）。② AG-2 新门禁 G1-12 检出的真实未脱敏出口根治：agy-bridge.mjs 顶层 catch process.stderr.write 接入自包含 sanitizeLogText（邮箱/Bearer/Google 令牌/URL 凭据/密钥键值/长秘密串先脱敏再限长 200），真实进程级注入回归先红后绿；全文件横扫确认无其他裸错误出口；runtime-assets.generated.ts 同步再生成并通过 embed --check。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态底线同步；G1-14 共享 local-daemon-connection.ts redactAndCapLog 严格限长经 sync-gates 母版同步。REQ-01/REQ-02 增补验收场景并绑定新测试。
 - `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-01 unhandledRejection 全量根除）、REQ-05（G3-04 hostProblem 永久/瞬时区分）、REQ-06（G3-05 Windows 令牌文件 ACL 收紧）；REQ-03 增补 G3-02 并发串行化验收与测试绑定；REQ-01/02/07 为历史需求忠实还原（待用户核对）。对应提交：dispatch 51-C dev 修复（G3-01/02/04/05/06 + G3-06 测试非 ASCII tmpdir 健壮性）。
 - `2026-12-20`（派单 65-C）：新增 REQ-08（R2-G3-01 quota-stop 登记持久 spool 与恰好一次重放，与闸门 spool 同型复用）；修订 REQ-05 原始需求与验收场景 3（R2-G3-02 辅助端点启动失败纳入独立有界重试，保持不降级 launch 管理语义），绑定 tests/provider-start-retry.test.ts 与 tests/quota-stop-spool.test.ts。对应提交：dispatch 65-C dev 修复（R2-G3-01/02）。
 - `2026-12-20`（派单 82-A）：L1 根治——移动端设置入口与桌面全屏路由解耦（新增 AccountsSettingsScreen 自动高度 View，宿主 PageLayout 负责滚动；AccountsScreen 保留自身 ScrollView），结构/注册测试中锁定旧缺陷设计的断言按派单契约修正（非削弱）；新增真实无头浏览器 DOM 渲染 + 真实点击 E2E（tests/browser，仅 devDependencies 引入 playwright-core + react-dom，系统 Edge 无头回退），REQ-01 补齐 UI 真实 E2E 与设置入口布局契约绑定（验收场景 3），REQ-07 补齐离线/缓存降级 UI 绑定（验收场景 3）；verify:ui 串入 npm test。对应提交：dispatch 82-A dev 修复（L1 + G1）。

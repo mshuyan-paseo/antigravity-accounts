@@ -63,8 +63,8 @@ test("election sampling ends within the total budget; unfinished candidates fall
   for (const id of ["a", "b", "c", "d"]) {
     assert.equal(store.getUnavailability(id), undefined, "budget cutoff must never lock an account");
   }
-  // Concurrency 2 with a 250ms stagger: the 150ms budget fires before the second worker
-  // starts, so the queued accounts are never read at all.
+  // Concurrency 5 (派单 100-C AG-1) with a 250ms stagger: the 150ms budget fires before the
+  // second worker starts, so the queued accounts are never read at all.
   assert.equal(calls.get("c"), undefined, "queued accounts must not start after the budget fired");
   assert.equal(calls.get("d"), undefined, "queued accounts must not start after the budget fired");
   assert.ok((calls.get("a") ?? 0) <= 1 && (calls.get("b") ?? 0) <= 1, "no retry may start after the abort");
@@ -200,4 +200,36 @@ test("external abort cancels in-flight sampling immediately and clears every tim
     globalThis.setTimeout = origSet;
     globalThis.clearTimeout = origClear;
   }
+});
+
+/**
+ * 派单 100-C AG-1（audit-98-g2 高价值优化）：选举预取并发 2→5，慢时段单轮 ~20s→约 6–8s。
+ * 本用例以 1000ms 单账号上游读放大波次差异：并发 5 + 250ms stagger 时 5 个候选的读取全部在
+ * 0/250/500/750/1000ms 的 stagger 日程内启动（一波），总耗时 ≈ 1000+1000=2000ms；
+ * 旧并发 2 需三波——第 5 个候选要等前两波读完（~2000ms）才启动，总耗时 ~3000ms → 本用例红。
+ * 250ms stagger、35s 总预算、单飞共享读、缓存回退与取消语义全部保留（本文件其余用例锁定）。
+ */
+test("AG-1: election sampling starts all 5 candidates within one concurrency-5 wave", { timeout: 12_000 }, async () => {
+  const starts: number[] = [];
+  const store = new QuotaStore({
+    async listAccounts() { return accounts(["active", "a", "b", "c", "d", "e"]); },
+    async fetchQuota() {
+      starts.push(performance.now());
+      await realSleep(1_000);
+      return quota(now0);
+    },
+  }, { now: () => now0 });
+  await store.syncAccounts();
+  const started = performance.now();
+  const samples = await store.sampleCandidatesForElection("active");
+  const elapsed = performance.now() - started;
+  assert.equal(samples.length, 5);
+  assert.ok(samples.every((s) => s.source === "live"), "all five candidates must be sampled live in one wave");
+  assert.equal(starts.length, 5);
+  // 一波：全部读取在 stagger 日程内启动（4×250ms=1000ms + 250ms 抖动余量）；
+  // 并发 2 时第 5 个候选须等前两波（~2000ms）→ 红。
+  const offsets = starts.map((s) => s - started);
+  assert.ok(Math.max(...offsets) <= 1_250, `all five reads must start within one stagger wave, offsets=${offsets.map((o) => Math.round(o)).join(",")}ms`);
+  // 总耗时 ≈ stagger 1000ms + 单读 1000ms（+余量）；并发 2 三波 ≈ 3000ms → 红。
+  assert.ok(elapsed < 2_600, `one wave must finish near 2000ms, took ${Math.round(elapsed)}ms`);
 });
