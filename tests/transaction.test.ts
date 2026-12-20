@@ -2862,3 +2862,293 @@ test("v0.7.5 R1 (engine): a held auto-continue turn is interrupted via the trans
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+// ===== R34（派单 106-C）：status="error" 软额度会话的五条切号/续跑路径与最坏时序竞态 =====
+// 软额度通知经桥接同步转译为 -32042 turn_failed（Paseo 0.22.1 acp-agent.js:1582 →
+// finalizeForegroundTurn lifecycle="error" + raiseErrorAttention），守护层登记为未确认
+// quota-notice，实测确认后才切号续跑。以下用例锁定错误态会话在全部路径下的闭环。
+
+/** error 态会话夹具：失败回合只留下未消费的 user_message（无输出），activeTurn 已结算清空。 */
+function addErrorSession(h: ReturnType<typeof makeHarness>, id: string, turnId: string) {
+  h.addAgent(id, "error", `native-${id}`, "gemini-4-neon");
+  h.agents.get(id)!.entries = [{ turnId, seqEnd: 10, item: { type: "user_message" } }];
+}
+
+test("R34-T1 路径1+兜底去重：无切号时错误态保持，未确认通知不派发，IPC/钩子双登记幂等，硬错误原位升级", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-path1-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1");
+    const engine = h.createEngine();
+    await engine.initialize();
+    const input = {
+      agentId: "s1", turnId: "turn-q1", origin: "quota-notice" as const, nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    };
+    await engine.recordQuotaStop(input);
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, false, "软额度通知绝不提前确认");
+    // 兜底登记：IPC onQuotaStop 与 agent.turn.after 钩子同 agentId+turnId 双登记幂等去重。
+    await engine.recordQuotaStop(input);
+    assert.equal(h.state.current.pendingResumes.length, 1, "双登记不产生重复条目");
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, false);
+
+    // 全池 0 额度：实测确认后也不派发续跑（同账号未 verified 返回 + 无正余额），错误态不被误清。
+    h.setQuota("acct-a", 0, 0);
+    h.setQuota("acct-b", 0, 0);
+    h.setQuota("acct-c", 0, 0);
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, true, "0% 实测确认");
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 0, "无切号绝不盲目续跑");
+    assert.equal(h.agents.get("s1")!.status, "error", "错误态保持，等待切号或用户手动发消息");
+    assert.equal(h.writeCalls.length, 0, "通知本身不触发切号");
+    assert.equal(h.state.current.pendingResumes.length, 1, "已确认条目保留等待切号后续跑");
+
+    // 同回合后续硬额度错误：原位升级 quota-error 立即确认（既有语义不变）。
+    await engine.recordQuotaStop({ ...input, origin: "quota-error" });
+    assert.equal(h.state.current.pendingResumes.length, 1);
+    assert.equal(h.state.current.pendingResumes[0]?.origin, "quota-error");
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R34-T2 路径2：实测确认 → 自动切号重载 error 会话 → 自动续跑恰好一次恢复运行态", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-path2-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1", turnId: "turn-q1", origin: "quota-notice", nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    });
+    h.setQuota("acct-a", 0, 0);
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, true);
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.ok(tx!.ids.includes("s1"), "已确认软额度 error 会话纳入重载集合");
+    assert.ok(h.reloadCalls.includes("s1"), "error 会话被重载到新账号");
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+    assert.equal(h.agents.get("s1")!.status, "idle", "重载后 lifecycle=idle（注意力保留由宿主负责）");
+
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 1, "自动续跑恰好一次");
+    assert.equal(h.sentMessages[0]?.agentId, "s1");
+    assert.equal(h.sentMessages[0]?.text, CONTINUATION_PROMPT);
+    assert.equal(h.state.current.pendingResumes.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R34-T3 路径3竞态A：未确认 quota-notice 的 error 会话遇其他原因自动切号，连接桥接被 closeAll 关闭后纳入重载集合", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-race-a-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1", turnId: "turn-q1", origin: "quota-notice", nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    });
+    // 不调 reconcile：通知保持未确认（切号期间 tick 的实测确认被 engine.inFlight 阻塞）。
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.ok(tx!.ids.includes("s1"), "连接桥接的 error 会话经 seenBridgedIds 纳入重载集合");
+    assert.ok(h.reloadCalls.includes("s1"));
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+    const notice = h.state.current.pendingResumes.find((r) => r.agentId === "s1");
+    assert.equal(notice?.confirmed, false, "切号本身绝不确认软额度通知");
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 0, "未确认通知不派发续跑");
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R34-T4 路径3竞态B（最坏时序）：重载失败落 closed 的未确认通知会话绝不被 prune 误裁剪，恢复轮重载核验", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-race-b-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1", turnId: "turn-q1", origin: "quota-notice", nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    });
+    // 最坏时序：s1 重载在关闭旧会话后失败（Paseo reopenAgentSession catch 分支 emitClosedAgent），
+    // 宿主快照落 closed；通知仍未确认。恢复轮的 prune 不得把有待确认通知的会话裁掉。
+    h.reloadFailIds = new Set(["s1"]);
+    h.reloadHook = (id) => { if (id === "s1") h.agents.get("s1")!.status = "closed"; };
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const first = await engine.waitSettled();
+    assert.equal(first?.phase, "recovery");
+    assert.equal(first?.outcomes["s2"]?.verified, true);
+    assert.equal(h.agents.get("s1")!.status, "closed");
+
+    h.reloadFailIds = new Set();
+    await engine.retryRecovery();
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.ok(tx!.ids.includes("s1"), "未确认 quota-notice 会话不得被 #pruneInactiveTxIds 误裁剪");
+    assert.equal(tx?.outcomes["s1"]?.verified, true, "恢复轮重载并核验成功");
+    assert.ok(h.reloadCalls.filter((id) => id === "s1").length >= 2, "s1 至少经历失败+恢复两次重载");
+    assert.equal(h.state.current.pendingResumes.find((r) => r.agentId === "s1")?.confirmed, false, "实测确认仍待 reconcile，切号不越权确认");
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R34-T5 路径3竞态C：桥接短暂脱离时 closeAll 的关闭清单仍是重载集合权威（迟到连接不逃逸）", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-race-c-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1", turnId: "turn-q1", origin: "quota-notice", nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    });
+    // drain 列表里桥接暂时脱离，但 closeAll 实际杀掉了它：关闭清单合并进重载集合。
+    h.bridges.delete("s1");
+    h.closeBridgesResultIds = ["s1", "s2"];
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.ok(tx!.ids.includes("s1"), "closeAll 关闭的会话必须纳入重载集合");
+    assert.ok(h.reloadCalls.includes("s1"));
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R34-T6 路径3竞态D：桥接已脱离且无关闭清单提示时，未确认通知的 error 会话仍纳入重载集合", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-race-d-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1");
+    h.addAgent("s2", "idle", "native-s2", "gemini-4-neon");
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1", turnId: "turn-q1", origin: "quota-notice", nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    });
+    // 通知到达后桥接断开（agy 崩溃/控制 socket 掉线）：error 会话无桥接、无关闭清单提示，
+    // 仍必须随切号重载到新账号，不得遗留死进程态。
+    h.bridges.delete("s1");
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.ok(tx!.ids.includes("s1"), "未确认通知的 error 会话经保护集纳入 live/重载集合");
+    assert.ok(h.reloadCalls.includes("s1"));
+    assert.equal(tx?.outcomes["s1"]?.verified, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R34-T7 路径4：手动切号重载全部 error 会话；有已确认待续跑则自动续跑，切到 0 额度号不误发，无待续跑等用户手动发消息", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-path4-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1"); // 无待续跑登记
+    addErrorSession(h, "s2", "turn-q2"); // 有已确认待续跑
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s2", turnId: "turn-q2", origin: "quota-notice", nativeIds: ["native-s2"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    });
+    h.setQuota("acct-a", 0, 0);
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes[0]?.confirmed, true);
+
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.ok(h.reloadCalls.includes("s1"), "manualErrorIds 重载无登记的 error 会话");
+    assert.ok(h.reloadCalls.includes("s2"));
+    await engine.processResumes();
+    assert.deepEqual(h.sentMessages.map((m) => m.agentId), ["s2"], "仅已确认待续跑自动续跑");
+    assert.equal(h.state.current.pendingResumes.length, 0);
+    // s1 无待续跑：重载后等用户手动发消息恢复（宿主 turn_started 清除错误注意力）。
+    assert.equal(h.agents.get("s1")!.status, "idle");
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R34-T8 路径4边界：手动切到 0 额度号，已确认待续跑不误发（正余额核验拦截）", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-path4-zero-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1");
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1", turnId: "turn-q1", origin: "quota-notice", nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    });
+    h.setQuota("acct-a", 0, 0);
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    h.setQuota("acct-b", 0, 0); // 手动目标也是 0 额度
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false });
+    const tx = await engine.waitSettled();
+    assert.equal(tx?.phase, "ready");
+    assert.ok(h.reloadCalls.includes("s1"));
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 0, "0 额度目标绝不盲目续跑");
+    assert.equal(h.state.current.pendingResumes.length, 1, "待续跑保留，等额度恢复或用户处理");
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R34-T9 路径5：假阳性软额度通知被实测证伪即删除，绝不触发误切号，错误态交由用户手动恢复", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r34-path5-"));
+  try {
+    const h = makeHarness(dir);
+    addErrorSession(h, "s1", "turn-q1");
+    const engine = h.createEngine();
+    await engine.initialize();
+    await engine.recordQuotaStop({
+      agentId: "s1", turnId: "turn-q1", origin: "quota-notice", nativeIds: ["native-s1"],
+      failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+      lastUserMessageAt: "2026-11-26T05:59:00.000Z",
+    });
+    // 新鲜健康读数（observedAt 晚于通知）证伪软额度提示。
+    h.setQuota("acct-a", 0.5, 0.8);
+    await engine.reconcileQuotaNotices("acct-a@example.test");
+    assert.equal(h.state.current.pendingResumes.length, 0, "证伪即删除待续跑条目");
+    assert.equal(h.writeCalls.length, 0, "绝不触发误切号");
+    assert.equal(h.agents.get("s1")!.status, "error", "错误态保持，等用户手动发消息恢复");
+    await engine.processResumes();
+    assert.equal(h.sentMessages.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

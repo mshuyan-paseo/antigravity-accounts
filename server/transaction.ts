@@ -1509,9 +1509,7 @@ export class SwitchEngine {
           if (b.agentId) seenBridgedIds.add(b.agentId);
         }
 
-        const pendingQuotaIds = new Set(
-          this.#deps.state.current.pendingResumes.filter((r) => r.confirmed && r.origin !== "switch").map((r) => r.agentId),
-        );
+        const pendingQuotaIds = this.#quotaProtectedIds();
         const live = sessions.filter((s) =>
           !s.archived &&
           (pendingQuotaIds.has(s.id) ? true : s.status !== "closed" && (s.status !== "error" || currentTx.ids.includes(s.id))),
@@ -1915,9 +1913,7 @@ export class SwitchEngine {
     if (sessions === null) return { tx, pruned: false, uncertainIds: [] };
     const uncertainIds: string[] = [];
     const sessionById = new Map(sessions.map((s) => [s.id, s]));
-    const pendingQuotaIds = new Set(
-      this.#deps.state.current.pendingResumes.filter((r) => r.confirmed && r.origin !== "switch").map((r) => r.agentId),
-    );
+    const pendingQuotaIds = this.#quotaProtectedIds();
     const toPrune: string[] = [];
     for (const id of tx.ids) {
       if (outcomes[id]?.verified || outcomes[id]?.skipped) continue;
@@ -1961,9 +1957,7 @@ export class SwitchEngine {
     const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
     let currentTx = pruneRes.tx;
     const uncertainIds = new Set(pruneRes.uncertainIds);
-    const pendingQuotaIds = new Set(
-      this.#deps.state.current.pendingResumes.filter((r) => r.confirmed && r.origin !== "switch").map((r) => r.agentId),
-    );
+    const pendingQuotaIds = this.#quotaProtectedIds();
     const isSettled = (id: string) => Boolean(outcomes[id]?.verified || outcomes[id]?.skipped);
 
     const settleSuccess = async (): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[]; verifyStartedAt: number }> => {
@@ -2428,6 +2422,23 @@ export class SwitchEngine {
 
   async #markSent(resume: PendingResume): Promise<void> {
     await this.#removePending(resume.agentId, resume.turnId, true);
+  }
+
+  /**
+   * R34（派单 106-C）：切号期间受保护的会话集合——live 过滤、#pruneInactiveTxIds 与
+   * #reloadAndVerify 的 session-missing 判定共用同一权威口径：
+   * - 已确认的非 switch 待续跑（历史语义不变）；
+   * - 尚未实测确认的 quota-notice：桥接已把软额度提示转译为 -32042 turn_failed，会话落
+   *   status="error"（重载失败时可能落 closed）。即使确认尚未完成，切号也必须把该会话
+   *   纳入重载集合，且不得在恢复轮被当作死会话裁剪，否则会话被遗留在旧账号死进程态。
+   *   通知本身的确认/证伪仍由 reconcileQuotaNotices 独立裁决，保护集不越权确认。
+   */
+  #quotaProtectedIds(): Set<string> {
+    return new Set(
+      this.#deps.state.current.pendingResumes
+        .filter((r) => (r.confirmed && r.origin !== "switch") || (r.origin === "quota-notice" && !r.confirmed))
+        .map((r) => r.agentId),
+    );
   }
 
   async #removePending(agentId: string, turnId: string, addSentDedup: boolean): Promise<void> {

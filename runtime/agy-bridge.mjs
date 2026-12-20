@@ -7,6 +7,24 @@ import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
+// R34（派单 106-C）：软额度提示（助手文本 + 正常 end_turn）必须同步转译为 JSON-RPC 错误，
+// 让 Paseo 以 turn_failed 结算（lifecycle 落 error 并 raiseErrorAttention），灵动岛立即报
+// 出错而非假已完成。-32042 为 JSON-RPC 服务端自定义码；data.source/kind 供守护层区分
+// 转译的软额度通知与真实硬额度错误（后者保持原码直接确认）。消息只取 noticeText 末尾
+// 提示行并经 redactDiagnostic 脱敏限长，绝不携带前置正文。
+// 放置于文件头部且注释不含增补平面字符：check-log-sanitize 的朴素 masker 以 UTF-16 索引
+// 操作 Array.from 结果，emoji 会造成索引错位；头部区域解析正确，不干扰其配对。
+const QUOTA_NOTICE_ERROR_CODE = -32042;
+function toQuotaNoticeErrorFrame(id, req) {
+  const lines = String(req?.noticeText ?? '').trimEnd().split(/\r?\n/u);
+  const message = redactDiagnostic(lines.at(-1) ?? '') || 'Account quota limit reached.';
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: QUOTA_NOTICE_ERROR_CODE, message, data: { source: 'agy-bridge', kind: 'quota-notice' } },
+  };
+}
+
 const [directory, executable, ...args] = process.argv.slice(2);
 const agentId = process.env.AGY_ACCOUNT_MANAGER_AGENT_ID || process.env.PASEO_AGENT_ID || null;
 const isAcp = args.includes('acp');
@@ -1540,27 +1558,34 @@ async function runAcp(resolvedPath) {
       sessions.delete(req.sessionId);
     }
 
+    // R34：命中软额度通知时，用同步 JSON-RPC 错误帧替代原 end_turn 帧进入后续全部分支——
+    // 外层跳过 maybeContinueOnEndTurn 直接输出错误；内层经 frame.error 分支以结构化错误
+    // 结算外层（settleOuter 完整保留 code/message/data 并替换为 ctx.outerId）。IPC 通知照发。
+    let effectiveFrame = frame;
     if (req?.quotaSessionId) {
       if (isQuotaError(frame)) emitQuotaStop(req.quotaSessionId, 'error');
-      else if (isQuotaNotice(frame, req)) emitQuotaStop(req.quotaSessionId, 'notice');
+      else if (isQuotaNotice(frame, req)) {
+        emitQuotaStop(req.quotaSessionId, 'notice');
+        effectiveFrame = toQuotaNoticeErrorFrame(frame.id, req);
+      }
     }
 
     // v0.7.4：内层续跑响应由续跑状态机结算外层；外层 end_turn 命中特征时扣住响应。
     if (req?.isInner) {
       const ctx = continuations.get(req.sessionId);
-      if (ctx && ctx.innerKey === reqKey) handleInnerResponse(ctx, req, frame);
+      if (ctx && ctx.innerKey === reqKey) handleInnerResponse(ctx, req, effectiveFrame);
       // ctx 已结算（中止兜底先到）时丢弃迟到的内层响应：私有 id 从未暴露给 Paseo。
       publish();
       return;
     }
-    if (req?.method === 'session/prompt' && !frame.error && frame.result?.stopReason === 'end_turn' &&
-        maybeContinueOnEndTurn(req, frame, reqKey)) {
+    if (req?.method === 'session/prompt' && !effectiveFrame.error && effectiveFrame.result?.stopReason === 'end_turn' &&
+        maybeContinueOnEndTurn(req, effectiveFrame, reqKey)) {
       publish();
       return;
     }
 
-    let outLine = line;
-    let outFrame = frame;
+    let outLine = effectiveFrame === frame ? line : JSON.stringify(effectiveFrame);
+    let outFrame = effectiveFrame;
     if (req && SESSION_OPEN.has(req.method) && !frame.error && isObj(frame.result)) {
       // A1：recoveryConfig 补丁条件升级为 !hasModelConfig——非空但缺 model 的 [mode] 同样补齐。
       if (RECOVERY_METHODS.has(req.method) && req.recoveryConfig && !hasModelConfig(frame.result.configOptions)) {

@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-20`（派单 104-Rel-B 续做：Windows 原子 rename 瞬时锁共享原语 renameAtomic 根治；前次：派单 100-C AG-1/AG-2/L-5）
+- 最后更新：`2026-12-21`（派单 106-C R34：软额度用尽同步转译出错态与切号续跑恢复；前次：派单 104-Rel-B 续做 renameAtomic 根治）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -133,6 +133,36 @@
   - `tests/runtime-paths.test.ts` :: `renameAtomic win32 transient EPERM/EACCES/EBUSY retries with bounded backoff then succeeds`
   - `tests/runtime-paths.test.ts` :: `renameAtomic win32 persistent EPERM exhausts retries and rethrows the original error object`
 
+### REQ-09：软额度用尽同步转译出错态，实测确认防绕过，切号/续跑全路径恢复
+- 状态：`active`
+- 来源：用户原始指令（2026-12-21 `paseo-island/dispatch-106c-r34-ag-quota-error.md` R34；用户反馈：账号额度用尽时手机灵动岛弹「已完成」🟢，实际应报「出错」🔴）。
+- 原始需求：账号额度用尽时灵动岛应报「出错」（复用既有错误态）而非假「已完成」；无切号或切号未续跑时保持出错态；自动或手动切号并续跑（含自动续跑与手动发消息）后自动恢复为运行中及后续真实状态。软额度通知必须经实时额度 API 实测确认，不得绕过；假阳性证伪不得误切号。
+- 验收场景与真实宿主契约：
+  1. 桥接同步转译（真实子进程进程级验证）：外层 session/prompt 命中软额度尾文本特征（agy 1.5.31/1.6.x scoped/credits/legacy 措辞）时，原 end_turn 帧被替换为 JSON-RPC 错误 `{ code: -32042, message: <末尾提示行经 redactDiagnostic 脱敏限长>, data: { source: 'agy-bridge', kind: 'quota-notice' } }` 同步输出，绝不向下游转发 end_turn；内层自动续跑命中软额度同样以该错误结算外层（settleOuter 保留 code/message/data 并替换为外层 id）。Paseo 0.22.1 契约（acp-agent.js:1582 summarizeACPRequestError → turn_failed(code="-32042") → finalizeForegroundTurn lifecycle="error" + raiseErrorAttention；lifecycle/index.js:296 agent.turn.after outcome.failed）使灵动岛 classify.ts 错误态优先报 🔴。普通回复、代码块/引用内额度文本、noticeExcluded 一律保持 end_turn 不误杀；硬额度错误帧保持原码不重转译。
+  2. 实测确认防绕过：守护层导出 `BRIDGE_QUOTA_NOTICE_ERROR_CODE="-32042"` 与 `isBridgeQuotaNoticeFailure`；`isExplicitQuotaFailure`/`isQuotaSuspectFailure` 均排除该码（不刷 quota-suspect 日志）；agent.turn.after 优先把 -32042 失败登记为未确认 quota-notice（绝不写 quota-error、绝不提前确认），强制活体 polling 经 reconcileQuotaNotices 实测裁决；IPC onQuotaStop 热重载丢失时钩子兜底登记，同 agentId+turnId 幂等去重；硬额度错误保持 quota-error 立即确认。
+  3. status="error" 会话五条路径闭环（含最坏时序竞态）：①无切号（关闭自动切号或全池 0 额度）保持出错态不误清；②实测确认→自动切号纳入重载集合→重载到新号→允许 ["idle","closed","error"] 补发续跑恢复运行态；③未确认 quota-notice 遇其他原因自动切号：连接桥接经 seenBridgedIds/closeAll 关闭清单纳入重载集合，桥接脱离或重载失败落 closed 时经统一保护集（#quotaProtectedIds：已确认非 switch + 未确认 quota-notice）仍纳入 live/重载集合且 #pruneInactiveTxIds 不误裁剪；④手动切号 manualErrorIds 重载全部出错会话，有已确认待续跑则自动续跑、切到 0 额度号正余额核验拦截不误发、无待续跑等用户手动发消息；⑤假阳性被新鲜健康读数证伪即删除条目，绝不触发误切号。切号重载保留错误注意力（reopenAgentSession preservedAttention），新回合 turn_started 清除错误注意力并置 running（agent-manager.js:6047-6050），灵动岛自动恢复 🔵 及后续真实状态。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/quota-notice-bridge.test.ts` :: `R34-B1: outer soft-quota end_turn is translated to a synchronous -32042 JSON-RPC error (all agy wordings)`
+  - `tests/quota-notice-bridge.test.ts` :: `R34-B2: inner auto-continue hitting a soft-quota notice settles the OUTER turn with the same -32042 error`
+  - `tests/quota-notice-bridge.test.ts` :: `R34-B3: normal replies, fenced/quoted/mid-text quota references and noticeExcluded keep end_turn (no false kill)`
+  - `tests/quota-notice-bridge.test.ts` :: `R34-B4: translated error message is the redacted final notice line only (whitespace collapsed, bounded, no prefix leakage)`
+  - `tests/quota-notice-bridge.test.ts` :: `R34-B5: hard quota error frames keep their original code and are NOT retranslated to -32042`
+  - `tests/quota-notice-gate.test.ts` :: `R34-G1: BRIDGE_QUOTA_NOTICE_ERROR_CODE and isBridgeQuotaNoticeFailure are exported and match only the trimmed -32042 code`
+  - `tests/quota-notice-gate.test.ts` :: `R34-G2: isExplicitQuotaFailure excludes the bridge notice code even with quota-shaped message text`
+  - `tests/quota-notice-gate.test.ts` :: `R34-G3: isQuotaSuspectFailure excludes the bridge notice code (no unmatched-warning spam)`
+  - `tests/quota-notice-gate.test.ts` :: `R34-G4 wiring: agent.turn.after prioritizes the bridge notice as UNCONFIRMED quota-notice with forced live polling`
+  - `tests/quota-notice-gate.test.ts` :: `R34-G5 wiring: isExplicitQuotaFailure and isQuotaSuspectFailure both exclude the bridge notice code at the root`
+  - `tests/transaction.test.ts` :: `R34-T1 路径1+兜底去重：无切号时错误态保持，未确认通知不派发，IPC/钩子双登记幂等，硬错误原位升级`
+  - `tests/transaction.test.ts` :: `R34-T2 路径2：实测确认 → 自动切号重载 error 会话 → 自动续跑恰好一次恢复运行态`
+  - `tests/transaction.test.ts` :: `R34-T3 路径3竞态A：未确认 quota-notice 的 error 会话遇其他原因自动切号，连接桥接被 closeAll 关闭后纳入重载集合`
+  - `tests/transaction.test.ts` :: `R34-T4 路径3竞态B（最坏时序）：重载失败落 closed 的未确认通知会话绝不被 prune 误裁剪，恢复轮重载核验`
+  - `tests/transaction.test.ts` :: `R34-T5 路径3竞态C：桥接短暂脱离时 closeAll 的关闭清单仍是重载集合权威（迟到连接不逃逸）`
+  - `tests/transaction.test.ts` :: `R34-T6 路径3竞态D：桥接已脱离且无关闭清单提示时，未确认通知的 error 会话仍纳入重载集合`
+  - `tests/transaction.test.ts` :: `R34-T7 路径4：手动切号重载全部 error 会话；有已确认待续跑则自动续跑，切到 0 额度号不误发，无待续跑等用户手动发消息`
+  - `tests/transaction.test.ts` :: `R34-T8 路径4边界：手动切到 0 额度号，已确认待续跑不误发（正余额核验拦截）`
+  - `tests/transaction.test.ts` :: `R34-T9 路径5：假阳性软额度通知被实测证伪即删除，绝不触发误切号，错误态交由用户手动恢复`
+
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
@@ -142,6 +172,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`（派单 106-C，R34，基线 dev `6b933b2d` / v0.7.20，仅推 dev 不发版）：新增 REQ-09。① runtime/agy-bridge.mjs 软额度 end_turn 同步转译为 -32042 脱敏 JSON-RPC 错误（QUOTA_NOTICE_ERROR_CODE/toQuotaNoticeErrorFrame），外层跳过续跑判定直接输出、内层自动续跑经 frame.error 分支以结构化错误结算外层，全文件横扫无绕过出口；② index.server.ts 导出 BRIDGE_QUOTA_NOTICE_ERROR_CODE/isBridgeQuotaNoticeFailure，isExplicitQuotaFailure/isQuotaSuspectFailure 排除该码，agent.turn.after 优先登记未确认 quota-notice 并强制活体 polling（IPC 丢失兜底、幂等去重）；③ server/transaction.ts 系统审计五条路径后确认两处真实竞态缺口并以统一保护集 #quotaProtectedIds 根因修复（live 过滤/#pruneInactiveTxIds/#reloadAndVerify 三处同口径：未确认 quota-notice 会话不误裁剪、桥接脱离仍纳入重载集合）。先红后绿：红基线 10 红（桥接 3+门控 5+事务 2）落盘 artifacts/wave5/r34-ag/red-baseline.txt（不入 Git）；跨仓只读核验 paseo-island-reporter/session-workbench/dsh-orchestrator 均无需改代码。REQ-02 的切号续跑语义不变，REQ-09 为其软额度出错态前置与恢复闭环。
 - `2026-12-20`（派单 104-Rel-B 续做，R31，基线 dev `66afc81` / v0.7.19）：同一区域二次复发的 Windows 原子 rename 瞬时锁根治（v0.7.19 wincred EBUSY / 本轮 wincred prepare stage EPERM，Defender/NTFS 瞬时文件锁）：`server/runtime-paths.ts` 新增共享原语 `renameAtomic`（仅 win32 对 EPERM/EACCES/EBUSY 按 [25,50,100,200,400]ms 有界退避重试，共 6 次尝试、总等待 ≤775ms；非锁错误与非 win32 立即抛出/单次调用；达上限原样重抛原始错误对象），统一改调 server/ 下全部 6 处 `await rename(...)`（stageRuntimeFile、wincred 助手重建、bootstrap-tools atomicWriteFile 与可执行文件替换、state #writeAtomic、blocked-prompts spool），清理不再使用的 rename 导入。新增确定性单测 `tests/runtime-paths.test.ts`（注入 renameFn + 零延迟 sleepFn，先红后绿，红基线落盘不入 Git），绑定 REQ-04/REQ-08。对应提交：dispatch 104-Rel-B 续做 dev 修复。
 - `2026-12-20`（派单 100-C，R31，基线 dev `133ae1c` / v0.7.19，仅推 dev 不发版）：① AG-1 选举预取并发 2→5（quota-store.ts ELECTION_CONCURRENCY），慢时段 5 候选一波完成，stagger/预算/单飞/缓存/取消语义零改动，新增波次回归（先红后绿：旧并发 2 三波 offsets 0/258/1014/1262/2021ms 红 → 并发 5 单波 ~2000ms 绿）。② AG-2 新门禁 G1-12 检出的真实未脱敏出口根治：agy-bridge.mjs 顶层 catch process.stderr.write 接入自包含 sanitizeLogText（邮箱/Bearer/Google 令牌/URL 凭据/密钥键值/长秘密串先脱敏再限长 200），真实进程级注入回归先红后绿；全文件横扫确认无其他裸错误出口；runtime-assets.generated.ts 同步再生成并通过 embed --check。③ L-5 manifest 底线 >=0.21.5 → >=0.22.0（四机统一 0.22.1；本仓生产代码无 <0.22.0 降级分支，横扫确认），OVERVIEW 现时态底线同步；G1-14 共享 local-daemon-connection.ts redactAndCapLog 严格限长经 sync-gates 母版同步。REQ-01/REQ-02 增补验收场景并绑定新测试。
 - `2026-12-20`：首次建立需求档案（依据 requirements-spec.md 与 AGENTS.md 新增约束）。新增 REQ-04（G3-01 unhandledRejection 全量根除）、REQ-05（G3-04 hostProblem 永久/瞬时区分）、REQ-06（G3-05 Windows 令牌文件 ACL 收紧）；REQ-03 增补 G3-02 并发串行化验收与测试绑定；REQ-01/02/07 为历史需求忠实还原（待用户核对）。对应提交：dispatch 51-C dev 修复（G3-01/02/04/05/06 + G3-06 测试非 ASCII tmpdir 健壮性）。

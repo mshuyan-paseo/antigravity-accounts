@@ -129,7 +129,21 @@ const QUOTA_ERROR_CODES = new Set([
 ]);
 const OVERLOAD_ERROR_CODES = new Set(["503", "529", "overloaded", "overloaded_error", "service_unavailable"]);
 
+/**
+ * R34（派单 106-C）：桥接把软额度提示（助手文本 + 正常 end_turn）同步转译为该码的
+ * JSON-RPC 错误（runtime/agy-bridge.mjs toQuotaNoticeErrorFrame，data.kind="quota-notice"）。
+ * Paseo 0.22.1 以 turn_failed 结算（acp-agent.js summarizeACPRequestError 保留 String(code)），
+ * 会话落 status="error" + 错误注意力。守护层据此登记「未确认 quota-notice」，仍强制经
+ * reconcileQuotaNotices 实时额度 API 实测确认，绝不按硬额度错误直接确认。
+ */
+export const BRIDGE_QUOTA_NOTICE_ERROR_CODE = "-32042";
+export function isBridgeQuotaNoticeFailure(error: { message: string; code?: string }): boolean {
+  return error.code?.trim() === BRIDGE_QUOTA_NOTICE_ERROR_CODE;
+}
+
 export function isExplicitQuotaFailure(error: { message: string; code?: string }): boolean {
+  // 转译的软额度通知不是硬额度错误：消息文本虽命中额度模式，仍须走实测确认，不得直接确认。
+  if (isBridgeQuotaNoticeFailure(error)) return false;
   const code = error.code?.trim().toLowerCase().replace(/[\s-]+/g, "_") ?? "";
   const text = error.message.slice(0, 32_768);
   if (QUOTA_ERROR_CODES.has(code)) return true;
@@ -150,6 +164,8 @@ export function isExplicitQuotaFailure(error: { message: string; code?: string }
 
 /** Quota-suspect failure texts that no pattern matched: logged (masked) to tune detection coverage. */
 export function isQuotaSuspectFailure(error: { message: string; code?: string }): boolean {
+  // 软额度转译码已有专门登记路径，不属于「未匹配疑似」，避免 quota-suspect 日志刷屏。
+  if (isBridgeQuotaNoticeFailure(error)) return false;
   const code = error.code?.trim().toLowerCase() ?? "";
   return /quota|exhausted|resource_exhausted|429|限额|额度|配额/i.test(error.message.slice(0, 4096)) ||
     /quota|exhausted|429/.test(code);
@@ -813,7 +829,27 @@ export default function contribute(server: PluginServerContext) {
           message: maskEmails(outcome.error.message.slice(0, 200)),
         }));
       }
-      if (outcome.kind === "failed" && isExplicitQuotaFailure(outcome.error)) {
+      // R34（派单 106-C）：桥接转译的软额度通知（-32042）优先登记为 quota-notice，交由
+      // reconcileQuotaNotices 实时额度 API 实测裁决；即使 IPC onQuotaStop 在热重载瞬间丢失，
+      // 本钩子也兜底登记（同 agentId+turnId 在 #applyQuotaStop 幂等去重）。强制活体 polling。
+      if (outcome.kind === "failed" && isBridgeQuotaNoticeFailure(outcome.error)) {
+        const tail = await paseoClient.fetchTailTimeline(agent.id).catch(() => null);
+        const seqEnd = tail?.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0) ?? 0;
+        const bridge = broker.snapshot().find((b) => b.agentId === agent.id);
+        await engine.recordQuotaStop({
+          agentId: agent.id,
+          turnId,
+          origin: "quota-notice",
+          nativeIds: bridge?.sessionIds.length ? bridge.sessionIds : [],
+          failedEmail: bridge?.email ?? activeEmail ?? undefined,
+          modelId: tail?.agent?.model ?? undefined,
+          timelineSeqEnd: seqEnd,
+          lastUserMessageAt: tail?.agent?.lastUserMessageAt ?? undefined,
+        });
+        forceActivePoll = true;
+        activePollRequiredAfter = Math.max(activePollRequiredAfter, Date.now() - 1_000);
+        wakeTick();
+      } else if (outcome.kind === "failed" && isExplicitQuotaFailure(outcome.error)) {
         const tail = await paseoClient.fetchTailTimeline(agent.id).catch(() => null);
         const seqEnd = tail?.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0) ?? 0;
         const bridge = broker.snapshot().find((b) => b.agentId === agent.id);

@@ -29,6 +29,9 @@ const genErrorTail = (sessionId) => [
 let markedPromptCount = 0;
 const innerErrorRounds = Number(process.env.TEST_RUNTIME_INNER_ERROR_ROUNDS ?? '0') || 0;
 const innerDelayMs = Number(process.env.TEST_RUNTIME_INNER_DELAY_MS ?? '0') || 0;
+// R34 (dispatch 106-C): when set, the inner marked "continue" prompt ends with a soft-quota
+// notice tail (assistant text + normal end_turn), exactly like agy 1.5.31/1.6.x on exhaustion.
+const innerQuotaNotice = process.env.TEST_RUNTIME_INNER_QUOTA_NOTICE === '1';
 const delayedResults = new Map();
 const cancelPrompt = (id) => {
   const timer = delayedResults.get(id);
@@ -71,6 +74,8 @@ input.on('line', (line) => {
       if (runningPrompt !== message.id) return; // cancelled meanwhile
       if (markedPromptCount <= innerErrorRounds) {
         for (const frame of genErrorTail(message.params?.sessionId ?? 'preserved-native-id')) output({ jsonrpc: '2.0', ...frame });
+      } else if (innerQuotaNotice) {
+        output({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: message.params?.sessionId ?? 'preserved-native-id', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: "继续尝试。\n\nYou've reached your quota limit. Resets in 2h3m4s." } } } });
       } else {
         output({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: message.params?.sessionId ?? 'preserved-native-id', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已继续完成任务。' } } } });
       }
