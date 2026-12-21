@@ -9,6 +9,12 @@
 - **纵深防御（合成续跑过滤）**：`#recordBlockedPrompt` 经时间线权威 originalMessageId 识别 `session-workbench:goal-continue:` / `session-workbench:goal-relay:` 合成消息——跳过登记、ack spool、记一条仅含 agentId/blockedId 的脱敏日志，杜绝切号完成后被盲目原样补发；人工消息与 goal-set/goal-update/goal-pause/goal-exit/goal-complete-exit 通知完整保留照常补发；时间线无法认定来源时保守照常登记。
 - **门禁**：新增 `tests/r37-switch-guard.test.ts`（10 条：原子写契约/序列化节流/失败降级/dispose 释放/相位判定表/getter 口径/全切号相位采样/recovery 放行/合成过滤与保留/真实 spool 端到端），先红后绿（模块缺失红 + 旧代码盲目登记合成续跑行为红探针，证据 `artifacts/wave5/r37-switch-goal/red-baseline.txt`，不入 Git）；REQ-10 新增并绑定，R34（REQ-09）行为零回归。目标引擎侧暂缓与落定按需续跑见 session-workbench REQ-23（同派单）。
 
+### 派单 109-B（F2 必修 + F4 建议根治，仅推 dev 不发版）：合成续跑文本兜底判别 + 全耗尽 wait 诚实展示 quotaWaiting
+
+- **F2（必修，audit-108b 立项）**：`server/transaction.ts` 新增确定性纯函数 `isSyntheticGoalResumeText`（去前导空白/BOM 后严格匹配 session-workbench 续跑/接力消息双行精确前缀），`#recordBlockedPrompt` 改为 messageId 前缀主判别 + 文本特征兜底双判别——时间线未落定/读取失败/无未消费匹配（originalMessageId undefined）的真实最坏时序下，合成续跑仍 ack+skip 零入队，根治切号落定后盲目原样补发与目标引擎按需续跑重复/竞态；日志仅含 agentId/blockedId/matchedBy（messageId|text），绝不打文本或邮箱。人工消息（含口头引用续跑前缀的提问）与 goal-set/update/pause/exit/complete-exit 五类权威通知绝不误伤。跨插件契约由 session-workbench `tests/goal/prompt.test.ts` 109-B 契约锁死断言锁定（改文案必须同步对侧正则）。新增 3 条最坏时序对抗 + 1 条防误伤回归，先红后绿（旧代码 B3a/b/c 漏入队红）。
+- **F4（建议，audit-108b 立项）**：`server/switch-guard.ts` SwitchGuardFile/State/StateInput 新增可选布尔 `quotaWaiting`（保持 version 1 向后兼容，零凭据零邮箱）；`deriveSwitchGuardState` 仅「全耗尽 wait + 闸门开 + confirmed 待续跑」为 true（任何真实切号/关闸/恢复/续跑进行中自动 false）；`SwitchGuardWriter.update` 去重签名纳入 quotaWaiting（翻转立即落盘），dispose 写 false。`index.server.ts` refreshSwitchGuard 传入 `lastDecision.action==="wait" && pressure==="exhausted"`，clearDecision 与 lastDecision 更新处零延迟刷新（runTick finally 兜底保留）。根治全账号耗尽 wait 期间 30s 心跳 < 90s resume-only TTL 导致目标面板永久假黄「接力中」——读侧（session-workbench）据此诚实写 stalled/quota_wait「所有账号额度已用尽，等待账号额度恢复后自动续跑」，账号恢复落定后按需自动续跑零重复。新增 S4/G5 写侧回归；G1/G4/S1 既有 deepEqual 按新字段契约同步（断言语义零削弱）。
+- **门禁**：先红后绿证据 `artifacts/wave6/fix-109b/red-baseline.txt`（不入 Git）；REQ-10 增补验收场景 3/5 与 6 条绑定。R34（REQ-09）与 R37 既有行为零回归。
+
 ## v0.7.20（2026-12-20）
 
 ### 派单 100-C（R31）：AG-1 选举预取并发 5 + AG-2 桥接顶层 stderr 脱敏根治 + L-5 底线 >=0.22.0（仅推 dev 不发版）

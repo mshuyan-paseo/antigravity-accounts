@@ -36,6 +36,19 @@ const PID_EXIT_POLL_INTERVAL_MS = 150;
 // goal-set/goal-update/goal-pause/goal-exit/goal-complete-exit notifications stay registered.
 const SYNTHETIC_GOAL_RESUME_PREFIXES = ["session-workbench:goal-continue:", "session-workbench:goal-relay:"];
 
+// 派单 109-B（F2）：合成目标续跑/接力消息的文本双行精确前缀兜底判别。
+// 跨插件契约由 session-workbench tests/goal/prompt.test.ts（109-B 契约锁死）锁定：
+// 时间线未落定/读取失败/无未消费匹配时 originalMessageId=undefined，messageId 前缀
+// 主判别失效；若不做文本兜底，合成续跑会漏入闸门补发队列，切号落定后与目标引擎
+// 的按需续跑重复/竞态。前导空白/BOM 剥离后严格匹配双行头部，人工消息与
+// goal-set/update/pause/exit/complete-exit 五类权威通知头部不同，绝不误伤。
+const SYNTHETIC_GOAL_CONTINUE_TEXT_RE = /^【目标模式续跑 \d+\/\d+】\r?\n会话目标仍然有效且尚未完成。/;
+const SYNTHETIC_GOAL_RELAY_TEXT_RE = /^【目标模式接力 · 跨 Provider 续跑】\r?\n本会话已切换 Provider，但会话目标仍然有效。/;
+export function isSyntheticGoalResumeText(text: string): boolean {
+  const normalized = text.replace(/^[\s\uFEFF]+/, "");
+  return SYNTHETIC_GOAL_CONTINUE_TEXT_RE.test(normalized) || SYNTHETIC_GOAL_RELAY_TEXT_RE.test(normalized);
+}
+
 const sameEmail = (a: string | null | undefined, b: string | null | undefined) =>
   Boolean(a && b && a.toLowerCase() === b.toLowerCase());
 
@@ -1096,9 +1109,14 @@ export class SwitchEngine {
     // after the switch the goal engine re-evaluates the authoritative snapshot and resumes on
     // demand, so blind verbatim redelivery would duplicate or race the switch plugin's resume.
     // Ack the spool file (fully consumed) and log one sanitized line (ids only, no text/email).
-    if (originalMessageId && SYNTHETIC_GOAL_RESUME_PREFIXES.some((prefix) => originalMessageId.startsWith(prefix))) {
+    // 派单 109-B（F2）：messageId 前缀主判别 + 文本双行前缀兜底（时间线未落定/读取失败/
+    // 无未消费匹配时 originalMessageId=undefined 的真实最坏时序），命中任一即 ack+skip。
+    const matchedByMessageId = Boolean(originalMessageId) &&
+      SYNTHETIC_GOAL_RESUME_PREFIXES.some((prefix) => originalMessageId!.startsWith(prefix));
+    const matchedByText = !matchedByMessageId && isSyntheticGoalResumeText(record.text);
+    if (matchedByMessageId || matchedByText) {
       console.warn("[antigravity-accounts] gate-blocked skipped synthetic goal continuation " + JSON.stringify({
-        agentId: record.agentId, blockedId: record.blockedId,
+        agentId: record.agentId, blockedId: record.blockedId, matchedBy: matchedByMessageId ? "messageId" : "text",
       }));
       this.#deps.onChanged?.();
       return true;

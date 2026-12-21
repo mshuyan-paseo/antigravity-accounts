@@ -99,6 +99,7 @@ test("R37-G1: switch-guard.json 原子写入完整字段契约，零邮箱零令
       pendingResumeAgentIds: ["s1", "s3"],
       txId: "tx-1",
       updatedAt: BASE,
+      quotaWaiting: false,
     });
     assert.ok(!raw.includes("@"), "守卫文件绝不包含邮箱");
     assert.ok(!/[0-9a-f]{32,}/i.test(raw), "守卫文件绝不包含令牌样长秘密串");
@@ -203,6 +204,7 @@ test("R37-G4: dispose 写回 active:false/phase:idle 的释放态", async () => 
       version: 1, provider: "antigravity", pid: 7, epoch: "e",
       active: false, phase: "idle", gateBlocked: false,
       allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, updatedAt: now,
+      quotaWaiting: false,
     });
     // dispose 后的更新被忽略（不再写盘）。
     const before = await readFile(join(dir, "switch-guard.json"), "utf8");
@@ -223,7 +225,7 @@ test("R37-S1: deriveSwitchGuardState 相位判定——真实切号/关闸/恢�
       allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [], ...patch,
     });
   // wait 全耗尽：无事务、闸门开、无在跑续跑 → active false（绝不卡死目标模式）。
-  assert.deepEqual(derive(), { active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null });
+  assert.deepEqual(derive(), { active: false, phase: "idle", gateBlocked: false, allowedAgentIds: [], pendingResumeAgentIds: [], txId: null, quotaWaiting: false });
   // 闲置 ready + 未确认 quota-notice（getter 已排除未确认）→ active false phase idle。
   assert.equal(derive({ txPhase: "ready", txId: "t" }).active, false);
   assert.equal(derive({ txPhase: "ready", txId: "t" }).phase, "idle");
@@ -556,6 +558,148 @@ test("R37-B2: 真实 spool 文件摄取——合成 goal-continue 被跳过且�
     assert.deepEqual(state.current.pendingResumes.map((r) => r.text), ["人工通知"]);
     assert.deepEqual(await readdir(spoolDir), [], "两类文件均被消费删除");
     engine.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---- 派单 109-B（F2）：合成目标消息文本特征兜底——最坏时序对抗与防误伤 ----
+// 时间线未落定/读取失败/全部已消费时 originalMessageId=undefined，旧代码仅靠 messageId
+// 前缀判别会漏放合成续跑入补发队列；文本双行精确前缀兜底必须 ack+skip，且绝不误伤
+// 人工消息与 goal-set/update/pause/exit/complete-exit 五类权威通知。
+
+const SYN_CONTINUE_TEXT = "【目标模式续跑 1/30】\n会话目标仍然有效且尚未完成。最新权威目标全文如下（以胶囊为准，高于任何历史文本）：\n<session-goal>\n目标正文\n</session-goal>\n请继续执行直至目标全部完成并经实测验证；不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。";
+const SYN_RELAY_TEXT = "【目标模式接力 · 跨 Provider 续跑】\n本会话已切换 Provider，但会话目标仍然有效。你承接的最新权威目标全文如下（高于任何历史或旧提示文本）：\n<session-goal>\n目标正文\n</session-goal>\n请从当前进度继续朝该目标执行，不要重复已完成的工作，也不要询问目标是什么。";
+
+function f2SpoolEntry(seq: number, text: string): BlockedPromptSpoolEntry {
+  const blockedId = `blocked-f2-${seq}`;
+  return {
+    file: `${blockedId}.json`,
+    record: { version: 1, blockedId, agentId: "a", sessionId: "native-a", method: "session/prompt", at: BASE, seq, text },
+  };
+}
+
+async function f2Ingest(
+  entries: TimelineEntry[],
+  spool: BlockedPromptSpoolEntry[],
+  tailImpl?: () => Promise<{ agent: AgentDetail | null; entries: TimelineEntry[] }>,
+) {
+  const dir = await mkdtemp(join(tmpdir(), "r37-f2-"));
+  try {
+    const state = new StateStore(dir, { now: () => BASE });
+    await state.load();
+    const agent: AgentDetail = { id: "a", provider: "antigravity", status: "idle", model: "gemini-4-neon", archivedAt: null, activeTurn: null, pendingPermissions: [] };
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+    const engine = new SwitchEngine(stubDeps(state, {
+      fetchTailTimeline: tailImpl ?? (async () => ({ agent, entries })),
+      blockedPromptSpool: {
+        read: async () => [...spool],
+        ack: async (files) => { for (const f of files) { const i = spool.findIndex((e) => e.file === f); if (i >= 0) spool.splice(i, 1); } },
+      },
+    }));
+    try {
+      await engine.ingestBlockedPrompts();
+    } finally {
+      console.warn = originalWarn;
+      engine.dispose();
+    }
+    return { registered: state.current.pendingResumes, warnings, spool };
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+test("R37-B3a: 真实续跑正文 + 空时间线（originalMessageId undefined）→ ack+skip 零入队", async () => {
+  const spool = [f2SpoolEntry(1, SYN_CONTINUE_TEXT)];
+  const { registered, spool: left, warnings } = await f2Ingest([], spool);
+  assert.equal(registered.length, 0, "时间线未落定时合成续跑绝不入补发队列");
+  assert.equal(left.length, 0, "spool 文件被 ack 消费");
+  assert.ok(warnings.some((l) => l.includes("skipped synthetic goal continuation") && l.includes('"matchedBy":"text"')), "日志记录文本兜底判别且仅含脱敏 ID");
+});
+
+test("R37-B3b: 真实接力正文 + fetchTailTimeline 抛错 → ack+skip 零入队", async () => {
+  const spool = [f2SpoolEntry(1, SYN_RELAY_TEXT)];
+  const { registered, spool: left, warnings } = await f2Ingest([], spool, async () => { throw new Error("timeline read failed"); });
+  assert.equal(registered.length, 0, "时间线读取失败时合成接力绝不入补发队列");
+  assert.equal(left.length, 0);
+  assert.ok(warnings.some((l) => l.includes('"matchedBy":"text"')));
+});
+
+test("R37-B3c: 真实续跑正文 + 时间线全部已消费（originalMessageId undefined）→ ack+skip 零入队", async () => {
+  const entries: TimelineEntry[] = [
+    { turnId: "t-1", seqEnd: 10, item: { type: "user_message", clientMessageId: "session-workbench:goal-continue:a:r1-c1:n1", text: SYN_CONTINUE_TEXT } },
+    { turnId: "t-1", seqEnd: 20, item: { type: "assistant_message", text: "已输出" } },
+  ];
+  const spool = [f2SpoolEntry(1, SYN_CONTINUE_TEXT)];
+  const { registered, spool: left } = await f2Ingest(entries, spool);
+  assert.equal(registered.length, 0, "全部已消费（无未消费匹配）时合成续跑绝不入补发队列");
+  assert.equal(left.length, 0);
+});
+
+test("R37-B3d: 防误伤——originalMessageId undefined 时人工消息与五类目标通知照常登记", async () => {
+  const texts = [
+    "普通人工消息正文",
+    "【目标模式续跑 1/30】这是什么？",
+    "【目标模式续跑 1/30】\n这是什么？",
+    "【会话目标已设置 · 权威通知（revision 1）】\n用户为本次会话设置了目标。以下全文是唯一权威目标（高于任何历史消息或旧提示文本）：\n<session-goal>\n目标\n</session-goal>",
+    "【会话目标变更 · 权威通知（revision 2）】\n用户已更新本次会话目标。以下最新全文是唯一权威目标，立即取代此前任何目标文本：\n<session-goal>\n目标\n</session-goal>",
+    "【会话目标已暂停 · 停止自动续跑】\n用户已手动暂停本次会话的目标模式。请把当前回合收尾即停下：不要再继续执行目标、不再自动续跑，也不要催促。",
+    "【会话目标已删除 · 立即退出目标模式】\n用户已删除本次会话目标并退出目标模式。请立即停止目标循环：不要再执行、续跑或催促。",
+    "【会话目标已标记完成 · 立即退出目标模式】\n用户已将本次会话目标标记为完成并退出目标模式。请立即停止目标循环：不要再执行、续跑或催促。",
+  ];
+  const spool = texts.map((text, i) => f2SpoolEntry(i + 1, text));
+  const { registered, spool: left } = await f2Ingest([], spool);
+  assert.equal(registered.length, texts.length, "人工消息与五类通知绝不误删");
+  for (const text of texts) {
+    assert.ok(registered.some((r) => r.text === text && r.origin === "gate-blocked" && r.confirmed), `保留：${text.slice(0, 24)}`);
+  }
+  assert.equal(left.length, 0);
+});
+
+// ---- 派单 109-B（F4）：全耗尽 wait 诚实展示 quotaWaiting（写侧契约） ----
+
+test("R37-S4: deriveSwitchGuardState quotaWaiting——仅全耗尽 wait + confirmed 待续跑为 true，真实切号/关闸/续跑自动 false", () => {
+  const base = { inFlight: false, txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
+  const waiting = deriveSwitchGuardState({ ...base, quotaWaiting: true });
+  assert.equal(waiting.quotaWaiting, true);
+  assert.equal(waiting.active, false);
+  assert.equal(waiting.phase, "idle");
+  assert.deepEqual(waiting.pendingResumeAgentIds, ["a"]);
+  assert.equal(deriveSwitchGuardState({ ...base, txPhase: "draining", quotaWaiting: true }).quotaWaiting, false);
+  assert.equal(deriveSwitchGuardState({ ...base, gateBlocked: true, quotaWaiting: true }).quotaWaiting, false);
+  assert.equal(deriveSwitchGuardState({ ...base, isResuming: true, quotaWaiting: true }).quotaWaiting, false);
+  assert.equal(deriveSwitchGuardState({ ...base, inFlight: true, quotaWaiting: true }).quotaWaiting, false);
+  assert.equal(deriveSwitchGuardState({ ...base, pendingResumeAgentIds: [], quotaWaiting: true }).quotaWaiting, false);
+  assert.equal(deriveSwitchGuardState({ ...base }).quotaWaiting, false);
+  assert.equal(deriveSwitchGuardState({ ...base, quotaWaiting: false }).quotaWaiting, false);
+});
+
+test("R37-G5: quotaWaiting 纳入写入去重签名、dispose 写 false，文件零邮箱零凭据", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "r37-g5-"));
+  try {
+    const writer = new SwitchGuardWriter(dir, { now: () => BASE, epoch: "epoch-g5", pid: 4242 });
+    const input = { inFlight: false, txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
+    writer.update(deriveSwitchGuardState({ ...input, quotaWaiting: true }));
+    await writer.flush();
+    const path = join(dir, "switch-guard.json");
+    const file1 = JSON.parse(await readFile(path, "utf8")) as SwitchGuardFile;
+    assert.equal(file1.quotaWaiting, true);
+    assert.equal(file1.active, false);
+    // 其余内容相同、仅 quotaWaiting 翻转：去重签名必须感知并立即落盘（不被心跳节流吞掉）。
+    writer.update(deriveSwitchGuardState({ ...input, quotaWaiting: false }));
+    await writer.flush();
+    const file2 = JSON.parse(await readFile(path, "utf8")) as SwitchGuardFile;
+    assert.equal(file2.quotaWaiting, false);
+    await writer.dispose();
+    const file3 = JSON.parse(await readFile(path, "utf8")) as SwitchGuardFile;
+    assert.equal(file3.quotaWaiting, false);
+    assert.equal(file3.active, false);
+    assert.equal(file3.phase, "idle");
+    const raw = await readFile(path, "utf8");
+    assert.ok(!/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(raw), "零邮箱");
+    assert.ok(!/(password|token|secret|api[_-]?key)\s*[=:]/i.test(raw), "零凭据键值");
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

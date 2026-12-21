@@ -440,6 +440,8 @@ export default function contribute(server: PluginServerContext) {
     lastDecisionAccountId = null;
     electionLogGate.reset();
     if (resetSampleAt) lastCandidateSampleAt = 0;
+    // 派单 109-B（F4）：离开全耗尽等待零延迟同步守卫文件（runTick finally 兜底保留）。
+    refreshSwitchGuard();
   };
 
   const resetAutoSwitchBackoff = () => {
@@ -819,6 +821,8 @@ export default function contribute(server: PluginServerContext) {
       allowedAgentIds: broker.allowedAgentIds(),
       isResuming: engine.isResuming,
       pendingResumeAgentIds: engine.pendingResumeAgentIds,
+      // 派单 109-B（F4）：全账号耗尽进入选举 wait 时诚实标记，读侧展示等待额度恢复。
+      quotaWaiting: lastDecision?.action === "wait" && lastDecision?.pressure === "exhausted",
     }));
   };
 
@@ -1326,6 +1330,8 @@ export default function contribute(server: PluginServerContext) {
               const decision = await evaluateAutoSwitch(activeAccount.id, liveSessions);
               lastDecision = decision;
               lastDecisionAccountId = decision ? activeAccount.id : null;
+              // 派单 109-B（F4）：进入/离开全耗尽等待零延迟同步（runTick finally 兜底保留）。
+              refreshSwitchGuard();
               if (decision?.pressure === "exhausted" && decision.action === "wait") {
                 if (decision.reasonCode === "no-eligible-account") {
                   void notifier.notifyAllAccountsUnavailable();

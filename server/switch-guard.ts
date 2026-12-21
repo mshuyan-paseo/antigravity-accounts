@@ -28,6 +28,12 @@ export interface SwitchGuardFile {
   pendingResumeAgentIds: string[];
   txId: string | null;
   updatedAt: number;
+  /**
+   * 派单 109-B（F4）：全账号耗尽进入选举 wait（无切号事务、闸门开）且存在已确认待续跑时
+   * 为 true——读侧据此诚实展示「等待账号额度恢复」而非假黄「接力中」。可选字段，保持
+   * version 1 向后兼容（旧读侧忽略未知字段，旧文件缺省按 false）。零凭据零邮箱。
+   */
+  quotaWaiting?: boolean;
 }
 
 export type SwitchGuardPhase = SwitchGuardFile["phase"];
@@ -43,6 +49,8 @@ export interface SwitchGuardStateInput {
   allowedAgentIds: readonly string[];
   isResuming: boolean;
   pendingResumeAgentIds: readonly string[];
+  /** 派单 109-B（F4）：选举 decision.action==="wait" 且 pressure==="exhausted"（全账号耗尽）。 */
+  quotaWaiting?: boolean;
 }
 
 export interface SwitchGuardState {
@@ -52,6 +60,8 @@ export interface SwitchGuardState {
   allowedAgentIds: string[];
   pendingResumeAgentIds: string[];
   txId: string | null;
+  /** 派单 109-B（F4）：仅全耗尽 wait + 已确认待续跑且无任何真实切号/关闸/续跑进行中为 true。 */
+  quotaWaiting: boolean;
 }
 
 /**
@@ -71,13 +81,18 @@ export function deriveSwitchGuardState(input: SwitchGuardStateInput): SwitchGuar
     else if (input.gateBlocked) phase = "recovery";
     else phase = "switching";
   }
+  const pendingResumeAgentIds = [...new Set(input.pendingResumeAgentIds)].sort();
+  // 派单 109-B（F4）：任何真实切号/关闸/恢复/续跑进行中（active 或 gateBlocked）自动 false，
+  // 仅「全耗尽 wait + 闸门开 + 已确认待续跑」诚实标记 quotaWaiting。
+  const quotaWaiting = !active && !input.gateBlocked && Boolean(input.quotaWaiting) && pendingResumeAgentIds.length > 0;
   return {
     active,
     phase,
     gateBlocked: input.gateBlocked,
     allowedAgentIds: [...input.allowedAgentIds].sort(),
-    pendingResumeAgentIds: [...new Set(input.pendingResumeAgentIds)].sort(),
+    pendingResumeAgentIds,
     txId: input.txId,
+    quotaWaiting,
   };
 }
 
@@ -128,7 +143,7 @@ export class SwitchGuardWriter {
    */
   update(state: SwitchGuardState): void {
     if (this.#disposed) return;
-    const content = JSON.stringify([state.active, state.phase, state.gateBlocked, state.allowedAgentIds, state.pendingResumeAgentIds, state.txId]);
+    const content = JSON.stringify([state.active, state.phase, state.gateBlocked, state.allowedAgentIds, state.pendingResumeAgentIds, state.txId, state.quotaWaiting]);
     const now = this.#now();
     if (content === this.#lastWrittenContent && now - this.#lastWriteAt < this.#throttleMs) return;
     if (content === this.#queuedContent) return;
@@ -145,6 +160,7 @@ export class SwitchGuardWriter {
       pendingResumeAgentIds: [...state.pendingResumeAgentIds],
       txId: state.txId,
       updatedAt: now,
+      quotaWaiting: state.quotaWaiting,
     };
     this.#lane = this.#lane.then(async () => {
       try {
@@ -184,6 +200,7 @@ export class SwitchGuardWriter {
       pendingResumeAgentIds: [],
       txId: null,
       updatedAt: this.#now(),
+      quotaWaiting: false,
     };
     this.#lane = this.#lane.then(() => this.#writeAtomic(idle)).catch((error) => { this.#warn(error); });
     return this.#lane;
