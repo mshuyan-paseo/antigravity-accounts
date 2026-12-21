@@ -52,6 +52,43 @@ const UNCONFIRMED_NOTICE_FAST_WINDOW_MS = 45_000;
 const POST_TURN_CHECK_THRESHOLD = 0.15;
 const SOFT_SWITCH_ABORT_COOLDOWN_MS = 30_000;
 const TARGET_FRESH_FETCH_TIMEOUT_MS = 12_000;
+/** AG-04：runTick 主动轮询有界超时（避免 EMPTY_QUOTA 慢失败阻塞串行控制面 54.5–95s）。 */
+export const ACTIVE_POLL_TIMEOUT_MS = 18_000;
+
+/** AG-04：仅确诊 quota-error / 快速未确认 quota-notice / 显式 bypass 允许绕过 readFailure 退避窗。 */
+export function shouldRespectReadBackoffForActivePoll(input: {
+  forceBypassBackoff: boolean;
+  hasConfirmedQuotaError: boolean;
+  hasFastUnconfirmedNotice: boolean;
+}): boolean {
+  return !(input.forceBypassBackoff || input.hasConfirmedQuotaError || input.hasFastUnconfirmedNotice);
+}
+
+/** AG-04：带独立有界 AbortSignal 的主动轮询助手，区分 read backoff 跳过以免虚增失败计数。 */
+export async function runBoundedActivePoll(
+  fetchQuota: (signal: AbortSignal, respectReadBackoff: boolean) => Promise<unknown>,
+  options: { timeoutMs?: number; respectReadBackoff: boolean; outerSignal?: AbortSignal },
+): Promise<{ ok: boolean; skippedByBackoff: boolean }> {
+  const timeoutMs = options.timeoutMs ?? ACTIVE_POLL_TIMEOUT_MS;
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort();
+  if (options.outerSignal?.aborted) controller.abort();
+  else options.outerSignal?.addEventListener("abort", forwardAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+  try {
+    await fetchQuota(controller.signal, options.respectReadBackoff);
+    return { ok: true, skippedByBackoff: false };
+  } catch (error) {
+    const skippedByBackoff = error instanceof BackendError
+      && error.code === "UNAVAILABLE"
+      && error.temporary
+      && error.message.endsWith(": read backoff");
+    return { ok: false, skippedByBackoff };
+  } finally {
+    clearTimeout(timer);
+    options.outerSignal?.removeEventListener("abort", forwardAbort);
+  }
+}
 
 /**
  * G3-01: single sanitized funnel for unexpected async failures on fire-and-forget entries
@@ -385,6 +422,7 @@ export default function contribute(server: PluginServerContext) {
   let scheduledRecoveryAt = 0;
   let scheduledRecoveryAttemptedForRefreshAt = 0;
   let forceActivePoll = false;
+  let forceActivePollBypassBackoff = false;
   let activePollRequiredAfter = 0;
   let pokedDemand: { model?: string; expiresAt: number } | null = null;
   let softSwitchCooldownUntil = 0;
@@ -481,8 +519,8 @@ export default function contribute(server: PluginServerContext) {
   const accountProvider = new AccountProvider({
     dataDir,
     backend,
-    refreshQuotaShared: (accountId, timeoutMs) =>
-      quotaStore.fetchAccountQuota(accountId, timeoutMs, { respectReadBackoff: true }),
+    refreshQuotaShared: (accountId, timeoutMs, signal) =>
+      quotaStore.fetchAccountQuota(accountId, timeoutMs, { respectReadBackoff: true, signal }),
   });
 
   const broker = new RuntimeBroker(dataDir, {
@@ -535,6 +573,7 @@ export default function contribute(server: PluginServerContext) {
           lastUserMessageAt: agent.lastUserMessageAt ?? undefined,
         });
         forceActivePoll = true;
+        forceActivePollBypassBackoff = true;
         activePollRequiredAfter = Math.max(activePollRequiredAfter, Date.now() - 1_000);
         wakeTick();
       })().catch((error) => logAsyncFailure("quota-stop recording failed", error));
@@ -813,6 +852,11 @@ export default function contribute(server: PluginServerContext) {
   const refreshSwitchGuard = () => {
     if (disposed) return;
     const tx = engine.transaction;
+    // AG-01：关闭自动切号、当前账号持续不可验或处于自动切号退避期时，非活动态不输出误导性等待名单。
+    const suppressIdlePendingResumes =
+      !stateStore.current.autoSwitchEnabled ||
+      lastDecision?.reasonCode === "current-state-unverified" ||
+      Date.now() < autoSwitchBackoffUntil;
     switchGuard.update(deriveSwitchGuardState({
       inFlight: engine.inFlight,
       txPhase: tx?.phase,
@@ -823,6 +867,7 @@ export default function contribute(server: PluginServerContext) {
       pendingResumeAgentIds: engine.pendingResumeAgentIds,
       // 派单 109-B（F4）：全账号耗尽进入选举 wait 时诚实标记，读侧展示等待额度恢复。
       quotaWaiting: lastDecision?.action === "wait" && lastDecision?.pressure === "exhausted",
+      suppressIdlePendingResumes,
     }));
   };
 
@@ -879,6 +924,7 @@ export default function contribute(server: PluginServerContext) {
           lastUserMessageAt: tail?.agent?.lastUserMessageAt ?? undefined,
         });
         forceActivePoll = true;
+        forceActivePollBypassBackoff = true;
         activePollRequiredAfter = Math.max(activePollRequiredAfter, Date.now() - 1_000);
         wakeTick();
       } else if (outcome.kind === "failed" && isExplicitQuotaFailure(outcome.error)) {
@@ -896,6 +942,7 @@ export default function contribute(server: PluginServerContext) {
           lastUserMessageAt: tail?.agent?.lastUserMessageAt ?? undefined,
         });
         forceActivePoll = true;
+        forceActivePollBypassBackoff = true;
         activePollRequiredAfter = Math.max(activePollRequiredAfter, Date.now() - 1_000);
         wakeTick();
       } else if (stateStore.current.autoSwitchEnabled && !exclusive && !authorization && !engine.inFlight) {
@@ -903,13 +950,15 @@ export default function contribute(server: PluginServerContext) {
         if (activeAcct && !quotaStore.getUnavailability(activeAcct.id)) {
           const q = quotaStore.getQuota(activeAcct.id);
           const now = Date.now();
+          // AG-04：普通完成回合遵守 readFailure 退避窗，不每 30s 强打故障上游。
+          const rf = quotaStore.readFailure(activeAcct.id);
           const needsPostTurnCheck = !q ||
             now - q.fetchedAt >= 30_000 ||
             q.groups.some((g) =>
               (g.w5h?.remaining ?? 1) <= POST_TURN_CHECK_THRESHOLD ||
               (g.weekly?.remaining ?? 1) <= POST_TURN_CHECK_THRESHOLD,
             );
-          if (needsPostTurnCheck) {
+          if (needsPostTurnCheck && !(rf && now < rf.nextRetryAt)) {
             forceActivePoll = true;
             activePollRequiredAfter = Math.max(activePollRequiredAfter, now - 1_000);
             wakeTick();
@@ -1255,6 +1304,9 @@ export default function contribute(server: PluginServerContext) {
           const hasPendingQuotaStop = stateStore.current.pendingResumes.some(
             (r) => r.origin !== "switch" && r.dispatchState !== "needs-user-check" && sameEmail(r.failedEmail, activeEmail),
           );
+          const hasConfirmedQuotaError = stateStore.current.pendingResumes.some(
+            (r) => r.origin === "quota-error" && r.dispatchState !== "needs-user-check" && sameEmail(r.failedEmail, activeEmail),
+          );
           const hasFastUnconfirmedNotice = stateStore.current.pendingResumes.some(
             (r) =>
               r.origin === "quota-notice" &&
@@ -1262,6 +1314,11 @@ export default function contribute(server: PluginServerContext) {
               now - r.createdAt <= UNCONFIRMED_NOTICE_FAST_WINDOW_MS &&
               sameEmail(r.failedEmail ?? activeEmail, activeEmail),
           );
+          const respectReadBackoff = shouldRespectReadBackoffForActivePoll({
+            forceBypassBackoff: forceActivePollBypassBackoff,
+            hasConfirmedQuotaError,
+            hasFastUnconfirmedNotice,
+          });
           const activePollInterval =
             hasFastUnconfirmedNotice ? UNCONFIRMED_NOTICE_POLL_MS
             : lowPressureRunning ? TICK_PRESSURE_MS
@@ -1273,22 +1330,29 @@ export default function contribute(server: PluginServerContext) {
             : 0;
           const freshLimit = hasPendingQuotaStop ? 5_000 : ACTIVE_FRESH_MAX_AGE_MS;
           const pollRequiredAfter = activePollRequiredAfter;
-          const staleForDemand = forceActivePoll && (
+          const backoffHolding = respectReadBackoff && activePollRetryAt > 0 && now < activePollRetryAt;
+          const staleForDemand = forceActivePoll && !backoffHolding && (
             pollRequiredAfter > 0
               ? (!activeQuota || lastFreshOrPollAt < pollRequiredAfter)
               : (!activeQuota || now - activeQuota.fetchedAt > freshLimit)
           );
           const dueForPoll = staleForDemand || activeAccount.id !== lastActivePollAccountId ||
             (activePollRetryAt > 0 ? now >= activePollRetryAt : now - lastFreshOrPollAt >= activePollInterval);
+          let didActivePoll = false;
           if (dueForPoll) {
-            const fetched = await quotaStore.fetchAccountQuota(activeAccount.id, 45_000)
-              .then(() => true)
-              .catch(() => false);
+            const pollResult = await runBoundedActivePoll(
+              (signal, respect) => quotaStore.fetchAccountQuota(activeAccount.id, ACTIVE_POLL_TIMEOUT_MS, { signal, respectReadBackoff: respect }),
+              { timeoutMs: ACTIVE_POLL_TIMEOUT_MS, respectReadBackoff, outerSignal: electionSamplingAbort.signal },
+            );
             lastActivePollAccountId = activeAccount.id;
-            if (fetched) {
+            didActivePoll = !pollResult.skippedByBackoff;
+            if (pollResult.ok) {
               lastActivePollAt = Date.now();
               activePollFailStreak = 0;
               activePollRetryAt = 0;
+            } else if (pollResult.skippedByBackoff) {
+              const rfRetryAt = quotaStore.readFailure(activeAccount.id)?.nextRetryAt ?? 0;
+              activePollRetryAt = Math.max(activePollRetryAt, rfRetryAt);
             } else {
               activePollFailStreak = Math.min(6, activePollFailStreak + 1);
               activePollRetryAt = Date.now() + activeReadRetryDelayMs(activePollFailStreak);
@@ -1296,6 +1360,7 @@ export default function contribute(server: PluginServerContext) {
           }
           if (activePollRequiredAfter <= pollRequiredAfter) {
             forceActivePoll = false;
+            forceActivePollBypassBackoff = false;
             activePollRequiredAfter = 0;
           }
           await engine.reconcileQuotaNotices(activeEmail).catch(() => undefined);
@@ -1327,7 +1392,13 @@ export default function contribute(server: PluginServerContext) {
             if (Date.now() < autoSwitchBackoffUntil) {
               nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
             } else {
-              const decision = await evaluateAutoSwitch(activeAccount.id, liveSessions);
+              // AG-04：长轮询返回后刷新会话快照，避免 evaluateAutoSwitch 复用陈旧 liveSessions。
+              if (didActivePoll && !disposed) {
+                sessionsCache = await paseoClient.listAntigravitySessions().catch(() => sessionsCache);
+              }
+              const currentLiveSessions = sessionsCache.filter((s) => !s.archived && s.status !== "closed");
+              const currentRunningSessions = currentLiveSessions.filter((s) => isSessionBusy(s));
+              const decision = await evaluateAutoSwitch(activeAccount.id, currentLiveSessions);
               lastDecision = decision;
               lastDecisionAccountId = decision ? activeAccount.id : null;
               // 派单 109-B（F4）：进入/离开全耗尽等待零延迟同步（runTick finally 兜底保留）。
@@ -1346,7 +1417,7 @@ export default function contribute(server: PluginServerContext) {
                 notifier.resetAvailability();
                 notifier.resetExhaustion(activeAccount.id);
               }
-              if ((decision?.pressure === "low" && runningSessions.length > 0) || decision?.action === "switch") {
+              if ((decision?.pressure === "low" && currentRunningSessions.length > 0) || decision?.action === "switch") {
                 nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
               }
               if (decision?.action === "switch" && decision.targetAccountId) {
@@ -1449,6 +1520,7 @@ export default function contribute(server: PluginServerContext) {
                           autoSwitchBackoffUntil = Date.now() + Math.min(180_000, autoSwitchFailStreak * 60_000);
                           autoSwitchBackoffAccountId = activeAccount.id;
                           lastAutoSwitchError = switchDetail || "自动切换暂未完成，稍后将自动重试。";
+                          refreshSwitchGuard();
                           nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
                         }
                       }
@@ -1460,6 +1532,7 @@ export default function contribute(server: PluginServerContext) {
           }
         } else {
           forceActivePoll = false;
+          forceActivePollBypassBackoff = false;
           activePollRequiredAfter = 0;
         }
       }
@@ -1961,6 +2034,7 @@ export default function contribute(server: PluginServerContext) {
       resetAutoSwitchBackoff();
       resetSoftSwitchCooldown();
       if (!input.enabled) clearDecision(true);
+      else refreshSwitchGuard();
       notifySubscribers();
       if (input.enabled) wakeTick();
       return { snapshot: await buildSnapshot(false) };

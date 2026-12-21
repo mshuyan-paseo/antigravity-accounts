@@ -6,15 +6,15 @@
 // status so the real SDK handshake completes.
 //
 // Scenarios:
-//   A  — new-daemon owner IPC: no localCredential in hello even when the file exists;
-//   B  — no ownerEndpoint + no local-credential: TCP loopback connects, never throws ENOENT;
+//   A  — new-daemon owner IPC: no auth in hello even if a stale token file exists;
+//   B  — no ownerEndpoint: TCP loopback connects tokenless, never throws ENOENT;
 //   C  — stale ownerEndpoint (nothing listens) + live loopback listen: automatic one-shot
-//        fallback; 0.22.0 static legacyLocalCredential is decided from the initial owner-IPC
-//        track, so the fallback hello is tokenless (no-password 0.22.0 TCP admits unprotected);
-//   C3 — TCP-only daemon (no ownerEndpoint, 0.21.6 mixed window): hello carries the file token;
+//        fallback (tokenless under 0.22.x);
 //   C2 — daemon restart publishes a NEW random pipe: the SDK reconnect re-reads paseo.pid
 //        and dials the new endpoint (never loops on the dead pipe name);
 //   D  — forward safety: remote IPs / remote UNC / traversal / non-local forms are rejected.
+//   G1-MASTER-04: local-credential / readLocalCredentialText / legacyLocalCredential / sockPath
+//   references are removed in step with the shared local-daemon-connection template.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -27,7 +27,6 @@ import { WebSocketServer, type WebSocket } from "ws";
 import {
   normalizeLocalIpcEndpoint,
   PaseoLocalClient,
-  readLocalCredentialSafe,
   resolveLocalDaemonEndpoint,
 } from "../server/paseo-client.ts";
 
@@ -205,8 +204,7 @@ test("scenario C: stale ownerEndpoint falls back once to the live loopback liste
     JSON.stringify({ ownerEndpoint: stale, listen: tcp.address }),
     "utf8",
   );
-  // A residual local-credential file may exist, but the initial track is owner IPC, so the
-  // static legacyLocalCredential is omitted (owner IPC must never carry a file token).
+  // A stale token file on disk is ignored on every track under 0.22.x (G1-MASTER-04).
   await writeFile(join(home, "local-credential"), "FAKE_FALLBACK_TOKEN_MARKER", "utf8");
   const client = makeClient(home);
   t.after(async () => {
@@ -215,31 +213,7 @@ test("scenario C: stale ownerEndpoint falls back once to the live loopback liste
 
   await client.connect();
   assert.ok(tcp.hellos.length >= 1, "the loopback fallback daemon must receive the hello");
-  // 0.22.0 contract: legacyLocalCredential is a STATIC string decided once from the initial
-  // (owner-IPC) track, so the one-shot TCP fallback is tokenless. A no-password 0.22.0 TCP
-  // listener admits `unprotected` and the daemon no longer writes local-credential, so no token
-  // is required. The 0.21.6 TCP-only token path is covered by scenario C3.
-  assert.equal(tcp.hellos[0]!.auth, undefined, "owner-IPC-first fallback stays tokenless under 0.22.0");
-});
-
-test("scenario C3: TCP-only daemon (no ownerEndpoint) authenticates with the safely-read file token", { timeout: 30_000 }, async (t) => {
-  // 0.21.6 mixed-version window: the daemon publishes no ownerEndpoint, so the initial track is
-  // TCP and the static legacyLocalCredential is read once from local-credential and sent in hello.
-  const home = await makeHome(t);
-  const tcp = await startDaemon(t, "tcp");
-  await writeFile(join(home, "paseo.pid"), JSON.stringify({ listen: tcp.address }), "utf8");
-  await writeFile(join(home, "local-credential"), "FAKE_TCP_TOKEN_MARKER", "utf8");
-  const client = makeClient(home);
-  t.after(async () => {
-    await client.dispose();
-  });
-
-  await client.connect();
-  assert.ok(tcp.hellos.length >= 1, "the TCP-only daemon must receive the hello");
-  assert.deepEqual(tcp.hellos[0]!.auth, {
-    kind: "localCredential",
-    token: "FAKE_TCP_TOKEN_MARKER",
-  }, "a TCP-only dial authenticates with the safely-read file token");
+  assert.equal(tcp.hellos[0]!.auth, undefined, "owner-IPC-first fallback stays tokenless under 0.22.x");
 });
 
 test("scenario C2: daemon restart with a NEW random pipe — reconnect re-reads paseo.pid", { timeout: 30_000 }, async (t) => {
@@ -371,34 +345,14 @@ test("scenario D: resolveLocalDaemonEndpoint never accepts a non-local endpoint"
   assert.equal(owner.fallbackListen, "127.0.0.1:6767");
 });
 
-test("readLocalCredentialSafe tolerates ENOENT, empty and whitespace-only files", { timeout: 30_000 }, async (t) => {
-  const home = await makeHome(t);
-  assert.equal(await readLocalCredentialSafe(home), undefined);
-  await writeFile(join(home, "local-credential"), "", "utf8");
-  assert.equal(await readLocalCredentialSafe(home), undefined);
-  await writeFile(join(home, "local-credential"), "   \n", "utf8");
-  assert.equal(await readLocalCredentialSafe(home), undefined);
-  await writeFile(join(home, "local-credential"), "  token-value  \n", "utf8");
-  assert.equal(await readLocalCredentialSafe(home), "token-value");
-});
-
-test("forward contract: local-credential has exactly one guarded read and owner IPC never sends it", { timeout: 30_000 }, async () => {
+test("forward contract: legacy local-credential and sockPath are removed; owner IPC re-resolves per attempt", { timeout: 30_000 }, async () => {
   const source = await readFile(join(repoRoot, "server", "paseo-client.ts"), "utf8");
-  // Strip block comments and full-line comments so string literals like "pipe://" survive.
   const code = source
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/^\s*\/\/[^\n]*/gm, "");
-  const reads = code.match(/"local-credential"/g) ?? [];
-  assert.equal(reads.length, 1, "exactly one local-credential read site may exist");
-  const fnStart = code.indexOf("export async function readLocalCredentialSafe");
-  assert.ok(fnStart >= 0, "the single read must live in readLocalCredentialSafe");
-  const fnBody = code.slice(fnStart, code.indexOf("\n}", fnStart));
-  assert.match(fnBody, /try \{/, "the read must be wrapped in try/catch");
-  assert.match(fnBody, /catch \{/, "the read must be wrapped in try/catch");
-  assert.match(fnBody, /return undefined;/, "failure/ENOENT must resolve undefined, never throw");
-  assert.match(code, /initial\.isOwnerIpc\s*\?\s*undefined\s*:\s*await readLocalCredentialSafe/, "owner IPC must skip the credential (static legacyLocalCredential)");
-  // The upstream-removed HostTransportOptions.localCredential entry must never be used.
-  assert.equal(/HostTransportOptions/.test(code), false);
+  for (const forbidden of ["local-credential", "readLocalCredentialText", "readLocalCredentialSafe", "legacyLocalCredential", "sockPath", "HostTransportOptions"]) {
+    assert.equal(code.includes(forbidden), false, `G1-MASTER-04: ${forbidden} must not remain in paseo-client.ts`);
+  }
   // Every attempt re-resolves the endpoint (Windows random pipe restart contract).
   assert.match(code, /transportFactory: \(attemptOptions\) =>/, "a per-attempt transportFactory must exist");
   assert.match(code, /#resolveAttempt\(\)/, "attempts must re-read paseo.pid");

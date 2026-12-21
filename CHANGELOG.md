@@ -1,5 +1,17 @@
 # 更新日志
 
+## Unreleased
+
+### 派单 120-B（AG-01～AG-06、G1-MASTER-04 与 SDK 0.22.2 对齐，仅推 dev 不发版）
+
+- **AG-01（`switch-guard` 协同根治）**：`SwitchGuardWriter.update()` 仅在真实活动态（`active || gateBlocked || quotaWaiting`）下允许 30s 周期心跳重写 `updatedAt`，非活动态相同内容仅落盘一次使下游 90s TTL 真正生效；`deriveSwitchGuardState` 新增 `suppressIdlePendingResumes`，`index.server.ts` 在 `autoSwitchEnabled === false`、`current-state-unverified` 与自动切号退避期三条非活动路径抑制误导性的 `pendingResumeAgentIds`。
+- **AG-02（SDK `0.22.2` 对齐）**：`@getpaseo/client` 与 `@getpaseo/plugin` 精确升至 `0.22.2` 并同步 `package-lock.json`；`requirements.paseo` 保持 `>=0.22.0`。
+- **AG-03（文档现时态清理）**：彻底移除 `OVERVIEW.md` 残留的 `### Unreleased` 段，收敛 R34/R37、109-B F2/F4、并发 5 选主、慢失败快失败、`requirements.paseo >=0.22.0` 与 SDK `0.22.2` 现时态契约。
+- **AG-04（`cage` 主动轮询慢失败专项）**：普通完成回合/常规主动轮询遵循 `respectReadBackoff: true`（仅确诊 `quota-error` / 快速未确认 `quota-notice` / 显式 bypass 绕过）；`runTick` 主动轮询经 `runBoundedActivePoll` 注入 18s 有界 `AbortSignal`；长轮询返回后在 `evaluateAutoSwitch` 前刷新 `sessionsCache`。
+- **AG-05（`cage` 刷新风暴与选举快失败专项）**：`refreshAll("scheduled")` 中已被 `#bumpScheduledBackoff` 推入退避的账号不再入 `retryQueue`，同波次 ≥3 个不同账号 500 触发波次级快失败降重试；`sampleCandidatesForElection` 对处于 `readFailures` 退避窗且存在可用缓存的候选施加 3s 短等待上限，健康第一梯队候选就绪后施加 8s 有界收尾宽限。
+- **AG-06（只读端点取消传播）**：`AccountProviderOptions.refreshQuotaShared` 增加可选 `signal?: AbortSignal`，`refreshQuota` 超时立即中止 waiter。
+- **G1-MASTER-04（母版同步清理）**：同步母版 `server/local-daemon-connection.ts` 与门禁模板，清理 `server/paseo-client.ts` 与 `tests/paseo-client-ipc.test.ts` 中 `readLocalCredentialText` / `readLocalCredentialSafe` / `legacyLocalCredential` / `local-credential` / `sockPath` 残留。
+
 ## v0.8.0（2026-12-21）
 
 ### 派单 107-C（R37）：切号期间禁止目标续跑打扰切号与落定后按需续跑（仅推 dev 不发版）

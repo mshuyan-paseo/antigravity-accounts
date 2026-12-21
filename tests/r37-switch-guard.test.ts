@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, URL } from "node:url";
 import test from "node:test";
 import { ackBlockedPromptSpool, readBlockedPromptSpool, type BlockedPromptSpoolEntry } from "../server/blocked-prompts.ts";
 import type { AgentDetail, ManagedSessionSummary, TimelineEntry } from "../server/paseo-client.ts";
@@ -703,4 +704,75 @@ test("R37-G5: quotaWaiting 纳入写入去重签名、dispose 写 false，文件
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+// ---- 派单 120-B（AG-01）：非活动态禁 30s 心跳保鲜 + 3 条路径禁误导 pendingResumeAgentIds ----
+
+test("AG-01-W1: 非活动态（!active && !gateBlocked && !quotaWaiting）相同内容超心跳周期绝不重写 updatedAt，活动态仍心跳保鲜", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag01-w1-"));
+  try {
+    let now = BASE;
+    let renames = 0;
+    const writer = new SwitchGuardWriter(dir, {
+      epoch: "e-ag01", pid: 4242, now: () => now, heartbeatThrottleMs: 30_000,
+      renameFn: async (from, to) => { renames += 1; const { rename } = await import("node:fs/promises"); await rename(from, to); },
+    });
+    const inactiveWithPending = deriveSwitchGuardState({
+      inFlight: false, txPhase: null, txId: null, gateBlocked: false,
+      allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"], quotaWaiting: false,
+    });
+    writer.update(inactiveWithPending);
+    await writer.flush();
+    assert.equal(renames, 1, "首次内容落盘一次");
+    const first = JSON.parse(await readFile(join(dir, "switch-guard.json"), "utf8")) as SwitchGuardFile;
+    assert.equal(first.updatedAt, BASE);
+    // 推进 35s 和 100s（超过 30s 心跳和 90s TTL）：非活动态相同内容绝不重写 updatedAt！
+    now = BASE + 35_000;
+    writer.update(inactiveWithPending);
+    await writer.flush();
+    now = BASE + 100_000;
+    writer.update(inactiveWithPending);
+    await writer.flush();
+    assert.equal(renames, 1, "非活动态相同内容绝不心跳重写 updatedAt，使 90s TTL 真正生效");
+    const unchanged = JSON.parse(await readFile(join(dir, "switch-guard.json"), "utf8")) as SwitchGuardFile;
+    assert.equal(unchanged.updatedAt, BASE);
+    // 进入 quotaWaiting 活动态 → 立即落盘，且超 30s 后允许心跳刷新。
+    const quotaWait = deriveSwitchGuardState({
+      inFlight: false, txPhase: null, txId: null, gateBlocked: false,
+      allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"], quotaWaiting: true,
+    });
+    writer.update(quotaWait);
+    await writer.flush();
+    assert.equal(renames, 2, "状态变更立即落盘");
+    now = BASE + 135_000;
+    writer.update(quotaWait);
+    await writer.flush();
+    assert.equal(renames, 3, "quotaWaiting 活动态允许 30s 心跳保鲜");
+    await writer.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("AG-01-S5: suppressIdlePendingResumes 在非活动态清空 pendingResumeAgentIds 与 quotaWaiting，真实活动态仍透传", () => {
+  const base = { inFlight: false, txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
+  const suppressed = deriveSwitchGuardState({ ...base, quotaWaiting: true, suppressIdlePendingResumes: true });
+  assert.deepEqual(suppressed.pendingResumeAgentIds, [], "非活动态抑制后不输出误导性等待名单");
+  assert.equal(suppressed.quotaWaiting, false);
+  // 真实切号/关闸/续跑进行中即使传 suppressIdlePendingResumes 也仍透传。
+  for (const activePatch of [{ inFlight: true }, { txPhase: "switching" }, { gateBlocked: true }, { isResuming: true }]) {
+    const active = deriveSwitchGuardState({ ...base, ...activePatch, suppressIdlePendingResumes: true });
+    assert.deepEqual(active.pendingResumeAgentIds, ["a"], `真实活动态 ${JSON.stringify(activePatch)} 仍透传名单`);
+  }
+});
+
+test("AG-01-W2 wiring: refreshSwitchGuard 对 autoSwitchEnabled=false、current-state-unverified、退避期三条路径均传 suppressIdlePendingResumes", async () => {
+  const src = await readFile(fileURLToPath(new URL("../index.server.ts", import.meta.url)), "utf8");
+  const start = src.indexOf("const refreshSwitchGuard = () =>");
+  assert.ok(start >= 0);
+  const block = src.slice(start, src.indexOf("const notifier =", start));
+  assert.match(block, /suppressIdlePendingResumes/, "refreshSwitchGuard 必须计算并传入 suppressIdlePendingResumes");
+  assert.match(block, /!stateStore\.current\.autoSwitchEnabled/, "路径 A：关闭自动切号");
+  assert.match(block, /current-state-unverified/, "路径 B：当前账号持续不可验");
+  assert.match(block, /autoSwitchBackoffUntil/, "路径 C：自动切号失败退避期");
 });

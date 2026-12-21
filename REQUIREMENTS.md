@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-21`（派单 107-C R37：切号期间禁止目标续跑打扰切号与落定后按需续跑；前次：派单 106-C R34 软额度出错态与实测确认）
+- 最后更新：`2026-12-21`（派单 120-B：AG-01～AG-06、G1-MASTER-04 清理与 SDK 0.22.2 对齐；前次：派单 107-C R37）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -27,6 +27,7 @@
   - `tests/ui-structure/antigravity-accounts.structure.test.tsx` :: `移动端设置入口：自动高度 View 渲染双英雄卡`
   - `tests/ui-structure/antigravity-accounts.structure.test.tsx` :: `移动端屏幕：活体态顶部 ActiveHeroCard(5h) + WeeklySummaryHeroCard(全池周) 同时展示`
   - `tests/bridge-launch.test.ts` :: `AG-2: top-level catch stderr is sanitized`
+  - `tests/account-provider.test.ts` :: `AG-06: refreshQuota timeout aborts the shared-read signal immediately instead of leaving waiter running`
 
 ### REQ-02：额度耗尽自动切号并安全续接原会话
 - 状态：`active`
@@ -42,6 +43,13 @@
   - `tests/auto-switch-chain.test.ts` :: `EMPTY_QUOTA never gates automation`
   - `tests/transaction.test.ts` :: `normal auto-switch interrupts running turn after 5s, persists cooldown, reloads, and resumes once`
   - `tests/election-budget.test.ts` :: `AG-1: election sampling starts all 5 candidates`
+  - `tests/active-poll-guard.test.ts` :: `AG-04-1: shouldRespectReadBackoffForActivePoll——仅确诊 quota-error/快速未确认 notice/bypass 绕过退避`
+  - `tests/active-poll-guard.test.ts` :: `AG-04-2: runBoundedActivePoll 有界 AbortSignal 取消慢失败并清理定时器，且区分 read backoff 跳过`
+  - `tests/active-poll-guard.test.ts` :: `AG-04-3 wiring: 普通回合遵循退避，runTick 使用有界 AbortSignal 并在长轮询后刷新 sessionsCache`
+  - `tests/quota-fast-fail.test.ts` :: `AG-05-1: refreshAll(scheduled) 已推入退避的账号不再入 retryQueue，消除 1.5s 空等与冗余 BACKOFF 跳过`
+  - `tests/quota-fast-fail.test.ts` :: `AG-05-2: refreshAll(scheduled) ≥3 不同账号 500 触发波次级快失败降重试（≤8 次），manual 不受影响且健康账号正常更新`
+  - `tests/quota-fast-fail.test.ts` :: `AG-05-3: sampleCandidatesForElection 对处于 readFailures 退避窗且有可用缓存的慢候选缩短等待上限并回退缓存`
+  - `tests/quota-fast-fail.test.ts` :: `AG-05-4: sampleCandidatesForElection 健康第一梯队候选就绪后施加有界收尾宽限，不拖满总预算`
 
 ### REQ-03：切号闸门拒绝的消息持久登记并恰好一次补发
 - 状态：`active`
@@ -191,6 +199,9 @@
   - `tests/r37-switch-guard.test.ts` :: `R37-B3d: 防误伤——originalMessageId undefined 时人工消息与五类目标通知照常登记`
   - `tests/r37-switch-guard.test.ts` :: `R37-S4: deriveSwitchGuardState quotaWaiting——仅全耗尽 wait + confirmed 待续跑为 true，真实切号/关闸/续跑自动 false`
   - `tests/r37-switch-guard.test.ts` :: `R37-G5: quotaWaiting 纳入写入去重签名、dispose 写 false，文件零邮箱零凭据`
+  - `tests/r37-switch-guard.test.ts` :: `AG-01-W1: 非活动态（!active && !gateBlocked && !quotaWaiting）相同内容超心跳周期绝不重写 updatedAt，活动态仍心跳保鲜`
+  - `tests/r37-switch-guard.test.ts` :: `AG-01-S5: suppressIdlePendingResumes 在非活动态清空 pendingResumeAgentIds 与 quotaWaiting，真实活动态仍透传`
+  - `tests/r37-switch-guard.test.ts` :: `AG-01-W2 wiring: refreshSwitchGuard 对 autoSwitchEnabled=false、current-state-unverified、退避期三条路径均传 suppressIdlePendingResumes`
 
 ## 非目标与显式取舍
 
@@ -200,6 +211,8 @@
 - 切号失败绝不回滚切回原账号（前向-only），非新账号问题自动重走切号流程。
 
 ## 需求变更记录
+
+- `2026-12-21`（派单 120-B，AG-01～AG-06、G1-MASTER-04 与 SDK 0.22.2 对齐，audit-117-g2 立项，基线 dev `7be518f5` / v0.8.0，仅推 dev 不发版）：① AG-01：`server/switch-guard.ts` 仅活动态（`active || gateBlocked || quotaWaiting`）允许 30s 心跳保鲜 `updatedAt`（非活动态仅变化落盘使 90s TTL 生效），`deriveSwitchGuardState` 支持 `suppressIdlePendingResumes`，`index.server.ts` 在 `autoSwitchEnabled===false`、`current-state-unverified`、退避期三条非活动路径抑制误导等待名单。② AG-02：`@getpaseo/client`、`@getpaseo/plugin` 精确升至 `0.22.2` 并同步 lockfile，`requirements.paseo` 保持 `>=0.22.0`。③ AG-03：彻底移除 `OVERVIEW.md` 残留 `### Unreleased` 并收敛现时态契约，未发布变更移入 `CHANGELOG.md` 顶部 `## Unreleased`。④ AG-04：`index.server.ts` 普通回合/常规轮询遵循 `respectReadBackoff: true`，`runTick` 经 `runBoundedActivePoll` 注入 18s 有界 `AbortSignal` 并在长轮询后刷新 `sessionsCache`。⑤ AG-05：`server/quota-store.ts` `refreshAll("scheduled")` 已退避账号不入 `retryQueue`、≥3 不同账号 500 触发波次级快失败降重试；`sampleCandidatesForElection` 退避窗带缓存候选 3s 短等待 + 健康第一梯队就绪后 8s 收尾宽限。⑥ AG-06：`AccountProvider` `refreshQuotaShared` 增加可选 `signal?: AbortSignal`，超时即 abort waiter。⑦ G1-MASTER-04：清理 `server/paseo-client.ts` 与 `tests/paseo-client-ipc.test.ts` 中 `readLocalCredentialText`/`readLocalCredentialSafe`/`legacyLocalCredential`/`local-credential`/`sockPath` 残留。红基线落盘 `artifacts/self-check-0222/fix-120-b/red-baseline.log`（不入 Git）。
 
 - `2026-12-21`（派单 109-B，F2 必修 + F4 建议根治，audit-108b 立项，基线 dev `7080da18` / v0.7.20，仅推 dev 不发版）：REQ-10 增补。① F2：`server/transaction.ts` 新增确定性纯函数 `isSyntheticGoalResumeText`（双行精确前缀，去前导空白/BOM），`#recordBlockedPrompt` 改为 messageId 前缀主判别 + 文本兜底双判别（matchedBy 脱敏日志），根治时间线未落定/读取失败/无未消费匹配时合成续跑漏入闸门补发队列导致切号后重复续跑的真實时序竞态；新增 3 条最坏时序对抗 + 1 条防误伤回归（人工消息/口头引用前缀提问/五类权威通知照常登记），跨插件契约由 sw prompt.test.ts 锁死。② F4：`server/switch-guard.ts` SwitchGuardFile/State/StateInput 新增可选布尔 quotaWaiting（version 1 兼容），derive 仅全耗尽 wait + 闸门开 + confirmed 待续跑为 true，update 去重签名纳入、dispose 写 false；`index.server.ts` refreshSwitchGuard 传入选举 wait/exhausted 判定，clearDecision 与 lastDecision 更新处零延迟刷新。新增 S4/G5 写侧回归；G1/G4/S1 既有 deepEqual 按新字段契约同步（全部既有断言语义保留，非削弱）。先红后绿：旧代码 5 红（B3a/b/c + S4 + G5），证据 artifacts/wave6/fix-109b/red-baseline.txt（不入 Git）。读侧诚实展示由 session-workbench REQ-23 承接（同派单）。R34（REQ-09）与 R37 既有行为零回归。
 - `2026-12-21`（派单 107-C，R37，基线 dev `6f03947f` / v0.7.20，仅推 dev 不发版）：新增 REQ-10。① 新增 `server/switch-guard.ts`：SwitchGuardFile 契约（version 1，仅协调状态零凭据）、deriveSwitchGuardState 纯函数（wait 全耗尽/未确认通知不卡死）、SwitchGuardWriter 原子序列化写入（renameAtomic 复用、心跳节流、失败降级脱敏 warn、dispose 写 idle 释放态）；② `server/transaction.ts` 新增 isResuming/pendingResumeAgentIds getter，#startJob/processResumes 起落与 reconcileQuotaNotices 确认补 onChanged 刷新，#recordBlockedPrompt 跳过合成 goal-continue/goal-relay（ack spool+脱敏日志，人工与其余目标动作消息完整保留）；③ `server/runtime-broker.ts` 新增 allowedAgentIds 只读面；④ `index.server.ts` 接线 setGate/onChanged/runTick 心跳刷新与 cleanup dispose。目标引擎侧暂缓与落定按需续跑由 session-workbench REQ-23 承接（同派单）。先红后绿：红基线（新测试模块缺失红 + 旧代码盲目登记合成续跑行为红探针）落盘 artifacts/wave5/r37-switch-goal/red-baseline.txt（不入 Git）。R34（REQ-09）软额度出错态与实测确认行为零回归。

@@ -17,17 +17,15 @@ import {
   DaemonNotReadyError,
   normalizeLocalIpcEndpoint,
   normalizeLoopbackListen,
-  readLocalCredentialText,
   resolveLocalDaemonCandidates,
   resolvePaseoHome as sharedResolvePaseoHome,
   strictOwnerValidator,
   type LocalIpcEndpoint,
 } from "./local-daemon-connection.ts";
 
-// Address resolution, IPC validation, PASEO_HOME expansion and the credential
-// read live in the shared local-daemon-connection module (sync-gates template,
-// byte-identical across the five connector plugins). This file keeps the
-// antigravity dialer (PaseoLocalClient) and the single guarded credential boundary.
+// Address resolution, IPC validation and PASEO_HOME expansion live in the shared
+// local-daemon-connection module (sync-gates template, byte-identical across the
+// five connector plugins). This file keeps the antigravity dialer (PaseoLocalClient).
 export { normalizeLocalIpcEndpoint };
 export type { LocalIpcEndpoint };
 
@@ -392,28 +390,6 @@ export interface ResolvedLocalDaemonEndpoint {
 }
 
 /**
- * v0.7.9 (#13415): the ONLY place that reads `local-credential`, and only for the non-owner
- * TCP fallback track. Missing file (ENOENT), empty or unreadable content returns undefined —
- * never throws — so hello simply omits `auth` on credential-less old daemons. The guarded read
- * itself lives in the shared module's single credential function.
- * MIGRATION(#13415 / 0.22.0) DONE: @getpaseo/client 0.22.0 renamed DaemonClientConfig.localCredential
- * (a per-attempt async function) to `legacyLocalCredential` (a STATIC string) and removed the
- * per-attempt re-read plus the rejected-credential password fallback. This reader is unchanged;
- * #connectInternal now reads it ONCE for a TCP-only dial and passes the static string. A static
- * credential cannot be re-read per retry, so a rotated credential needs a client rebuild — the
- * 0.22.0 owner-IPC track (pre-admitted, tokenless) avoids this entirely, and a no-password 0.22.0
- * TCP listener admits `unprotected` (the daemon no longer writes local-credential, so this is
- * undefined there). HostTransportOptions.localCredential (removed upstream) must never be used.
- */
-export async function readLocalCredentialSafe(home: string): Promise<string | undefined> {
-  try {
-    return readLocalCredentialText(home, "local-credential") ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * Dual-track local endpoint resolution (IPC-CONTRACT section 2), delegated to the shared
  * module: owner IPC → pid.listen → config daemon.listen → 127.0.0.1:6767, multi-listen
  * comma-split, wildcard mapping, local-only filtering. A valid ownerEndpoint exposes the
@@ -567,9 +543,7 @@ export class PaseoLocalClient {
   /**
    * v0.7.9 (#13415): the endpoint resolution of the CURRENT connection attempt. The initial
    * resolution is shared with the first transportFactory call (one fresh `paseo.pid` read), and
-   * every reconnect re-resolves through the factory. Since 0.22.0 hello auth is a STATIC config
-   * value (legacyLocalCredential) decided once from the initial track, the dial — not the auth —
-   * is what re-resolves the rotating Windows owner pipe per attempt.
+   * every reconnect re-resolves through the factory, adapting to the rotating Windows owner pipe.
    */
   #attemptEndpoint: Promise<ResolvedLocalDaemonEndpoint> | null = null;
   /**
@@ -808,25 +782,13 @@ export class PaseoLocalClient {
       this.#client = null;
     }
     const initial = await this.#resolveAttempt();
-    // #13415 / 0.22.0: legacyLocalCredential is a STATIC string read once (the per-attempt
-    // localCredential function was removed upstream). The owner-IPC track is pre-admitted by the
-    // 0.22.0 daemon and must never carry a file token, so the credential is read ONLY for a
-    // TCP-only dial (a 0.21.6 daemon / no ownerEndpoint, e.g. the mixed-version window). Under
-    // 0.22.0 the daemon no longer writes local-credential and a no-password TCP listener admits
-    // `unprotected`, so this resolves undefined there and hello omits auth on every track.
-    const legacyLocalCredential = initial.isOwnerIpc
-      ? undefined
-      : await readLocalCredentialSafe(this.home);
     const client = createLeanHostClient(initial.endpoint, {
       clientId: "antigravity-accounts-v2",
       clientType: "cli",
       connectTimeoutMs: 4_000,
       reconnect: { enabled: true, baseDelayMs: 500, maxDelayMs: 5_000 },
-      legacyLocalCredential,
       // Every attempt (including reconnects) dials the freshly resolved endpoint (Windows
-      // publishes a new random owner pipe on each restart). The static credential above is
-      // decided once from the initial track: owner-IPC reconnects stay tokenless, and a 0.21.6
-      // TCP-only daemon keeps the file token read at construction.
+      // publishes a new random owner pipe on each restart).
       transportFactory: (attemptOptions) => {
         const pending = this.#attemptEndpoint ?? this.#resolveAttempt();
         this.#attemptEndpoint = null;

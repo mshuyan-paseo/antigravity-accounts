@@ -58,7 +58,7 @@ export interface AccountProviderOptions {
    * read backoff and HostHealth accounting) instead of issuing a raw backend fetch that bypasses
    * all three. Absent (standalone/test use): the historical direct backend fetch is kept.
    */
-  refreshQuotaShared?: (accountId: string, timeoutMs: number) => Promise<NormalizedAccountQuota>;
+  refreshQuotaShared?: (accountId: string, timeoutMs: number, signal?: AbortSignal) => Promise<NormalizedAccountQuota>;
 }
 
 interface ProviderQuotaWindow { window: string; remainingFraction: number; resetTime: string }
@@ -141,9 +141,12 @@ function pidExists(pid: number): boolean {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("budget exceeded")), ms);
+    const timer = setTimeout(() => {
+      onTimeout?.();
+      reject(new Error("budget exceeded"));
+    }, ms);
     promise.then(
       (value) => { clearTimeout(timer); resolve(value); },
       (error) => { clearTimeout(timer); reject(error); },
@@ -386,9 +389,19 @@ export class AccountProvider {
           } else {
             try {
               if (this.#refreshQuotaShared) {
-                // v0.7.0: join the store's single-flight shared read (dedup + read backoff +
-                // HostHealth accounting) instead of a raw backend fetch.
-                sharedQuota = await withTimeout(this.#refreshQuotaShared(id, budget), budget);
+                // v0.7.0 / AG-06: join the store's single-flight shared read and pass a per-call
+                // AbortSignal so timing out cancels this waiter immediately instead of running idle.
+                const readController = new AbortController();
+                try {
+                  sharedQuota = await withTimeout(
+                    this.#refreshQuotaShared(id, budget, readController.signal),
+                    budget,
+                    () => readController.abort(),
+                  );
+                } catch (error) {
+                  readController.abort();
+                  throw error;
+                }
               } else {
                 quota = await withTimeout(this.#backend.fetchQuota(id, budget), budget);
               }

@@ -607,3 +607,33 @@ test("dispatch 27: result=ok audit goes to the stdout sink, failures to the warn
   assert.ok(warn.some((l) => /op=hello email=- result=UNAUTHORIZED/.test(l)), "failure on warn sink");
   assert.ok(!info.some((l) => /result=UNAUTHORIZED/.test(l)), "failure must not reach the stdout sink");
 });
+
+test("AG-06: refreshQuota timeout aborts the shared-read signal immediately instead of leaving waiter running", { timeout: 5_000 }, async (t) => {
+  let backendSignal: AbortSignal | undefined;
+  const store = new QuotaStore({
+    async listAccounts() {
+      return [{ id: ID, email: "user@example.test", name: null, disabled: false, quota: null }];
+    },
+    async fetchQuota(_id, _timeoutMs, signal) {
+      backendSignal = signal;
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    },
+  }, { sleep: async () => {} });
+  await store.syncAccounts();
+  const { provider } = await startProvider(t, {
+    perAccountBudgetMs: 60,
+    totalBudgetMs: 500,
+    refreshQuotaShared: (id: string, ms: number, signal?: AbortSignal) =>
+      store.fetchAccountQuota(id, ms, { respectReadBackoff: true, signal }),
+  });
+  const socket = await dial(provider.address);
+  const r = reader(socket);
+  await hello(socket, r, provider.token);
+  const resp = await call(socket, r, { op: "refreshQuota", ids: [ID] });
+  socket.destroy();
+  const acct = resp.accounts.find((a: any) => a.id === ID);
+  assert.equal(acct.quota.stale, true, "timeout returns stale quota");
+  assert.equal(backendSignal?.aborted, true, "timeout must abort the underlying shared read when sole waiter leaves");
+});

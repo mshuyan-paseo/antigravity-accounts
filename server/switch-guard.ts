@@ -51,6 +51,11 @@ export interface SwitchGuardStateInput {
   pendingResumeAgentIds: readonly string[];
   /** 派单 109-B（F4）：选举 decision.action==="wait" 且 pressure==="exhausted"（全账号耗尽）。 */
   quotaWaiting?: boolean;
+  /**
+   * 派单 120-B（AG-01）：非活动态（关闭自动切号 / current-state-unverified / 自动切号退避期）下
+   * 抑制误导性的 pendingResumeAgentIds，避免下游目标引擎长期锁在等待态。真实活动态下忽略。
+   */
+  suppressIdlePendingResumes?: boolean;
 }
 
 export interface SwitchGuardState {
@@ -81,7 +86,9 @@ export function deriveSwitchGuardState(input: SwitchGuardStateInput): SwitchGuar
     else if (input.gateBlocked) phase = "recovery";
     else phase = "switching";
   }
-  const pendingResumeAgentIds = [...new Set(input.pendingResumeAgentIds)].sort();
+  const rawPending = [...new Set(input.pendingResumeAgentIds)].sort();
+  // AG-01：仅非活动态且明确抑制时清空等待名单；真实切号/关闸/续跑进行中始终透传。
+  const pendingResumeAgentIds = !active && !input.gateBlocked && input.suppressIdlePendingResumes ? [] : rawPending;
   // 派单 109-B（F4）：任何真实切号/关闸/恢复/续跑进行中（active 或 gateBlocked）自动 false，
   // 仅「全耗尽 wait + 闸门开 + 已确认待续跑」诚实标记 quotaWaiting。
   const quotaWaiting = !active && !input.gateBlocked && Boolean(input.quotaWaiting) && pendingResumeAgentIds.length > 0;
@@ -145,7 +152,10 @@ export class SwitchGuardWriter {
     if (this.#disposed) return;
     const content = JSON.stringify([state.active, state.phase, state.gateBlocked, state.allowedAgentIds, state.pendingResumeAgentIds, state.txId, state.quotaWaiting]);
     const now = this.#now();
-    if (content === this.#lastWrittenContent && now - this.#lastWriteAt < this.#throttleMs) return;
+    // AG-01：仅真实活动态（active / gateBlocked / quotaWaiting）允许 30s 心跳保鲜 updatedAt；
+    // 非活动态相同内容绝不重写，使下游 90s resume-only TTL 真正生效。
+    const needsHeartbeat = state.active || state.gateBlocked || state.quotaWaiting;
+    if (content === this.#lastWrittenContent && (!needsHeartbeat || now - this.#lastWriteAt < this.#throttleMs)) return;
     if (content === this.#queuedContent) return;
     this.#queuedContent = content;
     const file: SwitchGuardFile = {

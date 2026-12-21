@@ -106,6 +106,12 @@ const SCHEDULED_BACKOFF_BASE_MS = 60_000;
 const SCHEDULED_BACKOFF_CAP_MS = 60 * 60_000;
 const ACTIVE_READ_RETRY_BASE_MS = 15_000;
 const ACTIVE_READ_RETRY_CAP_MS = 2 * 60_000;
+/** AG-05：scheduled 刷新同波次 ≥3 不同账号 500 触发快失败降重试；选举退避带缓存候选短等与健康主力收尾宽限。 */
+export const WAVE_5XX_FAST_FAIL_THRESHOLD = 3;
+export const ELECTION_BACKOFF_CANDIDATE_WAIT_MS = 3_000;
+export const ELECTION_TAIL_GRACE_MS = 8_000;
+const ELECTION_PRIMARY_MIN_WEEKLY = 0.20;
+const ELECTION_PRIMARY_MIN_5H = 0.15;
 
 /**
  * Failures that make a scheduled (background) re-read pointless for a while: upstream 5xx /
@@ -788,10 +794,11 @@ export class QuotaStore {
             settleCancelled();
             throw deadlineError;
           }
+          // Record the real error before emitting so onAttempt observers (AG-05 wave fast-fail) see it synchronously.
+          if (error instanceof BackendError && !error.unavailability) shared.lastRealError = error;
           emit("failed", attemptNo, started, error);
           // S1: never write health for an account/store already torn down (same-batch removal race).
           if (error instanceof BackendError && error.unavailability && !(shared.cancelled && shared.suppressAccounting)) this.#rememberHealth(accountId, error.unavailability);
-          if (error instanceof BackendError && !error.unavailability) shared.lastRealError = error;
           const retryable = error instanceof BackendError && !error.unavailability &&
             (error.code === "TIMEOUT" || error.code === "BUSY" || error.temporary);
           if (!retryable || attempt >= maxRetries) {
@@ -945,6 +952,11 @@ export class QuotaStore {
       const retryQueue: { acct: BackendAccount; index: number }[] = [];
       const transientFailures = new Set<string>();
       const diagnose = new Map<number, { id: string; reason: RefreshReadingView["reason"]; probe: boolean }>();
+      // AG-05：同波次 ≥3 个不同账号 500 触发波次级快失败降重试（仅 scheduled；manual 与健康账号不受影响）。
+      const wave5xxAccounts = new Set<string>();
+      const waveObserved5xx = new Set<string>();
+      const waveAbortByAccount = new Map<string, AbortController>();
+      let waveFastFail = false;
       const remainingMs = () => Math.max(0, Math.floor(deadline - performance.now()));
       const tryAccount = async (acct: BackendAccount, index: number, pass: "initial" | "recovery") => {
         // R2 (C4/C5/I10): a removed account or disposed store must not be read, queued for recovery,
@@ -1002,9 +1014,33 @@ export class QuotaStore {
           return;
         }
         updateRow(index, { status: "checking" });
+        const acctController = origin === "scheduled" ? new AbortController() : undefined;
+        const forwardOuterAbort = acctController ? () => acctController.abort() : undefined;
+        if (acctController && forwardOuterAbort) {
+          if (signal.aborted) acctController.abort();
+          else signal.addEventListener("abort", forwardOuterAbort, { once: true });
+          waveAbortByAccount.set(acct.id, acctController);
+        }
         try {
           const quota = await this.fetchAccountQuota(acct.id, undefined, {
-            source: origin, pass, signal, deferHealthConfirmation: recheck,
+            source: origin,
+            pass,
+            signal: acctController?.signal ?? signal,
+            deferHealthConfirmation: recheck,
+            ...(acctController ? {
+              onAttempt: (event: QuotaReadEvent) => {
+                if (event.result === "failed" && typeof event.httpStatus === "number" && event.httpStatus >= 500) {
+                  wave5xxAccounts.add(acct.id);
+                  waveObserved5xx.add(acct.id);
+                  if (!waveFastFail && wave5xxAccounts.size >= WAVE_5XX_FAST_FAIL_THRESHOLD) {
+                    waveFastFail = true;
+                    for (const seenId of waveObserved5xx) waveAbortByAccount.get(seenId)?.abort();
+                  } else if (waveFastFail) {
+                    acctController.abort();
+                  }
+                }
+              },
+            } : {}),
           });
           if (recheck) {
             await this.syncAccounts(Math.min(remainingMs(), REFRESH_ACCOUNT_SYNC_TIMEOUT_MS), signal);
@@ -1025,29 +1061,42 @@ export class QuotaStore {
           // already observed a real upstream failure before the truncation (observedRealError). A pure
           // internal cancellation with no real failure never penalizes the account (I5).
           const observedRealError = (error as QuotaReadError).observedRealError;
+          const effectiveError = acctController?.signal.aborted && !signal.aborted && observedRealError !== undefined
+            ? observedRealError
+            : error;
+          let bumpedScheduledBackoff = false;
           if (origin === "scheduled" && (
-            (!signal.aborted && isScheduledBackoffFailure(error)) ||
+            (!signal.aborted && isScheduledBackoffFailure(effectiveError)) ||
             (signal.aborted && observedRealError !== undefined && isScheduledBackoffFailure(observedRealError))
-          )) this.#bumpScheduledBackoff(acct.id);
-          const reason = mapFailureReason(error);
-          const transient = error instanceof BackendError && !error.unavailability && (error.temporary || error.code === "BUSY");
-          if (pass === "initial" && transient && reason !== "rate-limited" && !signal.aborted && !reducedProbing) {
+          )) {
+            this.#bumpScheduledBackoff(acct.id);
+            bumpedScheduledBackoff = true;
+          }
+          const reason = mapFailureReason(effectiveError);
+          const transient = effectiveError instanceof BackendError && !effectiveError.unavailability && (effectiveError.temporary || effectiveError.code === "BUSY");
+          // AG-05：已被推入 scheduled 退避的账号绝不再入 retryQueue（消除 1.5s 空等与冗余 BACKOFF 跳过）。
+          if (pass === "initial" && transient && reason !== "rate-limited" && !signal.aborted && !reducedProbing && !bumpedScheduledBackoff) {
             retryQueue.push({ acct, index });
             updateRow(index, { status: "waiting" });
             cycleOutcome.set(index, "temporary");
           } else {
             if (transient) transientFailures.add(acct.id);
             cycleOutcome.set(index,
-              error instanceof BackendError && error.unavailability ? "locked" : transient ? "temporary" : "other");
+              effectiveError instanceof BackendError && effectiveError.unavailability ? "locked" : transient ? "temporary" : "other");
             // EMPTY_QUOTA is a read failure now; still probe once to discover a hidden real lock,
             // but the probe outcome alone decides whether any unavailability is recorded.
-            const probe = error instanceof BackendError && (
-              error.failureKind === "EMPTY_QUOTA" ||
-              (Boolean(error.unavailability) &&
+            const probe = effectiveError instanceof BackendError && (
+              effectiveError.failureKind === "EMPTY_QUOTA" ||
+              (Boolean(effectiveError.unavailability) &&
                 (reason === "restricted" || reason === "needs-auth" ||
-                  (reason === "validation-required" && !error.unavailability?.actionUrl))));
+                  (reason === "validation-required" && !effectiveError.unavailability?.actionUrl))));
             diagnose.set(index, { id: acct.id, reason, probe });
             updateRow(index, { status: "failed", reason });
+          }
+        } finally {
+          if (acctController && forwardOuterAbort) {
+            signal.removeEventListener("abort", forwardOuterAbort);
+            if (waveAbortByAccount.get(acct.id) === acctController) waveAbortByAccount.delete(acct.id);
           }
         }
       };
@@ -1191,17 +1240,31 @@ export class QuotaStore {
       totalBudgetMs?: number;
       signal?: AbortSignal;
       onSummary?: (summary: ElectionSampleSummary) => void;
+      /** AG-05：处于 readFailures 退避窗且存在可用缓存的候选缩短单账号等待上限。 */
+      backoffCandidateWaitMs?: number;
+      /** AG-05：健康第一梯队候选就绪后的有界收尾宽限（避免单颗慢故障候选拖满总预算）。 */
+      tailGraceMs?: number;
     } = {},
   ): Promise<StandbySample[]> {
     const now = this.#now();
     const candidates = this.#accounts.filter((a) => a.id !== excludeAccountId);
     const samples: StandbySample[] = new Array(candidates.length);
     const totalBudgetMs = options.totalBudgetMs ?? ELECTION_TOTAL_BUDGET_MS;
+    const backoffCandidateWaitMs = options.backoffCandidateWaitMs ?? ELECTION_BACKOFF_CANDIDATE_WAIT_MS;
+    const tailGraceMs = options.tailGraceMs ?? ELECTION_TAIL_GRACE_MS;
     const started = performance.now();
     const deadline = started + totalBudgetMs;
     const controller = new AbortController();
     let budgetExceeded = false;
+    let tailGraceTriggered = false;
+    let tailGraceTimer: ReturnType<typeof setTimeout> | undefined;
+    let completedCandidates = 0;
     let retriedSucceeded = 0;
+    const isPrimaryHealthy = (q: NormalizedAccountQuota): boolean =>
+      !q.forbidden && !q.restricted && q.groups.length > 0 && q.groups.every((g) =>
+        (g.w5h?.remaining ?? 0) >= ELECTION_PRIMARY_MIN_5H &&
+        (g.weekly?.remaining ?? 0) >= ELECTION_PRIMARY_MIN_WEEKLY,
+      );
     const cancel = () => controller.abort();
     if (options.signal?.aborted) cancel();
     else options.signal?.addEventListener("abort", cancel, { once: true });
@@ -1217,28 +1280,61 @@ export class QuotaStore {
         samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: reason };
       }
     };
+    const armTailGraceIfReady = () => {
+      if (tailGraceTimer !== undefined || controller.signal.aborted || completedCandidates >= candidates.length) return;
+      const remainingMs = Math.max(0, deadline - performance.now());
+      if (remainingMs <= 0) return;
+      const waitMs = Math.min(tailGraceMs, remainingMs);
+      tailGraceTimer = setTimeout(() => {
+        tailGraceTimer = undefined;
+        if (!controller.signal.aborted) {
+          tailGraceTriggered = true;
+          controller.abort();
+        }
+      }, waitMs);
+    };
     try {
       await this.#runConcurrent(candidates, ELECTION_CONCURRENCY, async (acct, index) => {
         if (skipAccountIds?.has(acct.id)) {
           samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: "excluded-target-failed" };
+          completedCandidates += 1;
           return;
         }
         const excluded = this.getUnavailability(acct.id);
         if (excluded) {
           samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: excluded.kind, unavailability: excluded };
+          completedCandidates += 1;
           return;
         }
         const remainingMs = Math.max(0, deadline - performance.now());
         if (controller.signal.aborted || remainingMs <= 0) {
           // Cancelled before this account started: no observation happens, so no read failure is
           // recorded; the existing cache fallback still applies.
-          cacheOrSkip(acct, index, budgetExceeded ? "budget-exceeded" : "timeout");
+          cacheOrSkip(acct, index, budgetExceeded ? "budget-exceeded" : tailGraceTriggered ? "tail-grace" : "timeout");
+          completedCandidates += 1;
           return;
+        }
+        const rf = this.#readFailures.get(acct.id);
+        const cachedForCap = this.getQuota(acct.id);
+        const hasFreshCache = Boolean(
+          cachedForCap && !cachedForCap.forbidden && !cachedForCap.restricted && now - cachedForCap.fetchedAt <= STANDBY_CACHE_MAX_AGE_MS,
+        );
+        const capMs = rf && now < rf.nextRetryAt && hasFreshCache && backoffCandidateWaitMs > 0
+          ? Math.min(remainingMs, backoffCandidateWaitMs)
+          : undefined;
+        const candidateController = capMs !== undefined ? new AbortController() : undefined;
+        const forwardCancel = candidateController ? () => candidateController.abort() : undefined;
+        let candidateTimer: ReturnType<typeof setTimeout> | undefined;
+        if (candidateController && forwardCancel && capMs !== undefined) {
+          if (controller.signal.aborted) candidateController.abort();
+          else controller.signal.addEventListener("abort", forwardCancel, { once: true });
+          candidateTimer = setTimeout(() => candidateController.abort(), capMs);
         }
         let attemptFailures = 0;
         try {
           const quota = await this.fetchAccountQuota(acct.id, undefined, {
-            source: "election", signal: controller.signal,
+            source: "election",
+            signal: candidateController?.signal ?? controller.signal,
             onAttempt: (event) => { if (event.result === "failed") attemptFailures++; },
           });
           const unavailable = this.getUnavailability(acct.id);
@@ -1248,6 +1344,7 @@ export class QuotaStore {
           }
           if (attemptFailures > 0) retriedSucceeded++;
           samples[index] = { accountId: acct.id, email: acct.email, source: "live", quota };
+          if (isPrimaryHealthy(quota)) armTailGraceIfReady();
         } catch (error) {
           const transient = error instanceof BackendError && (error.code === "TIMEOUT" || error.temporary);
           const unavailable = this.getUnavailability(acct.id);
@@ -1255,7 +1352,7 @@ export class QuotaStore {
             samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason: unavailable.kind, unavailability: unavailable };
             return;
           }
-          const cached = transient ? this.getQuota(acct.id) : undefined;
+          const cached = transient || candidateController?.signal.aborted ? this.getQuota(acct.id) : undefined;
           if (cached && !cached.forbidden && !cached.restricted && now - cached.fetchedAt <= STANDBY_CACHE_MAX_AGE_MS) {
             samples[index] = { accountId: acct.id, email: acct.email, source: "cache", quota: cached };
             return;
@@ -1263,9 +1360,17 @@ export class QuotaStore {
           // One shared failure vocabulary with the refresh view and readFailure tracking;
           // abort-induced cutoffs name their source instead of a backend error code.
           const skipReason = controller.signal.aborted
-            ? (budgetExceeded ? "budget-exceeded" : "timeout")
+            ? (budgetExceeded ? "budget-exceeded" : tailGraceTriggered ? "tail-grace" : "timeout")
             : error instanceof BackendError ? readFailureKindOf(error) : "read-failed";
           samples[index] = { accountId: acct.id, email: acct.email, source: "skipped", skipReason };
+        } finally {
+          completedCandidates += 1;
+          if (candidateTimer !== undefined) clearTimeout(candidateTimer);
+          if (candidateController && forwardCancel) controller.signal.removeEventListener("abort", forwardCancel);
+          if (completedCandidates >= candidates.length && tailGraceTimer !== undefined) {
+            clearTimeout(tailGraceTimer);
+            tailGraceTimer = undefined;
+          }
         }
       }, REFRESH_STAGGER_MS, controller.signal);
       options.onSummary?.({
@@ -1280,6 +1385,7 @@ export class QuotaStore {
       return samples;
     } finally {
       clearTimeout(timer);
+      if (tailGraceTimer !== undefined) clearTimeout(tailGraceTimer);
       options.signal?.removeEventListener("abort", cancel);
     }
   }
