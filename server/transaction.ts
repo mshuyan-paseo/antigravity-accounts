@@ -159,6 +159,12 @@ export interface TransactionDeps {
     write?: (record: QuotaStopSpoolRecord) => Promise<void>;
   };
   onChanged?: () => void;
+  /**
+   * 派单 145-A（§4.5 第 9 条）：事务到达 ready（唯一成功落定）且确实从原账号换到另一个账号时
+   * 同步通知唯一写侧。id 是事务编号，at 是事务完成时间；不携带任何账号名/邮箱/凭据。
+   * 失败、canceled、recovery 关闸、续跑落定、同账号重新登录均不调用。
+   */
+  onSwitchSucceeded?: (fact: { id: string; at: number }) => void;
 }
 
 export interface SwitchRequest {
@@ -264,6 +270,28 @@ export class SwitchEngine {
       }
     } else {
       this.#deps.setGate(false);
+      // 145-A：已持久化 ready 的成功事务在重启后补写/幂等保留切号事实（writer 按 id 幂等）。
+      if (tx.phase === "ready") this.#notifySwitchSucceeded(tx);
+    }
+  }
+
+  /** 145-A：以原始切号前账号身份判断这次成功事务是否真的换到了另一个账号。 */
+  #accountActuallyChanged(tx: SwitchTransaction): boolean {
+    const beforeEmail = tx.originPriorEmail ?? tx.priorEmail;
+    const beforeAccountId = tx.originPriorAccountId ??
+      (beforeEmail ? this.#deps.getAccountByEmail(beforeEmail)?.id : undefined);
+    if (beforeAccountId && tx.accountId) return beforeAccountId !== tx.accountId;
+    return Boolean(beforeEmail && tx.targetEmail && !sameLogin(beforeEmail, tx.targetEmail));
+  }
+
+  /** 145-A：唯一成功事实通知点；回调失败不影响事务终态/账本（守卫写失败由 writer 自行降级）。 */
+  #notifySwitchSucceeded(tx: SwitchTransaction): void {
+    const notify = this.#deps.onSwitchSucceeded;
+    if (!notify || tx.phase !== "ready" || !this.#accountActuallyChanged(tx)) return;
+    try {
+      notify({ id: tx.id, at: tx.completedAt ?? this.#now() });
+    } catch {
+      // non-fatal: guard persistence is coordination only and must never fail a committed switch.
     }
   }
 
@@ -2046,6 +2074,8 @@ export class SwitchEngine {
         detail,
       };
       await this.#saveTx(savedTx);
+      // 145-A：账本已成功落定 ready 后才记录持久切号事实（失败/recovery 不会走到这里）。
+      this.#notifySwitchSucceeded(savedTx);
       this.#triggerResumes("all");
       return { allVerified: true, outcomes, tx: savedTx, uncertainIds: [...uncertainIds], verifyStartedAt };
     };

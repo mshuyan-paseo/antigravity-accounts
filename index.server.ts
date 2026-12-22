@@ -957,6 +957,10 @@ export default function contribute(server: PluginServerContext) {
       // R37: every ledger/transaction mutation refreshes the cross-plugin switch guard file.
       refreshSwitchGuard();
     },
+    // 派单 145-A（§4.5 第 9 条）：唯一成功切号事实写入同一守卫 writer，由 update/dispose 原样持久化。
+    onSwitchSucceeded: (fact) => {
+      switchGuard.recordSuccessfulSwitch(fact.id, fact.at);
+    },
   });
 
   // R37 (dispatch 107-C): cross-plugin switch guard file. session-workbench's goal engine reads

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { renameAtomic } from "./runtime-paths.ts";
@@ -34,9 +35,20 @@ export interface SwitchGuardFile {
    * version 1 向后兼容（旧读侧忽略未知字段，旧文件缺省按 false）。零凭据零邮箱。
    */
   quotaWaiting?: boolean;
+  /**
+   * 派单 145-A（design-goal-state-machine §4.5 第 9 条）：最近一次确实换到另一个账号且切号事务
+   * 成功的持久事实。id 只用事务编号、at 为事务成功时间；绝不含账号名/邮箱。可选字段，
+   * version 1 与既有字段不变；只在成功切号时更新，失败/恢复关闸/续跑/dispose/重启均原样保留。
+   */
+  lastSwitch?: SwitchGuardLastSwitch;
 }
 
 export type SwitchGuardPhase = SwitchGuardFile["phase"];
+
+export interface SwitchGuardLastSwitch {
+  id: string;
+  at: number;
+}
 
 /** Transaction phases that constrain the goal engine while the switch is in flight. */
 const ACTIVE_TX_PHASES: readonly string[] = ["draining", "switching", "reloading", "resuming", "recovery"];
@@ -115,6 +127,23 @@ export interface SwitchGuardWriterOptions {
   platform?: NodeJS.Platform;
 }
 
+/** Reads only the optional persisted fact from an existing guard file; missing/corrupt/invalid → absent. */
+function readPersistedLastSwitch(filePath: string): SwitchGuardLastSwitch | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { lastSwitch?: unknown };
+    const value = parsed?.lastSwitch;
+    if (value && typeof value === "object") {
+      const fact = value as { id?: unknown; at?: unknown };
+      if (typeof fact.id === "string" && fact.id.trim().length > 0 && typeof fact.at === "number" && Number.isFinite(fact.at)) {
+        return { id: fact.id, at: fact.at };
+      }
+    }
+  } catch {
+    // No previous file yet / unreadable / malformed: start with no persisted switch fact.
+  }
+  return undefined;
+}
+
 export class SwitchGuardWriter {
   readonly filePath: string;
   readonly #epoch: string;
@@ -130,9 +159,13 @@ export class SwitchGuardWriter {
   #disposed = false;
   /** AG-01（派单 134-C）：连续写失败计数——首条+每第 10 条 warn，写入成功清零并记 1 条恢复提示。 */
   #writeFailures = 0;
+  /** 145-A：唯一成功切号事实；从既有守卫文件读回，供所有后续状态/idle 写入原样带回。 */
+  #lastSwitch: SwitchGuardLastSwitch | undefined;
+  #lastState: SwitchGuardState | null = null;
 
   constructor(dataDir: string, options: SwitchGuardWriterOptions = {}) {
     this.filePath = resolve(dataDir, "switch-guard.json");
+    this.#lastSwitch = readPersistedLastSwitch(this.filePath);
     this.#epoch = options.epoch ?? randomUUID();
     this.#pid = options.pid ?? process.pid;
     this.#now = options.now ?? Date.now;
@@ -152,7 +185,8 @@ export class SwitchGuardWriter {
    */
   update(state: SwitchGuardState): void {
     if (this.#disposed) return;
-    const content = JSON.stringify([state.active, state.phase, state.gateBlocked, state.allowedAgentIds, state.pendingResumeAgentIds, state.txId, state.quotaWaiting]);
+    this.#lastState = state;
+    const content = JSON.stringify([state.active, state.phase, state.gateBlocked, state.allowedAgentIds, state.pendingResumeAgentIds, state.txId, state.quotaWaiting, this.#lastSwitch?.id ?? null, this.#lastSwitch?.at ?? null]);
     const now = this.#now();
     // AG-01：仅真实活动态（active / gateBlocked / quotaWaiting）允许 30s 心跳保鲜 updatedAt；
     // 非活动态相同内容绝不重写，使下游 90s resume-only TTL 真正生效。
@@ -173,6 +207,7 @@ export class SwitchGuardWriter {
       txId: state.txId,
       updatedAt: now,
       quotaWaiting: state.quotaWaiting,
+      ...(this.#lastSwitch ? { lastSwitch: { ...this.#lastSwitch } } : {}),
     };
     this.#lane = this.#lane.then(async () => {
       try {
@@ -186,6 +221,19 @@ export class SwitchGuardWriter {
         if (this.#queuedContent === content) this.#queuedContent = null;
       }
     });
+  }
+
+  /**
+   * 145-A：记录一次“事务成功且确实换到另一个账号”的切号事实。只允许 transaction 引擎的成功
+   * 落定回调调用（index.server.ts 唯一接线）；普通 update/心跳/续跑/dispose 只负责原样保留。
+   * 同一事务编号幂等（不重置原 at）；新事务成功覆盖为新事实，内容签名变化立即落盘。
+   */
+  recordSuccessfulSwitch(id: string, at: number = this.#now()): void {
+    if (this.#disposed) return;
+    if (typeof id !== "string" || id.trim().length === 0 || !Number.isFinite(at)) return;
+    if (this.#lastSwitch?.id === id) return;
+    this.#lastSwitch = { id, at };
+    if (this.#lastState) this.update(this.#lastState);
   }
 
   /** Awaits the serialized write lane (test/diagnostic helper; never rejects). */
@@ -214,6 +262,7 @@ export class SwitchGuardWriter {
       txId: null,
       updatedAt: this.#now(),
       quotaWaiting: false,
+      ...(this.#lastSwitch ? { lastSwitch: { ...this.#lastSwitch } } : {}),
     };
     this.#lane = this.#lane.then(async () => {
       await this.#writeAtomic(idle);
