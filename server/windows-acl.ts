@@ -38,7 +38,7 @@ export function currentUserAce(): string | null {
 }
 
 /** Only the errno/code is logged — never raw icacls stderr (which can echo paths/user names). */
-function safeAclFailure(error: unknown): string {
+export function safeAclFailure(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   if (typeof code === "string" && /^E[A-Z0-9_]{1,30}$/.test(code)) return "code=" + code;
   const exit = (error as { code?: unknown } | null)?.code;

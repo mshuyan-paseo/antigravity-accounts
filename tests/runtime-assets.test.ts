@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL, URL } from "node:url";
 import { promisify } from "node:util";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
-import { AGY_BRIDGE, LINUX_CRED_HELPER, WIN_CRED_HELPER } from "../server/runtime-assets.generated.ts";
+import { AGY_BRIDGE, LINUX_CRED_HELPER, PRIVATE_TEXT_REDACTION, WIN_CRED_HELPER } from "../server/runtime-assets.generated.ts";
 
 const exec = promisify(execFile);
 
@@ -16,6 +16,7 @@ test("generated runtime source matches all three maintained assets", async () =>
     ["linux-cred-helper.py", LINUX_CRED_HELPER],
     ["WinCredHelper.cs", WIN_CRED_HELPER],
     ["agy-bridge.mjs", AGY_BRIDGE],
+    ["private-text-redaction.mjs", PRIVATE_TEXT_REDACTION],
   ] as const) {
     const file = await readFile(new URL("../runtime/" + name, import.meta.url), "utf8");
     assert.equal(embedded, file.replace(/\r\n/g, "\n"), name);
@@ -32,6 +33,7 @@ test("stable bridge replaces old content, skips unchanged content, and recovers 
     await writeFile(path, "obsolete bridge");
     assert.equal(await ensureStableBridgeFile(tmp), path);
     assert.equal(await readFile(path, "utf8"), AGY_BRIDGE);
+    assert.equal(await readFile(join(dir, "private-text-redaction.mjs"), "utf8"), PRIVATE_TEXT_REDACTION);
     const knownTime = new Date("2025-01-01T00:00:00Z");
     await utimes(path, knownTime, knownTime);
     await ensureStableBridgeFile(tmp);
@@ -49,16 +51,20 @@ test("loaded runtime ignores the stale config after deleting its checkout", asyn
   try {
     const checkout = join(tmp, "checkout");
     const server = join(checkout, "server");
+    const sharedDir = join(checkout, "shared");
     const runtime = join(checkout, "runtime");
     const dataDir = join(tmp, "plugin-data", "antigravity-accounts");
     await mkdir(server, { recursive: true });
+    await mkdir(sharedDir, { recursive: true });
     await mkdir(runtime);
     // error-log.ts is wincred's redaction-funnel dependency (C2 convergence); the minimal
     // checkout must carry every module wincred.ts imports at load time.
     for (const name of ["wincred.ts", "credential-diagnostics.ts", "error-log.ts", "runtime-paths.ts", "runtime-assets.generated.ts"]) {
       await copyFile(new URL("../server/" + name, import.meta.url), join(server, name));
     }
-    for (const name of ["linux-cred-helper.py", "WinCredHelper.cs", "agy-bridge.mjs"]) {
+    // 派单 144-A AG04：error-log 的脱敏权威改为共享模块，最小 checkout 必须同时携带它。
+    await copyFile(new URL("../shared/private-text-redaction.ts", import.meta.url), join(sharedDir, "private-text-redaction.ts"));
+    for (const name of ["linux-cred-helper.py", "WinCredHelper.cs", "agy-bridge.mjs", "private-text-redaction.mjs"]) {
       await writeFile(join(runtime, name), "obsolete checkout asset");
     }
     await writeFile(join(tmp, "config.json"), JSON.stringify({ plugins: { "antigravity-accounts": { path: checkout } } }));

@@ -12,7 +12,7 @@ import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
-import { readErrorLogTail, sanitizeLogText } from "./server/error-log.ts";
+import { readErrorLogTail, sanitizeDisplayText, sanitizeLogText } from "./server/error-log.ts";
 import { wrapPluginContractHandler } from "./server/rpc-boundary.ts";
 import { hostHealthLogLine } from "./server/host-health.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
@@ -1131,9 +1131,10 @@ export default function contribute(server: PluginServerContext) {
       if (command && isLegacyBridgeCommand(command, dataDir)) {
         const cleanup = await cleanupLegacyOverrides(paseoClient, { api });
         if (cleanup.restored.length) {
-          console.warn(
+          // 派单 144-A AG03：整条告警经共享日志漏斗（主目录整段 ~，凭据/邮箱隐藏），备份绝对路径不再裸打。
+          console.warn(sanitizeLogText(
             `[antigravity-accounts] restored legacy launch override (${cleanup.restored.join(", ")}); backup: ${cleanup.backupPath ?? "n/a"}`,
-          );
+          ));
         }
         if (!cleanup.clean) {
           // The old override still manages sessions; returning wrap now would stack two bridges.
@@ -1229,7 +1230,9 @@ export default function contribute(server: PluginServerContext) {
     try {
       await runLaunchInit();
     } catch (error) {
-      hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
+      // 派单 144-A AG02：hostProblem 会进入 accounts.snapshot/control 成功返回与状态推送直至 UI，
+      // 必须先经显示级共享漏斗再限长（保留失败原因，隐藏路径/凭据/邮箱/公网 IP）。
+      hostProblem = sanitizeDisplayText(error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。").slice(0, 300);
     } finally {
       resolveLaunchReady();
     }
@@ -1252,7 +1255,7 @@ export default function contribute(server: PluginServerContext) {
       nextInitRetryAt = 0;
       await runAccountInit();
     } catch (error) {
-      hostProblem = error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。";
+      hostProblem = sanitizeDisplayText(error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。").slice(0, 300);
       initRetryAttempts += 1;
       nextInitRetryAt = Date.now() + launchInitRetryDelayMs(initRetryAttempts);
       logAsyncFailure("launch init retry failed", error);

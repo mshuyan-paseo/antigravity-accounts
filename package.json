@@ -55,6 +55,12 @@
       "safeAclFailure",
       "redactAndCapLog",
       "redactDiagnostic"
-    ]
+    ],
+    "sanitizerTests": {
+      "redactDiagnostic": {
+        "file": "tests/audit-144-ag.test.ts",
+        "needle": "AG04: bridge redactDiagnostic/sanitizeLogText 真实生成模块入口输出零三类哨兵并保留原因"
+      }
+    }
   }
 }

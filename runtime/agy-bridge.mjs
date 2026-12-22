@@ -6,6 +6,7 @@ import { createConnection } from 'node:net';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
+import { redactPrivateText } from './private-text-redaction.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // R34（派单 106-C）：软额度提示（助手文本 + 正常 end_turn）必须同步转译为 JSON-RPC 错误，
@@ -18,7 +19,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 const QUOTA_NOTICE_ERROR_CODE = -32042;
 function toQuotaNoticeErrorFrame(id, req) {
   const lines = String(req?.noticeText ?? '').trimEnd().split(/\r?\n/u);
-  const message = redactDiagnostic(lines.at(-1) ?? '') || 'Account quota limit reached.';
+  const rawNotice = lines.at(-1) ?? '';
+  const redacted = redactDiagnostic(rawNotice);
+  // 派单 144-A：共享路径扫描器对“无引号路径后直接跟散文”宁多遮不漏，可能连同 "quota limit"
+  // 尾句一起隐藏；此时补回固定原因前缀，保证用户仍知道是额度上限而不是笼统错误。
+  const message = redacted
+    ? (/quota limit/i.test(rawNotice) && !/quota limit/i.test(redacted) ? `Account quota limit reached. ${redacted}` : redacted).slice(0, 180)
+    : 'Account quota limit reached.';
   return {
     jsonrpc: '2.0',
     id,
@@ -283,91 +290,42 @@ async function scanRuntimeAuthFromLog(logPath) {
   }
 }
 
+// 派单 144-A AG04：bridge 不再自带路径/凭据/邮箱正则；唯一权威是生成的共享模块
+// runtime/private-text-redaction.mjs（由 shared/private-text-redaction.ts 生成并随 bridge staging）。
 // A2: strict redaction for any diagnostic text surfaced to Paseo or the plugin log.
 function redactDiagnostic(text) {
-  // AG-R1 / 140-A 补充：转译错误交宿主即显示级——全部绝对路径整段遮罩，先脱敏后限长。
-  return redactHomePaths(text
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
-    .replace(/ya29\.[A-Za-z0-9._-]+/g, '<redacted>')
-    .replace(/1\/\/[A-Za-z0-9._-]+/g, '<redacted>')
-    .replace(/Bearer\s+\S+/g, '<redacted>'), 'all')
+  // 显示级：全部绝对路径整段遮罩（主目录 ~、其余 [路径已隐藏]）、凭据/Google/JWT 令牌、
+  // 邮箱（占位 <email>/<redacted>）均交共享漏斗；保留折行折叠与严格 180 字上限。
+  return redactPrivateText(String(text ?? ''), {
+    mode: 'all',
+    homeDirs: [homedir()],
+    homePlaceholder: '~',
+    placeholder: '[路径已隐藏]',
+    redactEmails: true,
+    emailPlaceholder: '<email>',
+    credentialPlaceholder: '<redacted>',
+  })
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 180);
 }
 
-// AG-R1 / 140-A 补充：路径遮罩统一扫描器（与 server/error-log.ts 及 MFO/RWS/SW 139 横扫同语义，
-// 自包含零三方依赖）。引号内整段遮罩；UNC/\\?\/file:///盘符正反斜杠/POSIX 绝对路径；无引号跨空格
-// 延伸（后续段含分隔符/扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）；全角标点硬边界；
-// 宁多遮不漏；幂等。mode='home' 仅遮主目录类（日志级，非主目录保留排障）；mode='all' 全部绝对
-// 路径（显示级）。主目录类占位 ~，其余 [路径已隐藏]。
-function redactHomePaths(text, mode) {
-  const home = homedir().replace(/[\\/]+$/, '');
-  const B = "\\s'\"<>|，。；：！？、";
-  const start = new RegExp('file:\\/\\/[^' + B + ']+|\\\\\\\\[^' + B + ']+|(?<![A-Za-z0-9])[A-Za-z]:[\\\\/][^' + B + ']*|(?<![\\/:\\w])\\/[A-Za-z0-9._~\\-一-鿿]+(?:\\/[^' + B + ']*)+', 'g');
-  const quoted = /(['"])(file:\/\/[^'"]*|\\\\[^'"]*|[A-Za-z]:[\\/][^'"]*|\/[^'"]*)\1/g;
-  const seg = /^[^\s,;:!?()[\]{}"'<>|，。；：！？、（）【】《》]+/;
-  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i;
-  const cont = (s) => !scheme.test(s) && (/[\\/]/.test(s) || /\.[A-Za-z0-9]{1,10}/.test(s) || /[一-鿿]/.test(s));
-  const isHome = (span) => {
-    const h = home.replace(/\//g, '\\');
-    const n = String(span).replace(/\//g, '\\');
-    if (h) {
-      const win = /^[A-Za-z]:\\/.test(h) || process.platform === 'win32';
-      const a = win ? n.toLowerCase() : n;
-      const b = win ? h.toLowerCase() : h;
-      if (a === b || a.startsWith(b + '\\')) return true;
-    }
-    return /[\\/]Users[\\/]/i.test(span) || /\/home\//.test(span) || /\/Users\//.test(span);
-  };
-  let out = String(text).replace(quoted, (m, q, content) => {
-    const homeClass = isHome(content);
-    if (mode === 'home' && !homeClass) return m;
-    return q + (homeClass ? '~' : '[路径已隐藏]') + q;
-  });
-  let result = '';
-  let last = 0;
-  let m;
-  while ((m = start.exec(out)) !== null) {
-    const s = m.index;
-    let end = s + m[0].length;
-    for (;;) {
-      const rest = out.slice(end);
-      const sp = /^ +/.exec(rest);
-      if (!sp) break;
-      const sg = seg.exec(rest.slice(sp[0].length));
-      if (!sg || !cont(sg[0])) break;
-      end += sp[0].length + sg[0].length;
-    }
-    const span = out.slice(s, end);
-    const homeClass = isHome(span);
-    if (mode === 'home' && !homeClass) { start.lastIndex = end; continue; }
-    result += out.slice(last, s) + (homeClass ? '~' : '[路径已隐藏]');
-    last = end;
-    start.lastIndex = end;
-  }
-  return result + out.slice(last);
-}
-
-// 派单 100-C AG-2（新门禁 G1-12 检出的真实未脱敏出口根治）：顶层 catch 的 process.stderr.write
-// 统一经此漏斗。自包含零三方依赖，契约对齐舰队 sanitizeLogText（先脱敏再限长，防截断边界泄漏
-// 部分令牌），并覆盖本域邮箱与 Google 令牌形态（ya29./1//）。
+// 派单 100-C AG-2 / AG-R1：bridge 顶层 catch stderr 日志级漏斗，委托同一共享模块：
+// mode='home' 仅主目录类整段归一 ~（非主目录保留排障）；凭据 [REDACTED]、邮箱 <email>；
+// 先脱敏后限长，保留既有 200 字+省略号的截断契约。
 function sanitizeLogText(text, cap = 200) {
-  // AG-R1 / 140-A 补充：stderr 属 daemon 日志——日志级主目录整段归一，先脱敏后限长。
-  const clean = redactHomePaths(String(text)
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/ya29\.[A-Za-z0-9._-]+/g, '[REDACTED]')
-    .replace(/1\/\/[A-Za-z0-9._-]+/g, '[REDACTED]')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1[REDACTED]@')
-    .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, '$1?[REDACTED]')
-    .replace(/\b(api[_-]?key|access[_-]?key|token|secret|password|authorization)\s*[=:]\s*(?!\[REDACTED\]|Bearer\b)\S+/gi, '$1=[REDACTED]')
-    .replace(/\b[A-Za-z0-9+/=_-]{32,}\b/g, '[REDACTED]'), 'home')
+  const clean = redactPrivateText(String(text ?? ''), {
+    mode: 'home',
+    homeDirs: [homedir()],
+    homePlaceholder: '~',
+    redactEmails: true,
+    emailPlaceholder: '<email>',
+    credentialPlaceholder: '[REDACTED]',
+  })
     .replace(/\s+/g, ' ')
     .trim();
   return clean.length > cap ? `${clean.slice(0, cap)}…` : clean;
 }
-
 const MODEL_CONFIG_FAILURE_PATTERNS = [
   /failed to get model config:\s*(.+)/,
   /Failed to poll FetchAvailableModels:\s*(.+)/,

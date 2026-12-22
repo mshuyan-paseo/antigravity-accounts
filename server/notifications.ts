@@ -1,4 +1,5 @@
 import type { PluginNotifications } from "@getpaseo/plugin/server";
+import { redactPrivateText } from "../shared/private-text-redaction.ts";
 
 export function maskEmail(email: string | null | undefined): string {
   if (!email) return "未知账号";
@@ -18,7 +19,9 @@ const EMAIL_IN_TEXT = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
  * system push must never show an address in clear; the masked form keeps the text readable.
  */
 export function maskEmails(text: string): string {
-  return text.replace(EMAIL_IN_TEXT, (email) => maskEmail(email));
+  // 144-A：推送正文也先经共享模块隐藏绝对路径/凭据；邮箱保留用户可读的局部部分打码。
+  const safe = redactPrivateText(String(text ?? ""), { mode: "all", redactEmails: false });
+  return safe.replace(EMAIL_IN_TEXT, (email) => maskEmail(email));
 }
 
 export interface AccountNotifierOptions {

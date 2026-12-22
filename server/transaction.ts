@@ -10,7 +10,7 @@ import { WinCredError } from "./wincred.ts";
 import { sanitizeLogText } from "./error-log.ts";
 
 // G3-01: sanitized, length-capped error text for job-failure logs (never leaks emails/credentials).
-function safeJobErrorMessage(error: unknown): string {
+export function safeJobErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   // AG-R1（派单 140-A）：漏斗升级 sanitizeLogText（邮箱+主目录+凭据+公网 IP），先脱敏后限长。
   return sanitizeLogText(message).slice(0, 300);

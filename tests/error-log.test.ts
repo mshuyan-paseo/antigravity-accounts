@@ -198,7 +198,9 @@ test("P2-1: spare slots keep the most recent non-logger lines in file order, sti
     assert.equal(tail.lines.length, 3 + page.length, "nothing is dropped while slots are free");
     assert.match(tail.lines[0]!, /seq=1 /);
     assert.match(tail.lines[2]!, /seq=3 /);
-    assert.match(tail.lines.at(-1)!, /acl_name=uberproxy&srcip=\[ip-redacted\]/, "file order is preserved");
+    // 派单 144-A：共享凭据规则对 URL 查询串整段脱敏（比旧仅 IP 打码更强）；仍验证末尾页行按文件顺序保留且查询串无原始哨兵。
+    assert.match(tail.lines.at(-1)!, /up403\?\[redacted\]/, "file order is preserved and URL query credential redacted");
+    assert.doesNotMatch(tail.lines.at(-1)!, /acl_name=uberproxy|srcip=203\.0\.113\.7/);
     // Every line, logger-shaped or not, is sanitized before it can leave the reader.
     const joined = tail.lines.join("\n");
     assert.doesNotMatch(joined, /203\.0\.113\.7|example\.test/);
@@ -223,7 +225,9 @@ test("readErrorLogTail: long lines are capped", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ag-errlog-long-"));
   try {
     await mkdir(join(dir, "logs"), { recursive: true });
-    await writeFile(join(dir, "logs", "error.log"), "x".repeat(5000) + "\n");
+    // 用普通诊断文本构造超长行：连续 5000 个同一字母会被共享长秘密串规则先遮成 [redacted]，
+    // 那测的是凭据脱敏而非行上限；这里要验证 readErrorLogTail 对真实长诊断仍限长 400。
+    await writeFile(join(dir, "logs", "error.log"), "long diagnostic detail ".repeat(300) + "\n");
     const tail = await readErrorLogTail(dir);
     assert.equal(tail.lines.length, 1);
     assert.equal(tail.lines[0]!.length, ERROR_LOG_LINE_MAX_CHARS + 1); // + the ellipsis

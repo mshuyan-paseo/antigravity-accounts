@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGY_BRIDGE } from "./runtime-assets.generated.ts";
+import { AGY_BRIDGE, PRIVATE_TEXT_REDACTION } from "./runtime-assets.generated.ts";
 
 function sha256Hex(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
@@ -79,7 +79,12 @@ export async function stageRuntimeFile(target: string, content: string): Promise
   }
 }
 
-/** Provider commands retain this stable data-directory path across checkout rotations. */
-export function ensureStableBridgeFile(dataDir: string): Promise<string> {
+/**
+ * Provider commands retain this stable data-directory path across checkout rotations.
+ * 派单 144-A AG04：agy-bridge.mjs 的脱敏唯一权威是共享生成的 private-text-redaction.mjs，
+ * 两者必须同目录原子 staging；返回给宿主的仍是 agy-bridge.mjs 稳定路径。
+ */
+export async function ensureStableBridgeFile(dataDir: string): Promise<string> {
+  await stageRuntimeFile(resolve(dataDir, "runtime", "private-text-redaction.mjs"), PRIVATE_TEXT_REDACTION);
   return stageRuntimeFile(resolve(dataDir, "runtime", "agy-bridge.mjs"), AGY_BRIDGE);
 }

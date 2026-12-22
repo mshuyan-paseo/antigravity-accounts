@@ -57,9 +57,11 @@ test("AG-R1 漏斗：sanitizeLogText 主目录变体归一为 ~（maskEmails 语
   // 非主目录路径不误伤。
   const functional = sanitizeLogText("ENOENT: no such file, open 'D:\\data\\workspace\\state.json'");
   assert.ok(functional.includes("D:\\data\\workspace\\state.json"), "非 home 功能路径保留");
-  // maskEmails 语义不变：仅邮箱掩码，不触碰路径（掩码以外用途的调用方依赖原语义）。
+  // 144-A：error-log 的公开 maskEmails 已升级为共享全路径+凭据+邮箱漏斗；邮箱占位保持 [email-redacted]。
   assert.equal(maskEmails("a@b.co and c@d.io"), "[email-redacted] and [email-redacted]");
-  assert.equal(maskEmails(WIN_MARKER_PATH), WIN_MARKER_PATH);
+  const safeMarker = maskEmails(WIN_MARKER_PATH);
+  assert.ok(safeMarker === "~" || safeMarker === "[路径已隐藏]", `maskEmails 隐藏主目录/绝对路径: ${safeMarker}`);
+  assert.ok(!maskEmails(`C:\\Users\\${PROBE_USER}\\secret.txt`).includes(PROBE_USER));
   // notifications 的部分掩码 maskEmails 语义不变（用户通知可读性）。
   assert.equal(notificationMaskEmails("first.last+tag@sub.example.co.uk"), "fir***ag@sub.example.co.uk");
 });

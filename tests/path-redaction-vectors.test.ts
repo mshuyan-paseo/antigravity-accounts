@@ -3,7 +3,8 @@
 // - 显示级（界面/工具返回/RPC 抛错与展示字段，含 error.log 面板与 bridge 转译错误）：全部绝对路径遮罩；
 // - 日志级（daemon 日志/bridge stderr）：主目录类样例必须达标，非主目录绝对路径可保留用于排障。
 // 每条断言 mustNotContain / mustContain / 幂等；另补长前缀使路径跨越本仓截断边界（180/200/300/400）。
-// bridge 函数经 vm 提取真实源码执行（零依赖自包含，与生产生成体同源）。
+// bridge 函数经 vm 提取真实源码执行；其唯一脱敏权威 runtime/private-text-redaction.mjs
+// 由共享母版生成（派单 144-A AG04，不再内嵌本地路径/凭据正则），沙箱注入同一生成模块。
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -13,6 +14,10 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { sanitizeLogText } from "../server/error-log.ts";
 import { sanitizeRpcError } from "../server/rpc-boundary.ts";
+
+const bridgeShared = await import(new URL("../runtime/private-text-redaction.mjs", import.meta.url).href) as {
+  redactPrivateText: (text: string, options: Record<string, unknown>) => string;
+};
 
 interface Vector {
   id: string;
@@ -35,9 +40,10 @@ const bridgeStart = bridgeSource.indexOf("function redactDiagnostic(");
 const bridgeSanitizeStart = bridgeSource.indexOf("function sanitizeLogText(");
 const bridgeSanitizeEnd = bridgeSource.indexOf("\n}", bridgeSanitizeStart);
 const bridgeFns = bridgeSource.slice(bridgeStart, bridgeSanitizeEnd + 2);
-const bridgeSandbox: { homedir: () => string; process: { platform: string }; result?: { redactDiagnostic: (t: string) => string; sanitizeLogText: (t: string, cap?: number) => string } } = {
+const bridgeSandbox: { homedir: () => string; process: { platform: string }; redactPrivateText: typeof bridgeShared.redactPrivateText; result?: { redactDiagnostic: (t: string) => string; sanitizeLogText: (t: string, cap?: number) => string } } = {
   homedir,
   process: { platform: process.platform },
+  redactPrivateText: bridgeShared.redactPrivateText,
   result: undefined,
 };
 runInNewContext(`${bridgeFns}\nresult = { redactDiagnostic, sanitizeLogText };`, bridgeSandbox);
@@ -49,9 +55,13 @@ function assertNoForbidden(text: string, v: Vector, label: string): void {
     assert.ok(!text.includes(bad), `${label} ${v.id}: 不得残留「${bad}」 -> ${text}`);
   }
 }
-function assertRequired(text: string, v: Vector, label: string): void {
+// 统一母版 237 条向量用默认占位符书写；各出口保留本仓既有占位文字（派单 144-A 要求），
+// 因此按出口把期望占位符映射为 AG 实际占位符后再做 mustContain，强度不变。
+function assertRequired(text: string, v: Vector, label: string, credential = "[redacted]", email = "[email-redacted]"): void {
   for (const good of v.mustContain) {
-    assert.ok(text.includes(good), `${label} ${v.id}: 必须保留「${good}」 -> ${text}`);
+    // AG 日志/显示一直遮邮箱（比母版默认关邮箱更严）；默认保留样例的期望按本仓占位符适配。
+    const expected = good.replaceAll("[REDACTED]", credential).replaceAll("[邮箱已隐藏]", email).replaceAll("sentinel.person@example.invalid", email);
+    assert.ok(text.includes(expected), `${label} ${v.id}: 必须保留「${expected}」 -> ${text}`);
   }
 }
 
@@ -82,11 +92,11 @@ for (const v of vectors) {
   test(`140-A 样例 ${v.id}：bridge redactDiagnostic 显示级 + sanitizeLogText 日志级`, () => {
     const dOut = bridgeDisplay(v.input);
     assertNoForbidden(dOut, v, "bridge display");
-    assertRequired(dOut, v, "bridge display");
+    assertRequired(dOut, v, "bridge display", "<redacted>", "<email>");
     assert.equal(bridgeDisplay(dOut), dOut, `bridge display ${v.id}: 幂等`);
     const lOut = bridgeLog(v.input);
     if (isHomeVector(v)) assertNoForbidden(lOut, v, "bridge log(home-class)");
-    assertRequired(lOut, v, "bridge log");
+    assertRequired(lOut, v, "bridge log", "[REDACTED]", "<email>");
     assert.equal(bridgeLog(lOut), lOut, `bridge log ${v.id}: 幂等`);
   });
 }

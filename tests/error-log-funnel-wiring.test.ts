@@ -79,11 +79,13 @@ test("C2 wiring: the async failure funnel and job-failure texts keep the redacti
 test("AG-R1 wiring: the funnel redacts home paths and the bridge carries the same rule", () => {
   const errorLogSource = readFileSync(fileURLToPath(new URL("../server/error-log.ts", import.meta.url)), "utf8");
   const funnelBody = errorLogSource.slice(errorLogSource.indexOf("export function sanitizeLogText"), errorLogSource.indexOf("export interface ErrorLogTail"));
-  assert.match(funnelBody, /redactHomePath\(/, "sanitizeLogText must redact home paths (AG-R1)");
+  assert.match(funnelBody, /redactPrivateText\([\s\S]*mode: "home"/, "sanitizeLogText delegates shared home-mode redaction (144-A)");
   assert.match(errorLogSource, /export function redactHomePath/, "redactHomePath is exported for deterministic tests");
-  // maskEmails 语义不变：仍只做邮箱掩码（notifications/account-provider 依赖原语义）。
-  const maskBody = errorLogSource.slice(errorLogSource.indexOf("export function maskEmails"), errorLogSource.indexOf("const PATH_PLACEHOLDER"));
-  assert.ok(!maskBody.includes("redactHomePath"), "maskEmails semantics must stay email-only");
+  // 144-A：声明的公开 maskEmails 也走共享全路径/凭据/邮箱漏斗；notifications 的部分打码保留独立语义。
+  const maskBody = errorLogSource.slice(errorLogSource.indexOf("export function maskEmails"), errorLogSource.indexOf("export function redactHomePath"));
+  assert.ok(maskBody.includes("redactPrivateText") && maskBody.includes("[email-redacted]"), "public maskEmails is shared-redaction safe");
+  const notificationsSource = readFileSync(fileURLToPath(new URL("../server/notifications.ts", import.meta.url)), "utf8");
+  assert.ok(notificationsSource.includes("redactPrivateText") && notificationsSource.includes("redactEmails: false"), "notifications keeps partial readable email masking after shared path/credential hiding");
   // 140-A 补充：显示级漏斗与面板出口接线。
   assert.match(errorLogSource, /export function redactAbsolutePaths/, "display-tier all-path redaction exported");
   assert.match(errorLogSource, /export function sanitizeDisplayText/, "display funnel exported");
@@ -92,9 +94,10 @@ test("AG-R1 wiring: the funnel redacts home paths and the bridge carries the sam
   const rpcBoundary = readFileSync(fileURLToPath(new URL("../server/rpc-boundary.ts", import.meta.url)), "utf8");
   assert.match(rpcBoundary, /sanitizeDisplayText\(message\)/, "RPC boundary uses the display funnel");
   const bridgeSource = readFileSync(fileURLToPath(new URL("../runtime/agy-bridge.mjs", import.meta.url)), "utf8");
-  assert.match(bridgeSource, /function redactHomePaths/, "bridge carries the self-contained home rule");
+  assert.match(bridgeSource, /import \{ redactPrivateText \} from '\.\/private-text-redaction\.mjs'/, "bridge imports generated shared module");
+  assert.ok(!bridgeSource.includes("function redactHomePaths"), "bridge local path regex copy removed");
   const generated = readFileSync(fileURLToPath(new URL("../server/runtime-assets.generated.ts", import.meta.url)), "utf8");
-  assert.ok(generated.includes("redactHomePaths"), "regenerated runtime assets embed the home rule");
+  assert.ok(generated.includes("redactPrivateText") && generated.includes("forward-unc"), "regenerated runtime assets embed the shared redaction module");
   const switchGuardSource = readFileSync(fileURLToPath(new URL("../server/switch-guard.ts", import.meta.url)), "utf8");
   assert.match(switchGuardSource, /sanitizeLogText\(error instanceof Error \? error\.message : String\(error\)\)\.slice\(0,\s*200\)/);
 });
