@@ -19,6 +19,7 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launchHeadlessBrowser } from './launch-edge.mjs';
+import { createBoundedTeardown } from './teardown.ts';
 
 const evidenceDir = process.env.CA_EVIDENCE_DIR?.trim() || join(tmpdir(), 'r26-82a-antigravity-evidence');
 
@@ -55,8 +56,25 @@ before(async () => {
   await mkdir(evidenceDir, { recursive: true });
 });
 after(async () => {
-  await browser?.close();
-  await new Promise((resolve) => server?.close(resolve));
+  // S1 (dispatch 137-A, SW-01 port): bounded, fault-isolated teardown. A close
+  // race never flips the main exit code and never swallows the main failure.
+  const teardown = createBoundedTeardown();
+  const killBrowser = () => browser?.process()?.kill('SIGKILL');
+  if (browser) {
+    await teardown.closeWithTimeout('browser.close', async () => {
+      try {
+        await browser.close();
+      } catch (err) {
+        try { killBrowser(); } catch { /* process may already be gone */ }
+        throw err;
+      }
+    }, { onTimeout: killBrowser });
+  }
+  if (server) {
+    server.closeAllConnections?.();
+    await teardown.closeWithTimeout('server.close', () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  }
+  teardown.report('[verify:ui]');
 });
 
 async function openPage(pageMode, viewport = { width: 1280, height: 900 }) {

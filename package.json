@@ -24,7 +24,7 @@
     "generate:runtime": "node scripts/embed-runtime.mjs",
     "typecheck": "tsc --noEmit",
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs",
-    "test": "node --test \"tests/*.test.ts\" \"tests/*.test.mjs\" && npm run test:ui-structure && npm run verify:ui",
+    "test": "node --test --test-timeout=120000 \"tests/*.test.ts\" \"tests/*.test.mjs\" && npm run test:ui-structure && npm run verify:ui",
     "test:ui-structure": "node --experimental-strip-types --import ./scripts/ui-structure/node-test-adapter.mjs --test tests/ui-structure/*.test.tsx",
     "verify:ui": "node --test tests/browser/*.test.mjs"
   },

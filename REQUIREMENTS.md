@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-22`（派单 134-C：AG-01 凭据读取持续失败有界退避与日志节流根治 + AG-02 紧计时夹具余量；前次：派单 120-B）
+- 最后更新：`2026-12-22`（派单 137-A：S1 verify:ui 有界收尾 + S2 挂起防线（有界轮询等待 + --test-timeout）+ C1 底线抬升 >=0.22.2；前次：派单 134-C）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -221,6 +221,30 @@
   - `tests/tick-read-email-throttle.test.ts` :: `AG-01-B2 threshold: 零退避注入下 25 次实际探测失败仅第 1/10/20 条 error`
   - `tests/r37-switch-guard.test.ts` :: `R37-G3: 写盘失败降级为脱敏 warn 且不抛出，后续写入恢复`
 
+### REQ-12：测试门禁挂起防线与有界收尾（S1/S2）
+- 状态：`active`
+- 来源：用户原始指令（派单 137-A，依据 `artifacts/self-check-133/audit-136-z1.md` §3.1——134-C 首跑单 worker 空转挂起约 19 分钟；S1 无界浏览器/服务器收尾与 S2 无界 setInterval 残留句柄为仓侧可修复挂起机制，「与本仓修复无关」的旧归因不成立）。
+- 原始需求：测试门禁不得在负载/浏览器意外退出下无限挂起：verify:ui 的浏览器/服务器收尾必须有界（每步 5s 超时帽 + SIGKILL 兜底 + `server.closeAllConnections()` + try/catch 故障隔离，不吞主失败、不翻退出码）；测试夹具的轮询等待必须有界且完成/超时必清定时器（aborted 用例不留残留句柄）；`npm test` 必须带 `--test-timeout` 使卡死用例快失败而非无限挂起。
+- 验收场景与真实宿主契约：
+  1. `closeWithTimeout`：永不 settle 的 close 在超时帽内被拒绝并触发 SIGKILL 兜底恰一次；close 抛错被故障隔离并记脱敏诊断（home 前缀归一 ~ + 限长）；默认超时帽 5s（SW-01 契约）；onTimeout 自身抛错亦 best-effort 隔离。
+  2. `tests/browser/ui.test.mjs` after() 经 `createBoundedTeardown` 收尾（closeAllConnections + SIGKILL + 故障隔离），不得残留无界 `browser?.close()` / 裸 `server?.close` 模式。
+  3. `waitForCondition`：条件成立即 resolve；条件永不成立在自身界内 reject 且 interval 必清（拒绝后 tick 计数不再增长，无残留句柄）；`quota-review-rework.test.ts` 两处 joiner 等待均经其替换，不得残留无界 setInterval。
+  4. `npm test` 带 `--test-timeout=120000`（按单测最慢基线留足余量、高负载不误杀正常测试；用例显式 `{timeout}` 保留自身值）。
+  5. 真实浏览器套件（`tests/browser/ui.test.mjs` 5 项真实点击/像素用例）在有界收尾下连跑全绿、退出码 0、无残留句柄挂起（`npm test` 串入 `verify:ui`，收尾保护真实 E2E 门禁本身）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/teardown-bounded.test.ts` :: `S1-U1: a never-settling close is rejected by the timeout cap`
+  - `tests/teardown-bounded.test.ts` :: `S1-U1b: the default timeout cap is 5s`
+  - `tests/teardown-bounded.test.ts` :: `S1-U2: a rejecting close is isolated`
+  - `tests/teardown-bounded.test.ts` :: `S1-U3: a throwing onTimeout is best-effort isolated`
+  - `tests/teardown-bounded.test.ts` :: `S1-U4: teardown diagnostics are home-redacted and capped`
+  - `tests/teardown-bounded.test.ts` :: `S1-W1 wiring: ui.test.mjs after() uses the bounded SW-01 teardown`
+  - `tests/bounded-wait.test.ts` :: `S2-U1: waitForCondition resolves once the condition becomes true`
+  - `tests/bounded-wait.test.ts` :: `S2-U2: a never-true condition rejects within its own bound`
+  - `tests/bounded-wait.test.ts` :: `S2-U3: after rejection no residual interval handle keeps firing`
+  - `tests/bounded-wait.test.ts` :: `S2-W1 wiring: quota-review-rework uses the bounded wait`
+  - `tests/browser/ui.test.mjs` :: `A3/L1: 移动端设置入口在忠实 PageLayout 壳体内无 flex:1 塌陷`
+
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
@@ -230,6 +254,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 137-A，R46 集中根治，audit-136-z1 §3.1 立项，基线 dev `15855d0c` / v0.8.1，仅推 dev 不发版）：新增 REQ-12。① S1：`tests/browser/ui.test.mjs` after() 移植 session-workbench SW-01 有界收尾（新增 `tests/browser/teardown.ts`：每步 5s 超时帽 + SIGKILL 兜底 + closeAllConnections + 故障隔离，诊断 home 归一 ~ 经 sanitizeLogText 限长），根治负载下浏览器意外退出/keep-alive 连接致 verify:ui worker 永久挂起。② S2：新增 `tests/bounded-wait.ts` `waitForCondition`（完成/超时必清 interval），替换 `quota-review-rework.test.ts` 两处无界 setInterval joiner 等待（aborted 用例不再留残留句柄）；`package.json` test 补 `--test-timeout=120000`（卡死用例快失败，显式用例超时保留）。③ C1：`requirements.paseo` >=0.22.2（母版 137-M REQUIRED_PASEO 对齐，sync-gates --apply 同步门禁与共享连接模块）。先红后绿：旧代码 S2-W1 wiring 红 + S1 import 红 + 覆盖探针 6 项红 + 残留句柄实证红 + 无界收尾 watchdog 挂起实证，落盘 `artifacts/self-check-133/fix-137a/red-baseline-ag.log`（不入 Git）；修复后全门禁绿 + verify:ui 5/5，quota-review-rework B1 既有断言零削弱。
 - `2026-12-22`（派单 134-C，AG-01 必修 + AG-02 建议，audit-133-g1 立项，基线 dev `ec77786c` / v0.8.1，仅推 dev 不发版）：新增 REQ-11。① AG-01：`server/wincred.ts` readEmail 增加失败负缓存与有界指数退避（默认 [15,30,60,120,300]s，构造参数 readFailureBackoffMs 可注入），退避窗内 !force 不拉起凭据助手、抛带 fromFailureCache:true 的 WinCredError 缓存错误（保留原 code），force 始终穿透，成功/invalidateCache 立即清零；`index.server.ts` 新增 createTickReadEmailReader 节流门并接线 runTick（缓存命中静默沿用 activeEmail，实际探测失败仅首条+每第 10 条脱敏 console.error 附累计次数，恢复 1 条脱敏 console.info 归零）；`server/switch-guard.ts` #warn 同型首条+每第 10 条节流，#writeAtomic 成功清零并记 1 条恢复提示。② AG-02：open-model-config-retry 加速初始化超时用例注入 500→2000ms（生产默认 10s 不变，消除并行负载假红）。先红后绿：旧代码 5 红（B1 拉起 25 次无界、W3 25 条 warn、B2 导出缺失/接线缺失）落盘 `artifacts/self-check-133/fix-134c-ag-dsh-sw/red-baseline.log`（不入 Git）；修复后相关 38/38 绿，连续 3 次完整 npm test 0 失败。既有 wincred/r37/C2 脱敏漏斗断言零削弱。
 
 - `2026-12-21`（派单 120-B，AG-01～AG-06、G1-MASTER-04 与 SDK 0.22.2 对齐，audit-117-g2 立项，基线 dev `7be518f5` / v0.8.0，仅推 dev 不发版）：① AG-01：`server/switch-guard.ts` 仅活动态（`active || gateBlocked || quotaWaiting`）允许 30s 心跳保鲜 `updatedAt`（非活动态仅变化落盘使 90s TTL 生效），`deriveSwitchGuardState` 支持 `suppressIdlePendingResumes`，`index.server.ts` 在 `autoSwitchEnabled===false`、`current-state-unverified`、退避期三条非活动路径抑制误导等待名单。② AG-02：`@getpaseo/client`、`@getpaseo/plugin` 精确升至 `0.22.2` 并同步 lockfile，`requirements.paseo` 保持 `>=0.22.0`。③ AG-03：彻底移除 `OVERVIEW.md` 残留 `### Unreleased` 并收敛现时态契约，未发布变更移入 `CHANGELOG.md` 顶部 `## Unreleased`。④ AG-04：`index.server.ts` 普通回合/常规轮询遵循 `respectReadBackoff: true`，`runTick` 经 `runBoundedActivePoll` 注入 18s 有界 `AbortSignal` 并在长轮询后刷新 `sessionsCache`。⑤ AG-05：`server/quota-store.ts` `refreshAll("scheduled")` 已退避账号不入 `retryQueue`、≥3 不同账号 500 触发波次级快失败降重试；`sampleCandidatesForElection` 退避窗带缓存候选 3s 短等待 + 健康第一梯队就绪后 8s 收尾宽限。⑥ AG-06：`AccountProvider` `refreshQuotaShared` 增加可选 `signal?: AbortSignal`，超时即 abort waiter。⑦ G1-MASTER-04：清理 `server/paseo-client.ts` 与 `tests/paseo-client-ipc.test.ts` 中 `readLocalCredentialText`/`readLocalCredentialSafe`/`legacyLocalCredential`/`local-credential`/`sockPath` 残留。红基线落盘 `artifacts/self-check-0222/fix-120-b/red-baseline.log`（不入 Git）。

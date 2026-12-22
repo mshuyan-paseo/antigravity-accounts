@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 派单 137-A（S1 有界收尾 + S2 挂起防线 + C1 底线抬升，audit-136-z1 §3.1 立项，仅推 dev 不发版）
+
+- **S1（浏览器 E2E 无界收尾根治，SW-01 同类跨仓横扫遗漏）**：`tests/browser/ui.test.mjs` after() 移植 session-workbench SW-01 有界收尾——新增 `tests/browser/teardown.ts` `createBoundedTeardown`（每步 5s 超时帽 + SIGKILL 兜底 + `server.closeAllConnections()` + try/catch 故障隔离，诊断 home 前缀归一 ~ 经 `sanitizeLogText` 限长 200），不吞主失败、不翻退出码；根治负载下浏览器意外退出后 `browser.close()` 永不 settle / keep-alive 连接使 `server.close()` 回调永不触发导致 verify:ui worker 永久挂起（134-C 首跑约 19 分钟挂起的仓侧可修复机制之一）。
+- **S2（测试挂起使能因素根治）**：新增 `tests/bounded-wait.ts` `waitForCondition`（条件成立即 resolve；永不成立在自身界内 reject 且 interval 完成/超时必清），替换 `tests/quota-review-rework.test.ts` 两处无界 `setInterval` joiner 等待——旧代码用例被自身超时中止后 interval 残留使 worker 在所有用例结束后仍不退出；`package.json` test 补 `--test-timeout=120000`（卡死用例快失败而非无限挂起，按单测最慢基线留足余量、高负载不误杀正常测试，用例显式 `{timeout}` 保留自身值）。
+- **C1（底线抬升）**：`requirements.paseo` `>=0.22.0` → `>=0.22.2`（母版 137-M REQUIRED_PASEO 对齐，`sync-gates --apply` 同步门禁脚本与共享 `local-daemon-connection.ts`）。
+- **门禁**：新增 `tests/teardown-bounded.test.ts`（S1-U1/U1b/U2/U3/U4 + W1 wiring）与 `tests/bounded-wait.test.ts`（S2-U1/U2/U3 + W1 wiring）；先红后绿（旧代码 S2-W1 红 + S1 import 红 + 覆盖探针 6 项红 + 残留句柄实证红 + 无界收尾 watchdog 挂起实证，证据 `artifacts/self-check-133/fix-137a/red-baseline-ag.log`，不入 Git），修复后全门禁绿 + verify:ui 5/5；REQ-12 新增并绑定；quota-review-rework B1 既有断言零削弱。
+
 ### 派单 134-C（AG-01 必修 + AG-02 建议，audit-133-g1 立项，仅推 dev 不发版）
 
 - **AG-01（凭据读取持续失败有界退避与日志节流根治）**：`server/wincred.ts` `readEmail` 增加失败负缓存与有界指数退避（默认 `[15_000, 30_000, 60_000, 120_000, 300_000]`，构造参数 `readFailureBackoffMs` 可注入供确定性单测）——退避窗内 `!force` 读取不拉起凭据助手，直接抛带只读 `fromFailureCache: true` 标记的 `WinCredError` 缓存错误（保留原错误类型与 `code`）；`force: true` 始终穿透实测；任一次成功或 `invalidateCache()` 立即清零退避。根治公司-笔记本 Session 0（WinCred win32=1312 持续 UNAVAILABLE）每 30s tick 无谓拉起 credential-helper 并刷同质 error、约 4.2h 冲爆宿主 500 行日志缓冲的可观测性摧毁缺陷。`index.server.ts` 新增 `createTickReadEmailReader` 节流门并接线 `runTick`：退避缓存命中静默沿用 `activeEmail`，实际探测失败仅首条与每第 10 条输出脱敏 `console.error`（附累计失败次数），恢复时输出 1 条脱敏 `console.info` 并归零计数。`server/switch-guard.ts` `#warn` 同型首条+每第 10 条节流，`#writeAtomic` 成功后清零并记 1 条恢复提示。

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BackendError, type BackendAccount, type BackendQuota } from "../server/managed-backend.ts";
 import { QuotaStore, type BackendLike, type ElectionSampleSummary } from "../server/quota-store.ts";
+import { waitForCondition } from "./bounded-wait.ts";
 
 /**
  * fix-r4 / F2 评审返工回归（接替会话）。覆盖评审 B1（C2 同类：发起者剩余预算决定共享读每次尝试超时）、
@@ -113,7 +114,8 @@ test("B1: election owner with a small remaining budget must not truncate the sha
     totalBudgetMs: 400, onSummary: (s) => { summary = s; },
   });
   // 等选举真正发起底层读后再让 refresh 加入（joiner）。
-  await new Promise<void>((r) => { const t = setInterval(() => { if (calls.length > 0) { clearInterval(t); r(); } }, 5); });
+  // S2（派单 137-A）：有界等待，interval 在成功/超时必清， aborted 用例不留残留句柄。
+  await waitForCondition(() => calls.length > 0);
   const refresh = store.refreshAll("scheduled", "a");
   await flush();
 
@@ -140,7 +142,7 @@ test("B1: refresh owner with a small remaining budget must not truncate the shar
   await store.syncAccounts();
 
   const refresh = store.refreshAll("scheduled", "a"); // owner，剩余预算≈600ms
-  await new Promise<void>((r) => { const t = setInterval(() => { if (calls.length > 0) { clearInterval(t); r(); } }, 5); });
+  await waitForCondition(() => calls.length > 0); // S2：有界等待（同上）
   const election = store.sampleCandidatesForElection("active", undefined, undefined, { totalBudgetMs: 10_000 });
   await flush();
 
