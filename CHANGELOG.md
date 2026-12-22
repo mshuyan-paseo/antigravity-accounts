@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 派单 140-A 补充（统一验收样例 + 双层路径脱敏，仅推 dev 不发版）
+
+- **双层路径脱敏**：`server/error-log.ts` 统一扫描器（与 MFO/RWS/SW 139 横扫及 dsh 同语义，自包含；母版同步文件不改）——引号内整段遮罩、UNC/`\\?\`/file:///盘符正反斜杠/POSIX 绝对路径、无引号跨空格延伸（后续段含分隔符/扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）、全角标点硬边界、宁多遮不漏、幂等、先脱敏后截断。`redactHomePath`（日志级）主目录类整段归一 `~`，非主目录绝对路径保留用于排障；新增 `redactAbsolutePaths`/`sanitizeDisplayText`（显示级全路径遮罩，主目录类 `~`、其余 `[路径已隐藏]`）。
+- **出口接线**：显示级——`sanitizeRpcError`（RPC 抛错）、`readErrorLogTail` 面板展示行、bridge `redactDiagnostic`（-32042 转译错误）；日志级——console 各出口 `sanitizeLogText`、bridge `sanitizeLogText`（stderr）。`runtime-assets.generated.ts` 经 `npm run generate:runtime` 再生成。功能数据显式保留（正常 URL/MIME/命令/纯中文、账号邮箱展示/agentId）。
+- **统一验收**：`tests/fixtures/path-redaction-vectors.json` 20 条合成样例仓内副本 + `tests/path-redaction-vectors.test.ts` 80 例（逐条 mustNotContain/mustContain/幂等 + 长前缀跨 180/200/300/400 截断边界 + bridge 函数 vm 提取真实源码逐样例）。先红后绿：旧实现 46/80 红（`artifacts/self-check-133/fix-140a/red-vectors-ag.log`，不入 Git）→ 80/80 绿 + 全套门禁绿。W1(c) 时序预算用例全套并行首败、隔离复跑绿（负载抖动如实记录）。REQ-11 增补验收场景 6 与 4 条样例绑定。
+
 ### 派单 140-A（AG-R1 主目录脱敏漏斗与边界收口，audit-138-z1 立项，仅推 dev 不发版）
 
 - **AG-R1（自有日志漏斗不脱敏主目录路径根治）**：`server/error-log.ts` 新增导出 `redactHomePath`（与本仓已同步母版 `local-daemon-connection.ts` `redactHomePaths` 同构复用，不改母版同步文件）并入 `sanitizeLogText` 漏斗，先脱敏后由调用方限长；`maskEmails` 语义保持不变（notifications 部分掩码、account-provider 审计标识依赖原语义）。全出口横扫：`switch-guard.ts #warn`、`transaction.ts safeJobErrorMessage`、`wincred.ts` 助手重建 warn、`index.server.ts` logAsyncFailure/provider 启动重试/tick/quota-suspect（修复原 slice 先于掩码的顺序缺陷）/legacy cleanup/startup 两处统一升级 `sanitizeLogText`；`readErrorLogTail` 面板展示行零主目录。

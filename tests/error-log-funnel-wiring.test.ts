@@ -82,8 +82,15 @@ test("AG-R1 wiring: the funnel redacts home paths and the bridge carries the sam
   assert.match(funnelBody, /redactHomePath\(/, "sanitizeLogText must redact home paths (AG-R1)");
   assert.match(errorLogSource, /export function redactHomePath/, "redactHomePath is exported for deterministic tests");
   // maskEmails 语义不变：仍只做邮箱掩码（notifications/account-provider 依赖原语义）。
-  const maskBody = errorLogSource.slice(errorLogSource.indexOf("export function maskEmails"), errorLogSource.indexOf("const escapeRegExp"));
+  const maskBody = errorLogSource.slice(errorLogSource.indexOf("export function maskEmails"), errorLogSource.indexOf("const PATH_PLACEHOLDER"));
   assert.ok(!maskBody.includes("redactHomePath"), "maskEmails semantics must stay email-only");
+  // 140-A 补充：显示级漏斗与面板出口接线。
+  assert.match(errorLogSource, /export function redactAbsolutePaths/, "display-tier all-path redaction exported");
+  assert.match(errorLogSource, /export function sanitizeDisplayText/, "display funnel exported");
+  const tailBody = errorLogSource.slice(errorLogSource.indexOf("export async function readErrorLogTail"));
+  assert.match(tailBody, /sanitizeDisplayText\(line\)/, "error.log panel lines use the display funnel");
+  const rpcBoundary = readFileSync(fileURLToPath(new URL("../server/rpc-boundary.ts", import.meta.url)), "utf8");
+  assert.match(rpcBoundary, /sanitizeDisplayText\(message\)/, "RPC boundary uses the display funnel");
   const bridgeSource = readFileSync(fileURLToPath(new URL("../runtime/agy-bridge.mjs", import.meta.url)), "utf8");
   assert.match(bridgeSource, /function redactHomePaths/, "bridge carries the self-contained home rule");
   const generated = readFileSync(fileURLToPath(new URL("../server/runtime-assets.generated.ts", import.meta.url)), "utf8");

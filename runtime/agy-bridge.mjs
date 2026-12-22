@@ -285,39 +285,75 @@ async function scanRuntimeAuthFromLog(logPath) {
 
 // A2: strict redaction for any diagnostic text surfaced to Paseo or the plugin log.
 function redactDiagnostic(text) {
-  // AG-R1（派单 140-A）：主目录归一先于限长，防截断边界漏出用户名残片。
+  // AG-R1 / 140-A 补充：转译错误交宿主即显示级——全部绝对路径整段遮罩，先脱敏后限长。
   return redactHomePaths(text
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
     .replace(/ya29\.[A-Za-z0-9._-]+/g, '<redacted>')
     .replace(/1\/\/[A-Za-z0-9._-]+/g, '<redacted>')
-    .replace(/Bearer\s+\S+/g, '<redacted>'))
+    .replace(/Bearer\s+\S+/g, '<redacted>'), 'all')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 180);
 }
 
-// AG-R1（派单 140-A）：主目录前缀归一为 ~，与母版 local-daemon-connection.ts redactHomePaths
-// 及 server/error-log.ts redactHomePath 同构（自包含零三方依赖）。当前用户 home 按平台大小写
-// 规则匹配完整前缀，其他用户 X:\Users\<name>、/home/<name>、/Users/<name> 段同样脱敏。
-function redactHomePaths(text) {
+// AG-R1 / 140-A 补充：路径遮罩统一扫描器（与 server/error-log.ts 及 MFO/RWS/SW 139 横扫同语义，
+// 自包含零三方依赖）。引号内整段遮罩；UNC/\\?\/file:///盘符正反斜杠/POSIX 绝对路径；无引号跨空格
+// 延伸（后续段含分隔符/扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）；全角标点硬边界；
+// 宁多遮不漏；幂等。mode='home' 仅遮主目录类（日志级，非主目录保留排障）；mode='all' 全部绝对
+// 路径（显示级）。主目录类占位 ~，其余 [路径已隐藏]。
+function redactHomePaths(text, mode) {
   const home = homedir().replace(/[\\/]+$/, '');
-  let out = text;
-  if (home) {
-    const winStyle = /^[A-Za-z]:[\\/]/.test(home) || process.platform === 'win32';
-    const pattern = home.split(/[\\/]/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\\\/]');
-    out = out.replace(new RegExp(pattern + '(?=[\\\\/]|$)', winStyle ? 'gi' : 'g'), '~');
+  const B = "\\s'\"<>|，。；：！？、";
+  const start = new RegExp('file:\\/\\/[^' + B + ']+|\\\\\\\\[^' + B + ']+|(?<![A-Za-z0-9])[A-Za-z]:[\\\\/][^' + B + ']*|(?<![\\/:\\w])\\/[A-Za-z0-9._~\\-一-鿿]+(?:\\/[^' + B + ']*)+', 'g');
+  const quoted = /(['"])(file:\/\/[^'"]*|\\\\[^'"]*|[A-Za-z]:[\\/][^'"]*|\/[^'"]*)\1/g;
+  const seg = /^[^\s,;:!?()[\]{}"'<>|，。；：！？、（）【】《》]+/;
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i;
+  const cont = (s) => !scheme.test(s) && (/[\\/]/.test(s) || /\.[A-Za-z0-9]{1,10}/.test(s) || /[一-鿿]/.test(s));
+  const isHome = (span) => {
+    const h = home.replace(/\//g, '\\');
+    const n = String(span).replace(/\//g, '\\');
+    if (h) {
+      const win = /^[A-Za-z]:\\/.test(h) || process.platform === 'win32';
+      const a = win ? n.toLowerCase() : n;
+      const b = win ? h.toLowerCase() : h;
+      if (a === b || a.startsWith(b + '\\')) return true;
+    }
+    return /[\\/]Users[\\/]/i.test(span) || /\/home\//.test(span) || /\/Users\//.test(span);
+  };
+  let out = String(text).replace(quoted, (m, q, content) => {
+    const homeClass = isHome(content);
+    if (mode === 'home' && !homeClass) return m;
+    return q + (homeClass ? '~' : '[路径已隐藏]') + q;
+  });
+  let result = '';
+  let last = 0;
+  let m;
+  while ((m = start.exec(out)) !== null) {
+    const s = m.index;
+    let end = s + m[0].length;
+    for (;;) {
+      const rest = out.slice(end);
+      const sp = /^ +/.exec(rest);
+      if (!sp) break;
+      const sg = seg.exec(rest.slice(sp[0].length));
+      if (!sg || !cont(sg[0])) break;
+      end += sp[0].length + sg[0].length;
+    }
+    const span = out.slice(s, end);
+    const homeClass = isHome(span);
+    if (mode === 'home' && !homeClass) { start.lastIndex = end; continue; }
+    result += out.slice(last, s) + (homeClass ? '~' : '[路径已隐藏]');
+    last = end;
+    start.lastIndex = end;
   }
-  return out
-    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>|]+(?=[\\/]|$)/gi, '~')
-    .replace(/\/home\/[^/\s"'<>|]+(?=\/|$)/g, '~')
-    .replace(/\/Users\/[^/\s"'<>|]+(?=\/|$)/g, '~');
+  return result + out.slice(last);
 }
 
 // 派单 100-C AG-2（新门禁 G1-12 检出的真实未脱敏出口根治）：顶层 catch 的 process.stderr.write
 // 统一经此漏斗。自包含零三方依赖，契约对齐舰队 sanitizeLogText（先脱敏再限长，防截断边界泄漏
 // 部分令牌），并覆盖本域邮箱与 Google 令牌形态（ya29./1//）。
 function sanitizeLogText(text, cap = 200) {
-  // AG-R1：主目录归一并入漏斗，先脱敏后限长。
+  // AG-R1 / 140-A 补充：stderr 属 daemon 日志——日志级主目录整段归一，先脱敏后限长。
   const clean = redactHomePaths(String(text)
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
@@ -326,7 +362,7 @@ function sanitizeLogText(text, cap = 200) {
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1[REDACTED]@')
     .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, '$1?[REDACTED]')
     .replace(/\b(api[_-]?key|access[_-]?key|token|secret|password|authorization)\s*[=:]\s*(?!\[REDACTED\]|Bearer\b)\S+/gi, '$1=[REDACTED]')
-    .replace(/\b[A-Za-z0-9+/=_-]{32,}\b/g, '[REDACTED]'))
+    .replace(/\b[A-Za-z0-9+/=_-]{32,}\b/g, '[REDACTED]'), 'home')
     .replace(/\s+/g, ' ')
     .trim();
   return clean.length > cap ? `${clean.slice(0, cap)}…` : clean;

@@ -10,7 +10,7 @@
 // 边界收口规则：取消类错误原样透传（不得变成普通失败）；保留错误 name/code 与固定文案；
 // 绝不改写 store 内部原始错误对象（供程序判断）；功能数据不经本模块。
 
-import { sanitizeLogText } from "./error-log.ts";
+import { sanitizeDisplayText } from "./error-log.ts";
 
 /** 标记已走统一脱敏包装的 handler；契约测试据此让「新增 RPC 未走包装」自动变红。 */
 export const RPC_BOUNDARY_MARKER = Symbol("antigravity-accounts.rpc-boundary-sanitized");
@@ -35,7 +35,7 @@ export function isCancellationError(error: unknown): boolean {
 export function sanitizeRpcError(error: unknown): unknown {
   if (isCancellationError(error)) return error;
   const message = error instanceof Error ? error.message : String(error);
-  const clean = sanitizeLogText(message);
+  const clean = sanitizeDisplayText(message);
   if (!(error instanceof Error)) return new Error(clean);
   if (clean === message) return error;
   const wrapped = new Error(clean);

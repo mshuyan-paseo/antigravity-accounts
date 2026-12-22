@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-22`（派单 140-A：AG-R1 主目录脱敏漏斗升级 + RPC 注册边界统一收口 + bridge 诊断同构 home 规则；前次：派单 137-A）
+- 最后更新：`2026-12-22`（派单 140-A 补充：双层路径脱敏（日志级主目录整段/显示级全路径）+ 20 条统一验收样例夹具；前次：派单 140-A AG-R1 主体）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -213,6 +213,7 @@
   3. switch-guard 写失败节流（server/switch-guard.ts #warn）：连续 25 次写失败仅首条+每第 10 条脱敏 warn（附累计次数），写入成功清零计数并输出 1 条恢复提示，再失败重新首条；绝不抛出崩主流程、后续写入可恢复（R37-G3 既有语义保留）。
   4. AG-02（测试夹具余量，非生产缺陷）：tests/open-model-config-retry.test.ts 加速 initialize 超时用例注入 AGY_OPEN_RETRY_INIT_TIMEOUT_MS 500→2000ms（生产默认 10s 不变）；第 2 次挂起永不响应仍稳定触发 initialize-timeout，第 3 次恢复在全套件并行负载下获得充足余量，消除间歇假红。
   5. AG-R1（派单 140-A，audit-138-z1 立项）：主目录路径脱敏按漏斗与边界统一收口——`server/error-log.ts` 新增导出 `redactHomePath`（与本仓已同步母版 `local-daemon-connection.ts` `redactHomePaths` 同构复用，不改母版同步文件；当前用户 home 按平台大小写规则匹配完整前缀、`\`/`/` 互通，其他用户 `X:\Users\<name>`、`/home/<name>`、`/Users/<name>` 段同样脱敏）并入 `sanitizeLogText` 漏斗（先脱敏、调用方再限长）；`maskEmails` 语义保持不变（notifications 部分掩码与 account-provider 审计标识依赖原语义）。全出口横扫收口：`switch-guard.ts #warn`、`transaction.ts safeJobErrorMessage`、`wincred.ts` 重建 warn、`index.server.ts` logAsyncFailure/attemptAccountProviderStart/tick/quota-suspect（修复原 slice 先于掩码顺序缺陷）/legacy cleanup/startup 两处均升级 `sanitizeLogText`；`readErrorLogTail` 面板展示行经漏斗零主目录。新增 `server/rpc-boundary.ts`（`wrapPluginHandler`/`sanitizeRpcError`/`RPC_BOUNDARY_MARKER`），`index.server.ts` 全部 4 个 RPC 注册经 `handleSanitized` 统一包装（resumeQuotaTurns 的 stateStore.update 原子写失败原样重抛含主目录 fs 错误——宿主 describeError 仅透传 message，plugin-process.js:19-21/:850 第一手实证；control 既有中文/路径守卫保留，包装幂等）；取消类错误原样透传、name/code/固定文案保留、store 内部原始错误不改写。`runtime/agy-bridge.mjs` `redactDiagnostic` 与 `sanitizeLogText` 增自包含同构 `redactHomePaths`（先脱敏后限长），`runtime-assets.generated.ts` 经 `npm run generate:runtime` 再生成。真实子进程验证软额度提示转译错误与顶层 catch stderr 零主目录；结构性断言新增 RPC 未走包装自动红。
+  6. 派单 140-A 补充（统一验收样例）：路径脱敏升级双层——`error-log.ts` 统一扫描器（与 MFO/RWS/SW 139 横扫及 dsh 同语义，自包含；母版同步文件不改）：引号内整段遮罩、UNC/`\\?\`/file:///盘符正反斜杠/POSIX 绝对路径全覆盖、无引号跨空格延伸（后续段含分隔符/扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）、全角标点硬边界、宁多遮不漏、幂等、先脱敏后截断。`redactHomePath`（日志级）主目录类整段归一 `~`，非主目录绝对路径保留用于排障；新增 `redactAbsolutePaths` 与 `sanitizeDisplayText`（显示级：邮箱+全路径+凭据+公网 IP）。显示级接线：`sanitizeRpcError`（RPC 抛错）、`readErrorLogTail` 面板展示行、bridge `redactDiagnostic`（转译错误交宿主）；日志级保持：console 各出口 `sanitizeLogText`、bridge `sanitizeLogText`（stderr）。功能数据显式保留：正常 URL/MIME/命令/纯中文、账号邮箱展示与 agentId 等。统一验收：`tests/fixtures/path-redaction-vectors.json`（20 条合成样例仓内副本）+ `tests/path-redaction-vectors.test.ts` 逐条 mustNotContain/mustContain/幂等 + 长前缀跨 180/200/300/400 截断边界（显示级全样例、日志级主目录类样例），bridge 函数经 vm 提取真实源码逐样例验收。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/wincred-backoff.test.ts` :: `AG-01-B1: readEmail 持续 UNAVAILABLE`
@@ -233,6 +234,10 @@
   - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 取消类错误原样透传：AbortError/CanceledError/ABORT_ERR 不得变成普通失败`
   - `tests/error-log-funnel-wiring.test.ts` :: `AG-R1 wiring: the funnel redacts home paths and the bridge carries the same rule`
   - `tests/browser/ui.test.mjs` :: `AG-R1: 主机降级 error.log 面板展示行零主目录——真实漏斗 readErrorLogTail + 真实渲染像素可见`
+  - `tests/path-redaction-vectors.test.ts` :: `显示级全路径遮罩 + mustContain + 幂等`
+  - `tests/path-redaction-vectors.test.ts` :: `日志级主目录类达标 + mustContain + 幂等`
+  - `tests/path-redaction-vectors.test.ts` :: `字截断边界仍不残留`
+  - `tests/path-redaction-vectors.test.ts` :: `bridge redactDiagnostic 显示级 + sanitizeLogText 日志级`
 
 ### REQ-12：测试门禁挂起防线与有界收尾（S1/S2）
 - 状态：`active`
