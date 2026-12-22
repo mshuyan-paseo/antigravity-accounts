@@ -9,6 +9,10 @@
 //
 // 边界收口规则：取消类错误原样透传（不得变成普通失败）；保留错误 name/code 与固定文案；
 // 绝不改写 store 内部原始错误对象（供程序判断）；功能数据不经本模块。
+//
+// 派单 143-A AG01（audit-142-z1 必修）：宿主 0.22.2 plugin-process.js:112-118 对含 `event`
+// 的契约转 registerSubscription；subscription-handlers.js:64-94 收到 Promise 后会在微任务里
+// 解析，非清理函数即 close/abort。故订阅必须用**同步**包装原样返回清理函数，不得套 async。
 
 import { sanitizeDisplayText } from "./error-log.ts";
 
@@ -61,4 +65,29 @@ export function wrapPluginHandler<H extends AnyHandler>(handler: H): H {
   };
   (wrapped as unknown as Record<symbol, boolean>)[RPC_BOUNDARY_MARKER] = true;
   return wrapped as unknown as H;
+}
+
+/**
+ * 订阅契约专用同步包装（派单 143-A AG01）：原样同步返回 handler 的返回值（清理函数/undefined），
+ * 让真实宿主走 `typeof result === "function"` 的 adoptCleanup 分支，而不是 Promise 解析后的 close。
+ * 同步抛错仍经 sanitizeRpcError 脱敏后同步重抛（保留取消类身份与 name/code）；不做 await、恒不返回 Promise。
+ */
+export function wrapPluginSubscription<H extends AnyHandler>(handler: H): H {
+  const wrapped = function (this: unknown, input: any, context: any): any {
+    try {
+      return handler.call(this, input, context);
+    } catch (error) {
+      throw sanitizeRpcError(error);
+    }
+  };
+  (wrapped as unknown as Record<symbol, boolean>)[RPC_BOUNDARY_MARKER] = true;
+  return wrapped as unknown as H;
+}
+
+/**
+ * 按契约种类选择包装（与宿主 plugin-process.js:112-118 的 `"event" in contract` 判别一致）：
+ * 订阅（含 event）→ 同步包装；RPC → 既有 async 包装。所有注册经此单一入口，避免再次误包。
+ */
+export function wrapPluginContractHandler<H extends AnyHandler>(contract: object, handler: H): H {
+  return ("event" in contract ? wrapPluginSubscription(handler) : wrapPluginHandler(handler)) as H;
 }

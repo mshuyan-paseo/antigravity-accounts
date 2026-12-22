@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 派单 143-A AG01（statusUpdates 订阅不得 async 包装，audit-142-z1 必修，仅推 dev 不发版）
+
+- **根因**：`handleSanitized` 把同步返回 `undefined` 的 `accounts.status` 订阅处理器套进 async `wrapPluginHandler`；真实 0.22.2 宿主 `subscription-handlers.js:79-89` 收到 Promise 后同步发 `result`/ack，微任务解析非清理函数即 `close(subscriptionId)` → `release` abort → `pushLoop` 见 aborted 直接 return，实时快照 0 送达、客户端退回兜底轮询。
+- **修复**：`server/rpc-boundary.ts` 新增 `wrapPluginSubscription`（同步原样返回清理函数/undefined，同步抛错经 `sanitizeRpcError` 脱敏）与 `wrapPluginContractHandler`（与宿主同判据 `"event" in contract`：订阅同步、RPC 既有 async 不动）；`index.server.ts` 全部 `server.handle` 注册经 `handleSanitized` 路由，`statusUpdates` 处理器抽为可注入导出的 `createStatusUpdatesHandler`，推流状态机语义不变并显式同步返回幂等清理函数（删订阅者 + 清 keep-alive 定时器），`buildSnapshot` 失败只记节流日志不关闭订阅。
+- **测试**：新增 `tests/subscription-boundary-ag01.test.ts` 7 例 + `tests/host-doubles/plugin-subscription-handlers-0222.ts`（逐方法对照解包真实 0.22.2 `subscription-handlers.js` 生命周期，不直接 await 处理器）。先红后绿：旧代码真实模块探针 `result → subscription.closed`、0 快照（`fix-143a/red-baseline-ag-probe.log`），新增测试模块因导出缺失红（`red-baseline-ag-test.log`）；修复后定向 7/7 绿 + 真实模块探针 GREEN（持续 4 帧、释放后 0 帧、清理恰 1 次）。REQ-07 增补验收场景 4 并绑定 7 条，REQ-11 增补验收场景 7；隔离真实 daemon 实测见 `artifacts/self-check-133/fix-143a/report-143a.md`。
+
 ### 派单 140-A 补充（统一验收样例 + 双层路径脱敏，仅推 dev 不发版）
 
 - **双层路径脱敏**：`server/error-log.ts` 统一扫描器（与 MFO/RWS/SW 139 横扫及 dsh 同语义，自包含；母版同步文件不改）——引号内整段遮罩、UNC/`\\?\`/file:///盘符正反斜杠/POSIX 绝对路径、无引号跨空格延伸（后续段含分隔符/扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）、全角标点硬边界、宁多遮不漏、幂等、先脱敏后截断。`redactHomePath`（日志级）主目录类整段归一 `~`，非主目录绝对路径保留用于排障；新增 `redactAbsolutePaths`/`sanitizeDisplayText`（显示级全路径遮罩，主目录类 `~`、其余 `[路径已隐藏]`）。

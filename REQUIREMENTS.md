@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-22`（派单 140-A 补充：双层路径脱敏（日志级主目录整段/显示级全路径）+ 20 条统一验收样例夹具；前次：派单 140-A AG-R1 主体）
+- 最后更新：`2026-12-22`（派单 143-A AG01：statusUpdates 订阅改用同步包装并返回幂等清理函数，真实 0.22.2 订阅生命周期回归；前次：派单 140-A 补充双层路径脱敏 + 20 条统一验收样例夹具）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -117,6 +117,7 @@
   1. live 订阅不携带 reconnectSeq、不 arm 重连定时器；closed/error 按表递增、上限耗尽停表；恢复 live 清零。
   2. 订阅契约 accounts.status 输入向后兼容允许可选 reconnectSeq（服务端不消费），旧客户端不受影响。
   3. UI 降级展示：断连后账号屏「暂时无法同步主机，当前展示最近缓存。」横幅与「离线」徽标在真实浏览器中像素可见，双英雄卡缓存额度不缺失，周卡片明示「离线缓存」（派单 82-A G1 补齐）。
+  4. 派单 143-A AG01（audit-142-z1 必修，上轮 559b96b 引入）：服务端 `accounts.status` 订阅必须经订阅专用同步包装（`wrapPluginSubscription` / `wrapPluginContractHandler`）注册，同步原样返回返回值与幂等清理函数；不得套 async `wrapPluginHandler`。按真实 0.22.2 `subscription-handlers.js` 生命周期：同步 `result`/ack 后不出现 `subscription.closed`，首个快照与显式触发/内容变化的 keep-alive 快照持续以 `subscription.event` 送达；`release` 后信号 aborted、清理函数恰调用一次、订阅者集合清空且零迟到推送、无残留定时器；释放后重新订阅从新首帧开始、旧订阅零串扰。同步抛错经 `sanitizeRpcError` 脱敏并由宿主同步 catch 发 `error`、释放 active、不产生未处理拒绝；取消类错误保持对象身份同步透传。快照构建失败仅经日志出口报告、不误关订阅，恢复后继续送达。RPC 包装 `wrapPluginHandler` 保持 async 语义与异步拒绝脱敏不变。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/client-status-subscription.test.mjs` :: `live 订阅不携带 reconnectSeq、不 arm 任何重连定时器`
@@ -124,6 +125,13 @@
   - `tests/client-status-subscription.test.mjs` :: `恢复 live 清零退避计数：再次断线从 2s 重新开始`
   - `tests/browser/ui.test.mjs` :: `REQ-07: 离线/缓存降级`
   - `tests/ui-structure/antigravity-accounts.structure.test.tsx` :: `移动端屏幕：缓存降级——刷新失败+断连后顶部 5h+全池周仍展示缓存额度（硬约束②）`
+  - `tests/subscription-boundary-ag01.test.ts` :: `AG01: statusUpdates 经真实 0.22.2 生命周期持续送达快照，释放后停止推送`
+  - `tests/subscription-boundary-ag01.test.ts` :: `AG01: 同步包装原样保留返回值与清理函数，真实宿主释放时调用清理`
+  - `tests/subscription-boundary-ag01.test.ts` :: `AG01: 订阅处理器同步抛错仍脱敏并按真实宿主 catch 发 error、释放 active，不留未处理拒绝`
+  - `tests/subscription-boundary-ag01.test.ts` :: `AG01: 取消类错误同步原样透传；RPC 包装保持异步与拒绝脱敏`
+  - `tests/subscription-boundary-ag01.test.ts` :: `AG01: 快照构建抛错不误关订阅，失败经日志出口后继续送达恢复快照`
+  - `tests/subscription-boundary-ag01.test.ts` :: `AG01: 释放后重新订阅从新首帧开始，旧订阅零串扰零重复推送`
+  - `tests/subscription-boundary-ag01.test.ts` :: `AG01: in-flight 构建期间的连续触发合并为一次排队并送达最终状态（单飞不并发推送）`
 
 ### REQ-08：额度中断登记写盘失败持久兜底并恰好一次重放
 - 状态：`active`
@@ -214,6 +222,7 @@
   4. AG-02（测试夹具余量，非生产缺陷）：tests/open-model-config-retry.test.ts 加速 initialize 超时用例注入 AGY_OPEN_RETRY_INIT_TIMEOUT_MS 500→2000ms（生产默认 10s 不变）；第 2 次挂起永不响应仍稳定触发 initialize-timeout，第 3 次恢复在全套件并行负载下获得充足余量，消除间歇假红。
   5. AG-R1（派单 140-A，audit-138-z1 立项）：主目录路径脱敏按漏斗与边界统一收口——`server/error-log.ts` 新增导出 `redactHomePath`（与本仓已同步母版 `local-daemon-connection.ts` `redactHomePaths` 同构复用，不改母版同步文件；当前用户 home 按平台大小写规则匹配完整前缀、`\`/`/` 互通，其他用户 `X:\Users\<name>`、`/home/<name>`、`/Users/<name>` 段同样脱敏）并入 `sanitizeLogText` 漏斗（先脱敏、调用方再限长）；`maskEmails` 语义保持不变（notifications 部分掩码与 account-provider 审计标识依赖原语义）。全出口横扫收口：`switch-guard.ts #warn`、`transaction.ts safeJobErrorMessage`、`wincred.ts` 重建 warn、`index.server.ts` logAsyncFailure/attemptAccountProviderStart/tick/quota-suspect（修复原 slice 先于掩码顺序缺陷）/legacy cleanup/startup 两处均升级 `sanitizeLogText`；`readErrorLogTail` 面板展示行经漏斗零主目录。新增 `server/rpc-boundary.ts`（`wrapPluginHandler`/`sanitizeRpcError`/`RPC_BOUNDARY_MARKER`），`index.server.ts` 全部 4 个 RPC 注册经 `handleSanitized` 统一包装（resumeQuotaTurns 的 stateStore.update 原子写失败原样重抛含主目录 fs 错误——宿主 describeError 仅透传 message，plugin-process.js:19-21/:850 第一手实证；control 既有中文/路径守卫保留，包装幂等）；取消类错误原样透传、name/code/固定文案保留、store 内部原始错误不改写。`runtime/agy-bridge.mjs` `redactDiagnostic` 与 `sanitizeLogText` 增自包含同构 `redactHomePaths`（先脱敏后限长），`runtime-assets.generated.ts` 经 `npm run generate:runtime` 再生成。真实子进程验证软额度提示转译错误与顶层 catch stderr 零主目录；结构性断言新增 RPC 未走包装自动红。
   6. 派单 140-A 补充（统一验收样例）：路径脱敏升级双层——`error-log.ts` 统一扫描器（与 MFO/RWS/SW 139 横扫及 dsh 同语义，自包含；母版同步文件不改）：引号内整段遮罩、UNC/`\\?\`/file:///盘符正反斜杠/POSIX 绝对路径全覆盖、无引号跨空格延伸（后续段含分隔符/扩展名/中文才继续，遇普通词/分隔符/URL 协议头/行尾停止）、全角标点硬边界、宁多遮不漏、幂等、先脱敏后截断。`redactHomePath`（日志级）主目录类整段归一 `~`，非主目录绝对路径保留用于排障；新增 `redactAbsolutePaths` 与 `sanitizeDisplayText`（显示级：邮箱+全路径+凭据+公网 IP）。显示级接线：`sanitizeRpcError`（RPC 抛错）、`readErrorLogTail` 面板展示行、bridge `redactDiagnostic`（转译错误交宿主）；日志级保持：console 各出口 `sanitizeLogText`、bridge `sanitizeLogText`（stderr）。功能数据显式保留：正常 URL/MIME/命令/纯中文、账号邮箱展示与 agentId 等。统一验收：`tests/fixtures/path-redaction-vectors.json`（20 条合成样例仓内副本）+ `tests/path-redaction-vectors.test.ts` 逐条 mustNotContain/mustContain/幂等 + 长前缀跨 180/200/300/400 截断边界（显示级全样例、日志级主目录类样例），bridge 函数经 vm 提取真实源码逐样例验收。
+  7. 派单 143-A AG01（订阅边界不套 async）：`handleSanitized` 按契约种类路由（与真实宿主 `"event" in contract` 判别一致）——含 `event` 的 `statusUpdates` 经同步 `wrapPluginSubscription` 原样保留返回值与清理函数，同步抛错经 `sanitizeRpcError` 脱敏后同步重抛；其余 RPC 保持 async `wrapPluginHandler` 与既有取消透传/name/code/原对象不改写语义。真实 0.22.2 `subscription-handlers.js` 生命周期回归绑定见 REQ-07 的 7 条 `tests/subscription-boundary-ag01.test.ts`。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/wincred-backoff.test.ts` :: `AG-01-B1: readEmail 持续 UNAVAILABLE`
@@ -272,6 +281,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 143-A AG01，audit-142-z1 §3.2 必修，基线 dev `2ee6959` / v0.8.1，仅推 dev 不发版）：`statusUpdates` 服务端订阅不再经 async `wrapPluginHandler`（旧路径宿主 Promise 微任务解析 undefined → 立即 `close`/abort → pushLoop 见 aborted 返回、实时快照 0 送达）。`server/rpc-boundary.ts` 新增 `wrapPluginSubscription`（同步原样返回清理函数/undefined，同步抛错经 `sanitizeRpcError` 脱敏）与 `wrapPluginContractHandler`（`"event" in contract` 选同步、否则既有 async）；`index.server.ts` `handleSanitized` 改用契约路由，将 `accounts.status` 处理器抽为可注入导出的 `createStatusUpdatesHandler`（推流语义不变，显式同步返回幂等清理函数：删订阅者+清 keep-alive 定时器）。新增 `tests/subscription-boundary-ag01.test.ts` 7 例 + `tests/host-doubles/plugin-subscription-handlers-0222.ts` 忠实真实 0.22.2 生命周期替身；另以解包真实 `subscription-handlers.js` 驱动行为探针。先红后绿：旧代码探针 `result → subscription.closed`、0 快照；新增测试模块因导出缺失红；修复后定向 7/7 绿 + 真实模块探针 GREEN（持续 4 帧、释放后 0 帧、清理恰 1 次）。REQ-07 增补验收场景 4 并绑定 7 条，REQ-11 增补验收场景 7。证据 `artifacts/self-check-133/fix-143a/`（不入 Git）。
 - `2026-12-22`（派单 137-A，R46 集中根治，audit-136-z1 §3.1 立项，基线 dev `15855d0c` / v0.8.1，仅推 dev 不发版）：新增 REQ-12。① S1：`tests/browser/ui.test.mjs` after() 移植 session-workbench SW-01 有界收尾（新增 `tests/browser/teardown.ts`：每步 5s 超时帽 + SIGKILL 兜底 + closeAllConnections + 故障隔离，诊断 home 归一 ~ 经 sanitizeLogText 限长），根治负载下浏览器意外退出/keep-alive 连接致 verify:ui worker 永久挂起。② S2：新增 `tests/bounded-wait.ts` `waitForCondition`（完成/超时必清 interval），替换 `quota-review-rework.test.ts` 两处无界 setInterval joiner 等待（aborted 用例不再留残留句柄）；`package.json` test 补 `--test-timeout=120000`（卡死用例快失败，显式用例超时保留）。③ C1：`requirements.paseo` >=0.22.2（母版 137-M REQUIRED_PASEO 对齐，sync-gates --apply 同步门禁与共享连接模块）。先红后绿：旧代码 S2-W1 wiring 红 + S1 import 红 + 覆盖探针 6 项红 + 残留句柄实证红 + 无界收尾 watchdog 挂起实证，落盘 `artifacts/self-check-133/fix-137a/red-baseline-ag.log`（不入 Git）；修复后全门禁绿 + verify:ui 5/5，quota-review-rework B1 既有断言零削弱。
 - `2026-12-22`（派单 134-C，AG-01 必修 + AG-02 建议，audit-133-g1 立项，基线 dev `ec77786c` / v0.8.1，仅推 dev 不发版）：新增 REQ-11。① AG-01：`server/wincred.ts` readEmail 增加失败负缓存与有界指数退避（默认 [15,30,60,120,300]s，构造参数 readFailureBackoffMs 可注入），退避窗内 !force 不拉起凭据助手、抛带 fromFailureCache:true 的 WinCredError 缓存错误（保留原 code），force 始终穿透，成功/invalidateCache 立即清零；`index.server.ts` 新增 createTickReadEmailReader 节流门并接线 runTick（缓存命中静默沿用 activeEmail，实际探测失败仅首条+每第 10 条脱敏 console.error 附累计次数，恢复 1 条脱敏 console.info 归零）；`server/switch-guard.ts` #warn 同型首条+每第 10 条节流，#writeAtomic 成功清零并记 1 条恢复提示。② AG-02：open-model-config-retry 加速初始化超时用例注入 500→2000ms（生产默认 10s 不变，消除并行负载假红）。先红后绿：旧代码 5 红（B1 拉起 25 次无界、W3 25 条 warn、B2 导出缺失/接线缺失）落盘 `artifacts/self-check-133/fix-134c-ag-dsh-sw/red-baseline.log`（不入 Git）；修复后相关 38/38 绿，连续 3 次完整 npm test 0 失败。既有 wincred/r37/C2 脱敏漏斗断言零削弱。
 - `2026-12-22`（派单 140-A，AG-R1，R46 终审 audit-138-z1 立项，基线 dev `b7c84c7` / v0.8.1，仅推 dev 不发版）：主目录路径脱敏漏斗与边界统一收口——error-log.ts 新增 redactHomePath（母版同构复用，不改母版同步文件）并入 sanitizeLogText；maskEmails 语义不变；switch-guard/transaction/wincred/index.server 全部自由文本错误出口升级 sanitizeLogText（quota-suspect 修复 slice 先于掩码顺序缺陷）；新增 server/rpc-boundary.ts 统一包装全部 4 个 RPC 注册（取消类透传、name/code/固定文案保留、store 原始错误不改写；control 既有路径守卫保留幂等）；agy-bridge.mjs redactDiagnostic/sanitizeLogText 增自包含 redactHomePaths 并再生成 runtime-assets.generated.ts。wiring 测试升级锁定更强漏斗（sanitizeLogText+限长+home 规则在位，断言强度不降）。先红后绿：旧代码 7/8 红（漏斗变体/跨帽残片/error.log 面板/switch-guard warn/RPC 结构性/bridge 转译错误/bridge stderr 全部真泄漏，1 条 store 源证明恒绿）落盘 `artifacts/self-check-133/fix-140a/red-baseline-ag.log`（不入 Git）；修复后契约 10/10 绿 + 全套门禁绿。REQ-11 增补验收场景 5 与 11 条绑定。

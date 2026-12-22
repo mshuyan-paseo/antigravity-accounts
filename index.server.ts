@@ -13,7 +13,7 @@ import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQ
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
 import { readErrorLogTail, sanitizeLogText } from "./server/error-log.ts";
-import { wrapPluginHandler } from "./server/rpc-boundary.ts";
+import { wrapPluginContractHandler } from "./server/rpc-boundary.ts";
 import { hostHealthLogLine } from "./server/host-health.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
@@ -322,6 +322,88 @@ export function electionLogLine(summary: ElectionSampleSummary, reasonCode: stri
 const SNAPSHOT_SIGNATURE_VOLATILE_KEYS = new Set(["revision", "checkedAt", "quotaRefresh"]);
 export function snapshotContentSignature(snapshot: Snapshot): string {
   return JSON.stringify(snapshot, (key, value) => (SNAPSHOT_SIGNATURE_VOLATILE_KEYS.has(key) ? undefined : value));
+}
+
+/** 派单 143-A AG01：订阅 handler 的最小上下文（与 SDK 订阅处理器上下文同型）。 */
+export interface StatusUpdatesSubscriptionContext {
+  signal: AbortSignal;
+  push: (event: Snapshot) => Promise<void> | void;
+}
+
+/** 派单 143-A AG01：可注入依赖，供纯测试驱动真实推流状态机（不构造完整插件/不触碰凭据）。 */
+export interface StatusUpdatesHandlerDeps {
+  buildSnapshot: (refreshMeta: boolean) => Promise<Snapshot>;
+  pushSubscribers: Set<() => void>;
+  isDisposed: () => boolean;
+  logFailure?: (where: string, error: unknown) => void;
+  /** 默认生产 KEEP_ALIVE_PUSH_MS（15s）；仅确定性测试注入更短周期。 */
+  keepAlivePushMs?: number;
+}
+
+/**
+ * 派单 143-A AG01：`accounts.status` 订阅处理器（原 index.server.ts 内联实现抽出为可注入工厂）。
+ * 同步返回幂等清理函数：真实宿主 0.22.2 subscription-handlers.js 经 adoptOrInvokeCleanup 保管，
+ * release 时先 abort 信号（触发监听清理）再 invokeCleanup，两者都只释放同一订阅的
+ * 订阅者与 keep-alive 定时器；返回函数本身不返回 Promise，绝不被 async 包装吞掉清理契约。
+ * 推流语义保持：首个订阅/显式触发无条件推送；keep-alive 仅在内容签名变化时推送；
+ * 同订阅单飞（in-flight 期间只排队一次，循环内取最新快照）；dispose/abort 后不再排定时器。
+ */
+export function createStatusUpdatesHandler(
+  deps: StatusUpdatesHandlerDeps,
+): (input: unknown, context: StatusUpdatesSubscriptionContext) => () => void {
+  const { buildSnapshot, pushSubscribers, isDisposed } = deps;
+  const reportFailure = deps.logFailure ?? logAsyncFailure;
+  const keepAlivePushMs = deps.keepAlivePushMs ?? KEEP_ALIVE_PUSH_MS;
+  return (_input, context) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pushing = false;
+    let queued = false;
+    let queuedForce = false;
+    // v0.7.0: the first connection and every explicit trigger() push unconditionally; the
+    // KEEP_ALIVE_PUSH_MS heartbeat only pushes when the snapshot content signature actually
+    // changed, so an idle dashboard no longer receives an identical full snapshot every 15s.
+    let lastSignature: string | null = null;
+    const pushLoop = async (force: boolean): Promise<void> => {
+      if (pushing) {
+        queued = true;
+        queuedForce = queuedForce || force;
+        return;
+      }
+      pushing = true;
+      try {
+        do {
+          queued = false;
+          const forcePush = force || queuedForce;
+          queuedForce = false;
+          if (context.signal.aborted || isDisposed()) return;
+          const snapshot = await buildSnapshot(false);
+          const signature = snapshotContentSignature(snapshot);
+          if (forcePush || signature !== lastSignature) {
+            lastSignature = signature;
+            try { await context.push(snapshot); } catch { /* disconnected */ }
+          }
+        } while (queued && !context.signal.aborted && !isDisposed());
+      } finally {
+        pushing = false;
+        if (timer) { clearTimeout(timer); timer = undefined; }
+        if (!context.signal.aborted && !isDisposed()) {
+          timer = setTimeout(() => { void pushLoop(false).catch((error) => reportFailure("status push failed", error)); }, keepAlivePushMs);
+        }
+      }
+    };
+    const trigger = () => {
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      void pushLoop(true).catch((error) => reportFailure("status push failed", error));
+    };
+    const cleanup = () => {
+      pushSubscribers.delete(trigger);
+      if (timer) { clearTimeout(timer); timer = undefined; }
+    };
+    pushSubscribers.add(trigger);
+    context.signal.addEventListener("abort", cleanup, { once: true });
+    void pushLoop(true).catch((error) => reportFailure("status push failed", error));
+    return cleanup;
+  };
 }
 
 /**
@@ -1919,11 +2001,14 @@ export default function contribute(server: PluginServerContext) {
     authorization = null;
   }
 
-  // AG-R1（派单 140-A）：与 SDK server.handle 同型的注册入口——契约上下文类型原样保留，
-  // handler 统一经 wrapPluginHandler 包装（resumeQuotaTurns 的 stateStore.update 原子写失败
-  // 会原样重抛含主目录的 fs 错误）；control 既有中文/路径守卫保留，包装对其幂等。
+  // AG-R1（派单 140-A）+ 派单 143-A AG01：与 SDK server.handle 同型的注册入口——契约上下文
+  // 类型原样保留；按契约种类选包装：RPC 走 async wrapPluginHandler（resumeQuotaTurns 的
+  // stateStore.update 原子写失败会原样重抛含主目录的 fs 错误），订阅（含 event）走同步
+  // wrapPluginSubscription 原样返回清理函数——真实宿主 0.22.2 收到 Promise 非清理函数即
+  // close/abort，会把 statusUpdates 立即关闭导致实时快照 0 送达。control 既有中文/路径守卫
+  // 保留，包装对其幂等。
   const handleSanitized: PluginServerContext["handle"] = (contract, handler) =>
-    server.handle(contract as never, wrapPluginHandler(handler as (input: any, context: any) => any) as never);
+    server.handle(contract as never, wrapPluginContractHandler(contract as object, handler as (input: any, context: any) => any) as never);
 
   handleSanitized(getSnapshot, async () => {
     await initialized;
@@ -1938,54 +2023,12 @@ export default function contribute(server: PluginServerContext) {
     return buildSnapshot(true);
   });
 
-  handleSanitized(statusUpdates, (_, context) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let pushing = false;
-    let queued = false;
-    let queuedForce = false;
-    // v0.7.0: the first connection and every explicit trigger() push unconditionally; the
-    // KEEP_ALIVE_PUSH_MS heartbeat only pushes when the snapshot content signature actually
-    // changed, so an idle dashboard no longer receives an identical full snapshot every 15s.
-    let lastSignature: string | null = null;
-    const pushLoop = async (force: boolean) => {
-      if (pushing) {
-        queued = true;
-        queuedForce = queuedForce || force;
-        return;
-      }
-      pushing = true;
-      try {
-        do {
-          queued = false;
-          const forcePush = force || queuedForce;
-          queuedForce = false;
-          if (context.signal.aborted || disposed) return;
-          const snapshot = await buildSnapshot(false);
-          const signature = snapshotContentSignature(snapshot);
-          if (forcePush || signature !== lastSignature) {
-            lastSignature = signature;
-            try { await context.push(snapshot); } catch { /* disconnected */ }
-          }
-        } while (queued && !context.signal.aborted && !disposed);
-      } finally {
-        pushing = false;
-        if (timer) { clearTimeout(timer); timer = undefined; }
-        if (!context.signal.aborted && !disposed) {
-          timer = setTimeout(() => { void pushLoop(false).catch((error) => logAsyncFailure("status push failed", error)); }, KEEP_ALIVE_PUSH_MS);
-        }
-      }
-    };
-    const trigger = () => {
-      if (timer) { clearTimeout(timer); timer = undefined; }
-      void pushLoop(true).catch((error) => logAsyncFailure("status push failed", error));
-    };
-    pushSubscribers.add(trigger);
-    void pushLoop(true).catch((error) => logAsyncFailure("status push failed", error));
-    context.signal.addEventListener("abort", () => {
-      pushSubscribers.delete(trigger);
-      if (timer) { clearTimeout(timer); timer = undefined; }
-    }, { once: true });
-  });
+  // AG01：同步处理器返回清理函数（不再隐式 undefined）；注册边界按订阅契约走同步包装。
+  handleSanitized(statusUpdates, createStatusUpdatesHandler({
+    buildSnapshot,
+    pushSubscribers,
+    isDisposed: () => disposed,
+  }));
 
   handleSanitized(resumeQuotaTurns, async ({ agentIds, backfill }) => {
     await initialized;

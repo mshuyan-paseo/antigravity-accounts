@@ -23,3 +23,5 @@ v0.7.9（对齐上游 #13415 本地私有 IPC 与 0.21.4 底线）：后台 daem
 额度中断登记的持久兜底（R2-G3-01）：额度错误/限额提示回合的 quota-stop 登记（宿主回合结束钩子与桥接额度事件两条路径）在 state.json 写盘失败（账本损坏、磁盘满、Windows 文件锁 EPERM）时不再丢失——登记进入与闸门拒绝消息同型复用的持久 spool（同一 `blocked-prompts` 目录、同一 tmp+rename 原子写、同一「账本登记成功后才删除文件」语义，仅记录形状与 `qstop-` 文件前缀不同，两类读取器互不消费对方文件）；账本恢复后在插件启动与每次 tick 自动重放，sentKeys/回合判重保证恰好一次，崩溃任何点不丢不重。切号选举本身不依赖该登记（0% 读数仍触发切号），spool 保障的是切号后的自动续接不因瞬时写盘失败而缺席。
 
 辅助只读端点启动失败自动补启动（R2-G3-02）：account-provider 只读端点（供 agent-evolver 等本机调用方使用）启动失败时保持「辅助端点失败不降级 launch 管理」语义——绝不设 hostProblem、绝不阻断会话接管——但不再吞错后永不重试：独立阶段标志与下次重试时间按与初始化重试相同的有界退避（10s 起、60s 封顶）由 tick 自动补启动，成功后清除重试态且不会重复 start()；每次失败仅记一条脱敏限长警告。
+
+订阅注册边界（派单 143-A AG01）：`accounts.status` 是订阅契约，注册时经 `wrapPluginContractHandler` 的 `"event" in contract` 判别走订阅专用**同步**包装 `wrapPluginSubscription`（RPC 仍走 async `wrapPluginHandler`）；处理器 `createStatusUpdatesHandler` 同步返回幂等清理函数，真实 Paseo 0.22.2 `subscription-handlers.js` 按 `adoptOrInvokeCleanup` 接管，首帧/显式触发/内容变化的 keep-alive 快照持续送达，订阅释放后立即停止推送并清空定时器；同步抛错仍经 `sanitizeRpcError` 显示级脱敏且保留取消类错误身份。
