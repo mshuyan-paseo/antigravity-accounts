@@ -397,7 +397,9 @@ test("A4 补充: reopen 期间子进程意外退出按瞬时失败处理，下�
 test("A4 补充: 私有 initialize 超时按瞬时失败处理，下一次尝试恢复", async (t) => {
   const h = await setup(t, {
     TEST_OPEN_DEGRADE_ATTEMPTS: "1", TEST_OPEN_FAIL_LOG: TLS_FAILURE,
-    TEST_OPEN_INIT_HANG_ATTEMPT: "2", AGY_OPEN_RETRY_INIT_TIMEOUT_MS: "500",
+    // AG-02（派单 134-C）：500→2000ms。生产默认 10s 不变；第 2 次挂起永不响应仍稳定触发
+    // initialize-timeout，第 3 次恢复在全套件并行负载下获得充足余量（消除假红）。
+    TEST_OPEN_INIT_HANG_ATTEMPT: "2", AGY_OPEN_RETRY_INIT_TIMEOUT_MS: "2000",
   });
   h.send({ id: 1, method: "initialize", params: {} });
   await h.waitFrame(1);

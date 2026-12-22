@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-21`（派单 120-B：AG-01～AG-06、G1-MASTER-04 清理与 SDK 0.22.2 对齐；前次：派单 107-C R37）
+- 最后更新：`2026-12-22`（派单 134-C：AG-01 凭据读取持续失败有界退避与日志节流根治 + AG-02 紧计时夹具余量；前次：派单 120-B）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -203,6 +203,24 @@
   - `tests/r37-switch-guard.test.ts` :: `AG-01-S5: suppressIdlePendingResumes 在非活动态清空 pendingResumeAgentIds 与 quotaWaiting，真实活动态仍透传`
   - `tests/r37-switch-guard.test.ts` :: `AG-01-W2 wiring: refreshSwitchGuard 对 autoSwitchEnabled=false、current-state-unverified、退避期三条路径均传 suppressIdlePendingResumes`
 
+### REQ-11：凭据读取持续失败有界退避与日志节流（AG-01）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-22 `paseo-island/dispatch-134c-ag-dsh-sw.md` AG-01 必修、AG-02 建议；依据 `artifacts/self-check-133/audit-133-g1.md`——公司-笔记本 Session 0 凭据库不可用 WinCred win32=1312 持续 UNAVAILABLE，旧代码每 30s tick 必拉起 credential-helper 并刷一条同质 error，约 4.2h 冲爆宿主 500 行/256KB 日志缓冲并同步膨胀 daemon.log，插件可观测性被摧毁）。
+- 原始需求：凭据读取持续不可用时不得无界拉起凭据助手、不得以同质错误冲爆日志缓冲：readEmail 失败进入有界指数退避（默认 15s→30s→60s→120s→300s 封顶，可注入 readFailureBackoffMs 供确定性单测），退避窗内非 force 读取不拉起助手、直接抛带只读 fromFailureCache 标记的缓存错误（仍为 WinCredError 实例并保留原 code）；force:true 始终穿透实测；任一次成功或 invalidateCache() 立即清零退避。tick 失败日志仅首条与每第 10 条实际探测失败输出（附累计失败次数），退避缓存命中静默沿用 activeEmail，恢复时输出 1 条脱敏恢复日志并归零计数；switch-guard 连续写失败同型节流并在写入成功后输出 1 条恢复提示。
+- 验收场景与真实宿主契约：
+  1. WinCredService 失败负缓存：持续返回 UNAVAILABLE 的 WinCredRunner 替身（忠实真实 JSON 协议 status=unavailable→WinCredError UNAVAILABLE，模拟 win32=1312）+ 可控时钟，25 次 30s 间隔 readEmail({force:false}) 实际拉起有界（≤8，默认退避表下为 6 次）；缓存命中错误带 fromFailureCache:true 且保留原 code；force:true 穿透退避窗真实拉起（失败也计入退避）；恢复成功后退避清零、再失败从首档 15s 重新开始；invalidateCache() 立即清空失败退避状态。既有 wincred 单测意图核查：无「失败后未推进假时钟也未传 force 而预期二次拉起」的有效断言，零削弱。
+  2. tick 日志节流门（index.server.ts createTickReadEmailReader，runTick 经其读取 activeEmail）：连续 25 个 tick 失败仅第 1/10/20 条实际探测失败输出脱敏 console.error（maskEmails+300 限长，附累计失败次数），退避缓存命中期间零日志且沿用既有 activeEmail；随后探测成功输出恰好 1 条脱敏 console.info 恢复日志并归零计数；再次失败重新从首条开始。零退避注入（readFailureBackoffMs:[0]）确定性触发第 10/20 条阈值。
+  3. switch-guard 写失败节流（server/switch-guard.ts #warn）：连续 25 次写失败仅首条+每第 10 条脱敏 warn（附累计次数），写入成功清零计数并输出 1 条恢复提示，再失败重新首条；绝不抛出崩主流程、后续写入可恢复（R37-G3 既有语义保留）。
+  4. AG-02（测试夹具余量，非生产缺陷）：tests/open-model-config-retry.test.ts 加速 initialize 超时用例注入 AGY_OPEN_RETRY_INIT_TIMEOUT_MS 500→2000ms（生产默认 10s 不变）；第 2 次挂起永不响应仍稳定触发 initialize-timeout，第 3 次恢复在全套件并行负载下获得充足余量，消除间歇假红。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/wincred-backoff.test.ts` :: `AG-01-B1: readEmail 持续 UNAVAILABLE`
+  - `tests/wincred-backoff.test.ts` :: `AG-01-W3: switch-guard 连续 25 次写失败仅首条+每第 10 条 warn`
+  - `tests/tick-read-email-throttle.test.ts` :: `AG-01-B2 wiring: runTick 经节流门读取 activeEmail`
+  - `tests/tick-read-email-throttle.test.ts` :: `AG-01-B2 behavior: 默认退避下 25 tick 仅首条 error`
+  - `tests/tick-read-email-throttle.test.ts` :: `AG-01-B2 threshold: 零退避注入下 25 次实际探测失败仅第 1/10/20 条 error`
+  - `tests/r37-switch-guard.test.ts` :: `R37-G3: 写盘失败降级为脱敏 warn 且不抛出，后续写入恢复`
+
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
@@ -211,6 +229,8 @@
 - 切号失败绝不回滚切回原账号（前向-only），非新账号问题自动重走切号流程。
 
 ## 需求变更记录
+
+- `2026-12-22`（派单 134-C，AG-01 必修 + AG-02 建议，audit-133-g1 立项，基线 dev `ec77786c` / v0.8.1，仅推 dev 不发版）：新增 REQ-11。① AG-01：`server/wincred.ts` readEmail 增加失败负缓存与有界指数退避（默认 [15,30,60,120,300]s，构造参数 readFailureBackoffMs 可注入），退避窗内 !force 不拉起凭据助手、抛带 fromFailureCache:true 的 WinCredError 缓存错误（保留原 code），force 始终穿透，成功/invalidateCache 立即清零；`index.server.ts` 新增 createTickReadEmailReader 节流门并接线 runTick（缓存命中静默沿用 activeEmail，实际探测失败仅首条+每第 10 条脱敏 console.error 附累计次数，恢复 1 条脱敏 console.info 归零）；`server/switch-guard.ts` #warn 同型首条+每第 10 条节流，#writeAtomic 成功清零并记 1 条恢复提示。② AG-02：open-model-config-retry 加速初始化超时用例注入 500→2000ms（生产默认 10s 不变，消除并行负载假红）。先红后绿：旧代码 5 红（B1 拉起 25 次无界、W3 25 条 warn、B2 导出缺失/接线缺失）落盘 `artifacts/self-check-133/fix-134c-ag-dsh-sw/red-baseline.log`（不入 Git）；修复后相关 38/38 绿，连续 3 次完整 npm test 0 失败。既有 wincred/r37/C2 脱敏漏斗断言零削弱。
 
 - `2026-12-21`（派单 120-B，AG-01～AG-06、G1-MASTER-04 与 SDK 0.22.2 对齐，audit-117-g2 立项，基线 dev `7be518f5` / v0.8.0，仅推 dev 不发版）：① AG-01：`server/switch-guard.ts` 仅活动态（`active || gateBlocked || quotaWaiting`）允许 30s 心跳保鲜 `updatedAt`（非活动态仅变化落盘使 90s TTL 生效），`deriveSwitchGuardState` 支持 `suppressIdlePendingResumes`，`index.server.ts` 在 `autoSwitchEnabled===false`、`current-state-unverified`、退避期三条非活动路径抑制误导等待名单。② AG-02：`@getpaseo/client`、`@getpaseo/plugin` 精确升至 `0.22.2` 并同步 lockfile，`requirements.paseo` 保持 `>=0.22.0`。③ AG-03：彻底移除 `OVERVIEW.md` 残留 `### Unreleased` 并收敛现时态契约，未发布变更移入 `CHANGELOG.md` 顶部 `## Unreleased`。④ AG-04：`index.server.ts` 普通回合/常规轮询遵循 `respectReadBackoff: true`，`runTick` 经 `runBoundedActivePoll` 注入 18s 有界 `AbortSignal` 并在长轮询后刷新 `sessionsCache`。⑤ AG-05：`server/quota-store.ts` `refreshAll("scheduled")` 已退避账号不入 `retryQueue`、≥3 不同账号 500 触发波次级快失败降重试；`sampleCandidatesForElection` 退避窗带缓存候选 3s 短等待 + 健康第一梯队就绪后 8s 收尾宽限。⑥ AG-06：`AccountProvider` `refreshQuotaShared` 增加可选 `signal?: AbortSignal`，超时即 abort waiter。⑦ G1-MASTER-04：清理 `server/paseo-client.ts` 与 `tests/paseo-client-ipc.test.ts` 中 `readLocalCredentialText`/`readLocalCredentialSafe`/`legacyLocalCredential`/`local-credential`/`sockPath` 残留。红基线落盘 `artifacts/self-check-0222/fix-120-b/red-baseline.log`（不入 Git）。
 

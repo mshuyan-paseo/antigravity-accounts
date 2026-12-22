@@ -24,7 +24,7 @@ import { deterministicResumeMessageId, resumeDedupKey, StateStore, type Election
 import { deriveSwitchGuardState, SwitchGuardWriter } from "./server/switch-guard.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
 import { createAntigravityUsageSource, GENTLE_RECHECK_TIMEOUT_MS } from "./server/usage-source.ts";
-import { WinCredService } from "./server/wincred.ts";
+import { WinCredError, WinCredService } from "./server/wincred.ts";
 import { control, getSnapshot, resumeQuotaTurns, statusUpdates, type Snapshot } from "./shared/contracts.ts";
 
 const AUTH_LIFETIME_MS = 4 * 60_000;
@@ -150,6 +150,35 @@ export async function attemptAccountProviderStart(
     const message = error instanceof Error ? error.message : String(error);
     warn(maskEmails(message).slice(0, 300));
   }
+}
+
+/**
+ * AG-01（派单 134-C，audit-133-g1 必修）：tick readEmail 失败的有界节流门。
+ * 失败负缓存命中（WinCredError.fromFailureCache，退避窗内未拉起助手）静默沿用 activeEmail；
+ * 实际探测失败仅首条与每第 10 条输出脱敏 console.error（附累计失败次数）；随后探测成功时
+ * 若此前处于连续失败态，输出 1 条脱敏 console.info 恢复日志并归零计数。退避本身在
+ * WinCredService（readFailureBackoffMs），本门只约束日志出口，与 election-log-gate 同类根因
+ * （每 tick 重复相同行冲爆宿主 500 行日志缓冲）的 readEmail 出口根治。
+ */
+export function createTickReadEmailReader(readEmail: (options: { force?: boolean }) => Promise<string | null>) {
+  let consecutiveFailures = 0;
+  return async function readActiveEmailForTick(currentEmail: string | null): Promise<string | null> {
+    try {
+      const email = await readEmail({ force: false });
+      if (consecutiveFailures > 0) {
+        console.info("[antigravity-accounts] tick readEmail recovered after " + consecutiveFailures + " consecutive failure(s)");
+        consecutiveFailures = 0;
+      }
+      return email;
+    } catch (err) {
+      if (err instanceof WinCredError && err.fromFailureCache) return currentEmail;
+      consecutiveFailures += 1;
+      if (consecutiveFailures === 1 || consecutiveFailures % 10 === 0) {
+        console.error("[antigravity-accounts] tick readEmail failed:", maskEmails(err instanceof Error ? err.message : String(err)).slice(0, 300), "(consecutive failures: " + consecutiveFailures + ")");
+      }
+      return currentEmail;
+    }
+  };
 }
 
 /** Canonical groups of the synthetic prior quota used by fallback election (stable group ids, not model versions). */
@@ -377,6 +406,8 @@ export default function contribute(server: PluginServerContext) {
   const paseoClient = new PaseoLocalClient();
   const dataDir = paseoClient.dataDir;
   const wincred = new WinCredService({ dataDir });
+  // AG-01：tick 读取经节流门（退避缓存命中静默、实际失败首条+每第10条、恢复 1 条 info）。
+  const readActiveEmailForTick = createTickReadEmailReader((options) => wincred.readEmail(options));
   const backend = new ManagedBackend(dataDir);
   const quotaStore = new QuotaStore(backend, {
     onProgress: notifySubscribers,
@@ -1226,10 +1257,7 @@ export default function contribute(server: PluginServerContext) {
         if (launchManaged()) {
           await engine.maybeAutoRecover().catch(() => undefined);
         }
-        activeEmail = await wincred.readEmail({ force: false }).catch((err) => {
-          console.error("[antigravity-accounts] tick readEmail failed:", maskEmails(err instanceof Error ? err.message : String(err)).slice(0, 300));
-          return activeEmail;
-        });
+        activeEmail = await readActiveEmailForTick(activeEmail);
         sessionsCache = await paseoClient.listAntigravitySessions().catch(() => sessionsCache);
         if (stateStore.current.pendingResumes.some((r) => r.dispatchState === "needs-user-check")) {
           await engine.pruneStaleResumes().catch(() => undefined);

@@ -128,6 +128,8 @@ export class SwitchGuardWriter {
   #lastWriteAt = 0;
   #queuedContent: string | null = null;
   #disposed = false;
+  /** AG-01（派单 134-C）：连续写失败计数——首条+每第 10 条 warn，写入成功清零并记 1 条恢复提示。 */
+  #writeFailures = 0;
 
   constructor(dataDir: string, options: SwitchGuardWriterOptions = {}) {
     this.filePath = resolve(dataDir, "switch-guard.json");
@@ -177,6 +179,7 @@ export class SwitchGuardWriter {
         await this.#writeAtomic(file);
         this.#lastWrittenContent = content;
         this.#lastWriteAt = this.#now();
+        this.#noteWriteSuccess();
       } catch (error) {
         this.#warn(error);
       } finally {
@@ -212,13 +215,25 @@ export class SwitchGuardWriter {
       updatedAt: this.#now(),
       quotaWaiting: false,
     };
-    this.#lane = this.#lane.then(() => this.#writeAtomic(idle)).catch((error) => { this.#warn(error); });
+    this.#lane = this.#lane.then(async () => {
+      await this.#writeAtomic(idle);
+      this.#noteWriteSuccess();
+    }).catch((error) => { this.#warn(error); });
     return this.#lane;
   }
 
   #warn(error: unknown): void {
+    // AG-01：与 tick readEmail / dsh createFailureThrottle 同型节流——持续写失败不再每次刷 warn。
+    this.#writeFailures += 1;
+    if (this.#writeFailures !== 1 && this.#writeFailures % 10 !== 0) return;
     const text = maskEmails(error instanceof Error ? error.message : String(error)).slice(0, 200);
-    this.#log("switch-guard write failed (non-fatal): " + text);
+    this.#log("switch-guard write failed (non-fatal) (x" + this.#writeFailures + "): " + text);
+  }
+
+  #noteWriteSuccess(): void {
+    if (this.#writeFailures === 0) return;
+    this.#log("switch-guard write recovered after " + this.#writeFailures + " consecutive failure(s)");
+    this.#writeFailures = 0;
   }
 
   async #writeAtomic(file: SwitchGuardFile): Promise<void> {

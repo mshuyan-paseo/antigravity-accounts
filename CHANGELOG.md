@@ -1,5 +1,13 @@
 # 更新日志
 
+## Unreleased
+
+### 派单 134-C（AG-01 必修 + AG-02 建议，audit-133-g1 立项，仅推 dev 不发版）
+
+- **AG-01（凭据读取持续失败有界退避与日志节流根治）**：`server/wincred.ts` `readEmail` 增加失败负缓存与有界指数退避（默认 `[15_000, 30_000, 60_000, 120_000, 300_000]`，构造参数 `readFailureBackoffMs` 可注入供确定性单测）——退避窗内 `!force` 读取不拉起凭据助手，直接抛带只读 `fromFailureCache: true` 标记的 `WinCredError` 缓存错误（保留原错误类型与 `code`）；`force: true` 始终穿透实测；任一次成功或 `invalidateCache()` 立即清零退避。根治公司-笔记本 Session 0（WinCred win32=1312 持续 UNAVAILABLE）每 30s tick 无谓拉起 credential-helper 并刷同质 error、约 4.2h 冲爆宿主 500 行日志缓冲的可观测性摧毁缺陷。`index.server.ts` 新增 `createTickReadEmailReader` 节流门并接线 `runTick`：退避缓存命中静默沿用 `activeEmail`，实际探测失败仅首条与每第 10 条输出脱敏 `console.error`（附累计失败次数），恢复时输出 1 条脱敏 `console.info` 并归零计数。`server/switch-guard.ts` `#warn` 同型首条+每第 10 条节流，`#writeAtomic` 成功后清零并记 1 条恢复提示。
+- **AG-02（紧计时夹具余量）**：`tests/open-model-config-retry.test.ts` 加速 initialize 超时用例注入 `AGY_OPEN_RETRY_INIT_TIMEOUT_MS` `500`→`2000`（生产默认 10s 不变；第 2 次挂起永不响应仍稳定触发 `initialize-timeout`，第 3 次恢复在全套件并行负载下获得充足余量，消除间歇假红）。
+- **门禁**：新增 `tests/wincred-backoff.test.ts`（B1 有界退避/force 穿透/成功与 invalidateCache 重置 + W3 写失败节流）与 `tests/tick-read-email-throttle.test.ts`（B2 行为级 25 tick 节流/恢复/再败 + 接线锁定）；先红后绿（旧代码 5 红，证据 `artifacts/self-check-133/fix-134c-ag-dsh-sw/red-baseline.log`，不入 Git），修复后连续 3 次完整 `npm test` 0 失败。REQ-11 新增并绑定；既有 wincred/r37/C2 脱敏漏斗断言零削弱。
+
 ## v0.8.1（2026-12-21）
 
 ### 派单 120-B（AG-01～AG-06、G1-MASTER-04 与 SDK 0.22.2 对齐，仅推 dev 不发版）

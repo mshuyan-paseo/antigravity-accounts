@@ -73,11 +73,17 @@ export type WinCredFailureCode =
 
 export class WinCredError extends Error {
   readonly code: WinCredFailureCode;
+  /**
+   * AG-01（派单 134-C）：true 表示本错误来自失败负缓存（退避窗内未拉起凭据助手），
+   * 调用方据此静默沿用上次结果、不重复刷日志。真实探测失败恒为 false。
+   */
+  readonly fromFailureCache: boolean;
 
-  constructor(code: WinCredFailureCode, detail?: string) {
+  constructor(code: WinCredFailureCode, detail?: string, options?: { fromFailureCache?: boolean }) {
     super(detail ? `WinCred error (${code}): ${detail}` : `WinCred error (${code})`);
     this.name = "WinCredError";
     this.code = code;
+    this.fromFailureCache = options?.fromFailureCache ?? false;
   }
 }
 
@@ -86,6 +92,15 @@ export interface WinCredRunner {
 }
 
 const emailCacheTtlMs = 15_000;
+
+/**
+ * AG-01（派单 134-C，audit-133-g1 必修）：readEmail 持续失败（如公司-笔记本 Session 0
+ * WinCred win32=1312 恒 UNAVAILABLE）时的有界指数退避表。旧代码失败不写缓存、无退避，
+ * 每 30s tick 必拉起 credential-helper 并刷一条 error，约 4.2h 冲爆宿主 500 行日志缓冲。
+ * 退避窗内 !force 读取直接抛带 fromFailureCache 标记的缓存错误（不拉起助手）；
+ * force:true 始终穿透实测；任一次成功或 invalidateCache() 立即清零。
+ */
+const DEFAULT_READ_FAILURE_BACKOFF_MS: readonly number[] = [15_000, 30_000, 60_000, 120_000, 300_000];
 
 function isValidEmail(value: unknown): value is string {
   return typeof value === "string" && value.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value);
@@ -109,9 +124,11 @@ export class WinCredService {
   readonly #pythonPath: string;
   readonly #injectedRunner?: WinCredRunner;
   readonly #now: () => number;
+  readonly #readFailureBackoffMs: readonly number[];
   #compiling: Promise<string> | null = null;
   #repairRequired = false;
   #emailCache: { email: string | null; at: number } | null = null;
+  #readFailure: { count: number; nextRetryAt: number; lastError: WinCredError } | null = null;
 
   constructor(options: {
     dataDir: string;
@@ -120,6 +137,8 @@ export class WinCredService {
     pythonPath?: string;
     runner?: WinCredRunner;
     now?: () => number;
+    /** AG-01：注入失败退避表供确定性单测（生产默认 15s→30s→60s→120s→300s 封顶）。 */
+    readFailureBackoffMs?: readonly number[];
   }) {
     this.#binDir = resolve(options.dataDir, "bin");
     this.#compilerPath = options.compilerPath ?? defaultCompilerPath();
@@ -127,10 +146,12 @@ export class WinCredService {
     this.#pythonPath = options.pythonPath ?? "python3";
     this.#injectedRunner = options.runner;
     this.#now = options.now ?? Date.now;
+    this.#readFailureBackoffMs = options.readFailureBackoffMs ?? DEFAULT_READ_FAILURE_BACKOFF_MS;
   }
 
   invalidateCache(): void {
     this.#emailCache = null;
+    this.#readFailure = null;
   }
 
   async ensureCompiled(): Promise<string> {
@@ -147,17 +168,34 @@ export class WinCredService {
     if (!options.force && this.#emailCache && now - this.#emailCache.at < emailCacheTtlMs) {
       return this.#emailCache.email;
     }
-    const result = await this.#invoke(["read"], "read");
-    let email: string | null;
-    if (result.status === "not-found") {
-      email = null;
-    } else if (result.status === "ok" && isValidEmail(result.email)) {
-      email = result.email.toLowerCase();
-    } else {
-      throw new WinCredError("INVALID_RESPONSE", result.status === "unknown-format" ? "stage=parse action=read exit=0 status=unknown-format" : "stage=parse action=read exit=0 invalid read result");
+    // AG-01：退避窗内不拉起凭据助手，直接抛带只读标记的缓存错误（保留原错误类型与 code）。
+    if (!options.force && this.#readFailure && now < this.#readFailure.nextRetryAt) {
+      const cached = this.#readFailure.lastError;
+      const retryInMs = Math.max(0, this.#readFailure.nextRetryAt - now);
+      throw new WinCredError(cached.code, `failure-cache hit; retry in ${retryInMs}ms; last: ${cached.message}`, { fromFailureCache: true });
     }
-    this.#emailCache = { email, at: this.#now() };
-    return email;
+    try {
+      const result = await this.#invoke(["read"], "read");
+      let email: string | null;
+      if (result.status === "not-found") {
+        email = null;
+      } else if (result.status === "ok" && isValidEmail(result.email)) {
+        email = result.email.toLowerCase();
+      } else {
+        throw new WinCredError("INVALID_RESPONSE", result.status === "unknown-format" ? "stage=parse action=read exit=0 status=unknown-format" : "stage=parse action=read exit=0 invalid read result");
+      }
+      this.#emailCache = { email, at: this.#now() };
+      this.#readFailure = null;
+      return email;
+    } catch (error) {
+      // 真实探测失败：记录负缓存并按退避表排定下次重试（封顶末档）；成功即清零。
+      if (error instanceof WinCredError && this.#readFailureBackoffMs.length > 0) {
+        const count = (this.#readFailure?.count ?? 0) + 1;
+        const delay = this.#readFailureBackoffMs[Math.min(count - 1, this.#readFailureBackoffMs.length - 1)] ?? 300_000;
+        this.#readFailure = { count, nextRetryAt: this.#now() + delay, lastError: error };
+      }
+      throw error;
+    }
   }
 
   async writeAccount(accountJsonPath: string, accountId: string): Promise<void> {
