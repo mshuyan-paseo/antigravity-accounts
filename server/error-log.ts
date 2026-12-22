@@ -1,4 +1,5 @@
 import { open } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 /**
@@ -16,6 +17,31 @@ export function maskEmails(text: string): string {
   return text.replace(/[^\s<>"',;]+@[^\s<>"',;]+\.[^\s<>"',;]+/g, "[email-redacted]");
 }
 
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * AG-R1（派单 140-A，audit-138-z1）：主目录前缀归一为 `~`——与本仓已同步母版
+ * `local-daemon-connection.ts` 的 `redactHomePaths`（S9，派单 137-M）同构复用，不改母版同步文件。
+ * 当前用户 home（os.homedir()，可注入供确定性单测）Windows 风格大小写不敏感、`\`/`/` 互通、
+ * 仅匹配完整前缀（后随分隔符或结尾，不误伤相似用户名）；其他用户 `X:\Users\<name>`、
+ * `/home/<name>`、`/Users/<name>` 段同样安全脱敏。非 home 文本原样保留。
+ * 注意：`maskEmails` 语义保持不变（notifications 的部分掩码与 account-provider 的审计标识
+ * 依赖原语义）；主目录脱敏经本函数在漏斗内叠加，绝不改写 maskEmails 本身。
+ */
+export function redactHomePath(text: string, homeDir?: string): string {
+  const home = (homeDir ?? homedir()).replace(/[\\/]+$/, "");
+  let out = text;
+  if (home) {
+    const winStyle = /^[A-Za-z]:[\\/]/.test(home) || process.platform === "win32";
+    const pattern = home.split(/[\\/]/).map(escapeRegExp).join("[\\\\/]");
+    out = out.replace(new RegExp(pattern + "(?=[\\\\/]|$)", winStyle ? "gi" : "g"), "~");
+  }
+  return out
+    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>|]+(?=[\\/]|$)/gi, "~")
+    .replace(/\/home\/[^/\s"'<>|]+(?=\/|$)/g, "~")
+    .replace(/\/Users\/[^/\s"'<>|]+(?=\/|$)/g, "~");
+}
+
 const SECRET_KEY_PATTERN =
   /\b(access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|password|passwd|secret|session_key|sessionkey|key)\b(["']?\s*[:=]\s*["']?)[^\s,;"'&<>}]+/gi;
 
@@ -25,6 +51,8 @@ const SECRET_KEY_PATTERN =
  */
 export function sanitizeLogText(text: string): string {
   let out = maskEmails(text);
+  // AG-R1：主目录脱敏并入漏斗（先脱敏，调用方再限长——readErrorLogTail 400 / 各出口 200/300）。
+  out = redactHomePath(out);
   // Authorization header (with or without a Bearer scheme) and standalone Bearer tokens.
   out = out.replace(/\b(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;"']+/gi, "$1[redacted]");
   out = out.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]");

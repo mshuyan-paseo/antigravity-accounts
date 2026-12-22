@@ -49,6 +49,6 @@ test("G3-01 wiring: onQuotaStop no longer silently swallows failures — it logs
 test("G3-01 wiring: the sanitized failure funnel masks emails and caps length", () => {
   const body = region("function logAsyncFailure", "/** Canonical groups");
   assert.match(body, /console\.warn/, "the funnel logs a warn");
-  assert.match(body, /maskEmails/, "the funnel masks emails");
+  assert.match(body, /sanitizeLogText|maskEmails/, "the funnel redacts emails (sanitizeLogText superset, AG-R1)");
   assert.match(body, /slice\(0,\s*300\)/, "the funnel caps the message length");
 });

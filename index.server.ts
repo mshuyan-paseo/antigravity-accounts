@@ -12,7 +12,8 @@ import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
-import { maskEmails, readErrorLogTail } from "./server/error-log.ts";
+import { readErrorLogTail, sanitizeLogText } from "./server/error-log.ts";
+import { wrapPluginHandler } from "./server/rpc-boundary.ts";
 import { hostHealthLogLine } from "./server/host-health.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
@@ -97,7 +98,8 @@ export async function runBoundedActivePoll(
  */
 function logAsyncFailure(where: string, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  console.warn("[antigravity-accounts] " + where + ": " + maskEmails(message).slice(0, 300));
+  // AG-R1（派单 140-A）：漏斗升级 sanitizeLogText（邮箱+主目录+凭据+公网 IP），先脱敏后限长。
+  console.warn("[antigravity-accounts] " + where + ": " + sanitizeLogText(message).slice(0, 300));
 }
 
 /**
@@ -148,7 +150,7 @@ export async function attemptAccountProviderStart(
     state.attempts += 1;
     state.nextRetryAt = now + launchInitRetryDelayMs(state.attempts);
     const message = error instanceof Error ? error.message : String(error);
-    warn(maskEmails(message).slice(0, 300));
+    warn(sanitizeLogText(message).slice(0, 300));
   }
 }
 
@@ -174,7 +176,7 @@ export function createTickReadEmailReader(readEmail: (options: { force?: boolean
       if (err instanceof WinCredError && err.fromFailureCache) return currentEmail;
       consecutiveFailures += 1;
       if (consecutiveFailures === 1 || consecutiveFailures % 10 === 0) {
-        console.error("[antigravity-accounts] tick readEmail failed:", maskEmails(err instanceof Error ? err.message : String(err)).slice(0, 300), "(consecutive failures: " + consecutiveFailures + ")");
+        console.error("[antigravity-accounts] tick readEmail failed:", sanitizeLogText(err instanceof Error ? err.message : String(err)).slice(0, 300), "(consecutive failures: " + consecutiveFailures + ")");
       }
       return currentEmail;
     }
@@ -934,7 +936,8 @@ export default function contribute(server: PluginServerContext) {
       if (outcome.kind === "failed" && !isExplicitQuotaFailure(outcome.error) && isQuotaSuspectFailure(outcome.error)) {
         console.warn("[antigravity-accounts] quota-suspect turn failure unmatched " + JSON.stringify({
           code: outcome.error.code?.slice(0, 64),
-          message: maskEmails(outcome.error.message.slice(0, 200)),
+          // AG-R1：先脱敏（含主目录）后限长，修复原 slice 先于掩码的顺序缺陷。
+          message: sanitizeLogText(outcome.error.message).slice(0, 200),
         }));
       }
       // R34（派单 106-C）：桥接转译的软额度通知（-32042）优先登记为 quota-notice，交由
@@ -1055,7 +1058,7 @@ export default function contribute(server: PluginServerContext) {
           legacyOverrideActive = true;
           wrapEnabled = false;
           launchReconcileCache = null; // pending cleanup must keep its tick retry
-        if (cleanup.error) console.warn("[antigravity-accounts] legacy launch cleanup pending: " + maskEmails(cleanup.error).slice(0, 300));
+        if (cleanup.error) console.warn("[antigravity-accounts] legacy launch cleanup pending: " + sanitizeLogText(cleanup.error).slice(0, 300));
           return;
         }
         legacyOverrideActive = false;
@@ -1130,11 +1133,11 @@ export default function contribute(server: PluginServerContext) {
   async function runAccountInit(): Promise<void> {
     activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
       // C2: error text goes through the repo redaction funnel (maskEmails + 300-char cap).
-      console.error("[antigravity-accounts] startup readEmail failed:", maskEmails(err instanceof Error ? err.message : String(err)).slice(0, 300));
+      console.error("[antigravity-accounts] startup readEmail failed:", sanitizeLogText(err instanceof Error ? err.message : String(err)).slice(0, 300));
       return null;
     });
     await quotaStore.syncAccounts().catch((err) => {
-      console.error("[antigravity-accounts] startup syncAccounts failed:", maskEmails(err instanceof Error ? err.message : String(err)).slice(0, 300));
+      console.error("[antigravity-accounts] startup syncAccounts failed:", sanitizeLogText(err instanceof Error ? err.message : String(err)).slice(0, 300));
     });
     lastSyncedAccountsAt = Date.now();
     sessionsCache = await paseoClient.listAntigravitySessions().catch(() => []);
@@ -1916,7 +1919,13 @@ export default function contribute(server: PluginServerContext) {
     authorization = null;
   }
 
-  server.handle(getSnapshot, async () => {
+  // AG-R1（派单 140-A）：与 SDK server.handle 同型的注册入口——契约上下文类型原样保留，
+  // handler 统一经 wrapPluginHandler 包装（resumeQuotaTurns 的 stateStore.update 原子写失败
+  // 会原样重抛含主目录的 fs 错误）；control 既有中文/路径守卫保留，包装对其幂等。
+  const handleSanitized: PluginServerContext["handle"] = (contract, handler) =>
+    server.handle(contract as never, wrapPluginHandler(handler as (input: any, context: any) => any) as never);
+
+  handleSanitized(getSnapshot, async () => {
     await initialized;
     const acct = quotaStore.findAccountByEmail(activeEmail);
     if (launchManaged() && acct && !quotaStore.getUnavailability(acct.id) && !exclusive && !authorization && !engine.inFlight) {
@@ -1929,7 +1938,7 @@ export default function contribute(server: PluginServerContext) {
     return buildSnapshot(true);
   });
 
-  server.handle(statusUpdates, (_, context) => {
+  handleSanitized(statusUpdates, (_, context) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pushing = false;
     let queued = false;
@@ -1978,7 +1987,7 @@ export default function contribute(server: PluginServerContext) {
     }, { once: true });
   });
 
-  server.handle(resumeQuotaTurns, async ({ agentIds, backfill }) => {
+  handleSanitized(resumeQuotaTurns, async ({ agentIds, backfill }) => {
     await initialized;
     const checkedTurnByAgent = new Map<string, string>();
     for (const id of agentIds) {
@@ -2035,7 +2044,7 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  server.handle(control, async (input, context) => {
+  handleSanitized(control, async (input, context) => {
     await initialized;
     if (input.action === "refresh" || input.action === "recheck") {
       if (exclusive || authorization || engine.inFlight) throw new Error("请在当前操作完成后刷新额度。");

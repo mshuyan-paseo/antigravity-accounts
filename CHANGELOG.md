@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 派单 140-A（AG-R1 主目录脱敏漏斗与边界收口，audit-138-z1 立项，仅推 dev 不发版）
+
+- **AG-R1（自有日志漏斗不脱敏主目录路径根治）**：`server/error-log.ts` 新增导出 `redactHomePath`（与本仓已同步母版 `local-daemon-connection.ts` `redactHomePaths` 同构复用，不改母版同步文件）并入 `sanitizeLogText` 漏斗，先脱敏后由调用方限长；`maskEmails` 语义保持不变（notifications 部分掩码、account-provider 审计标识依赖原语义）。全出口横扫：`switch-guard.ts #warn`、`transaction.ts safeJobErrorMessage`、`wincred.ts` 助手重建 warn、`index.server.ts` logAsyncFailure/provider 启动重试/tick/quota-suspect（修复原 slice 先于掩码的顺序缺陷）/legacy cleanup/startup 两处统一升级 `sanitizeLogText`；`readErrorLogTail` 面板展示行零主目录。
+- **RPC 注册边界统一收口**：新增 `server/rpc-boundary.ts`（`wrapPluginHandler`/`sanitizeRpcError`/`RPC_BOUNDARY_MARKER`），`index.server.ts` 全部 4 个 RPC（getSnapshot/statusUpdates/resumeQuotaTurns/control）经 `handleSanitized` 包装——resumeQuotaTurns 内 `stateStore.update` 原子写失败原样重抛含主目录 fs 错误，宿主 `describeError` 仅透传 message（0.22.2 app.asar plugin-process.js:19-21/:850 第一手实证）；取消类错误原样透传不得变成普通失败，name/code/固定文案保留，store 内部原始错误不改写；control 既有中文/路径守卫保留，包装幂等。结构性断言锁定新增 RPC 未走包装自动红。
+- **bridge 诊断同构 home 规则**：`runtime/agy-bridge.mjs` `redactDiagnostic` 与 `sanitizeLogText` 增自包含零依赖 `redactHomePaths`（先脱敏后限长），`server/runtime-assets.generated.ts` 经 `npm run generate:runtime` 再生成；真实子进程验证软额度提示转译错误（-32042）与顶层 catch stderr 零主目录/用户名且诊断可读。
+- **门禁**：新增 `tests/home-redaction-ag-r1.test.ts`（漏斗变体/跨帽残片/error.log 面板/switch-guard 注入/RPC 结构性/store 源证明/bridge 双子进程/sanitizeRpcError 单元/取消透传，10 例）；`error-log-funnel-wiring.test.ts` 与 `unhandled-rejection-wiring.test.ts` 升级锁定更强漏斗（断言强度不降）。先红后绿：旧代码 7/8 红（证据 `artifacts/self-check-133/fix-140a/red-baseline-ag.log`，不入 Git），修复后契约 10/10 + 全套门禁绿。REQ-11 增补验收场景 5 与 11 条绑定。
+
 ### 派单 137-A（S1 有界收尾 + S2 挂起防线 + C1 底线抬升，audit-136-z1 §3.1 立项，仅推 dev 不发版）
 
 - **S1（浏览器 E2E 无界收尾根治，SW-01 同类跨仓横扫遗漏）**：`tests/browser/ui.test.mjs` after() 移植 session-workbench SW-01 有界收尾——新增 `tests/browser/teardown.ts` `createBoundedTeardown`（每步 5s 超时帽 + SIGKILL 兜底 + `server.closeAllConnections()` + try/catch 故障隔离，诊断 home 前缀归一 ~ 经 `sanitizeLogText` 限长 200），不吞主失败、不翻退出码；根治负载下浏览器意外退出后 `browser.close()` 永不 settle / keep-alive 连接使 `server.close()` 回调永不触发导致 verify:ui worker 永久挂起（134-C 首跑约 19 分钟挂起的仓侧可修复机制之一）。

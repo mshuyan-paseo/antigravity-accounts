@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { renameAtomic } from "./runtime-paths.ts";
-import { maskEmails } from "./error-log.ts";
+import { sanitizeLogText } from "./error-log.ts";
 
 /**
  * R37 (dispatch 107-C): cross-plugin switch guard file, the single authority the
@@ -226,7 +226,8 @@ export class SwitchGuardWriter {
     // AG-01：与 tick readEmail / dsh createFailureThrottle 同型节流——持续写失败不再每次刷 warn。
     this.#writeFailures += 1;
     if (this.#writeFailures !== 1 && this.#writeFailures % 10 !== 0) return;
-    const text = maskEmails(error instanceof Error ? error.message : String(error)).slice(0, 200);
+    // AG-R1（派单 140-A）：漏斗升级 sanitizeLogText（含主目录归一），先脱敏后限长。
+    const text = sanitizeLogText(error instanceof Error ? error.message : String(error)).slice(0, 200);
     this.#log("switch-guard write failed (non-fatal) (x" + this.#writeFailures + "): " + text);
   }
 

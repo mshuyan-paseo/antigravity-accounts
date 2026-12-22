@@ -7,12 +7,13 @@ import type { BridgeSnapshot, RuntimeAuthEvidence } from "./runtime-broker.ts";
 import { gateBlockedTurnId, nextQuotaStopSeq, writeQuotaStopSpool, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord, type QuotaStopSpoolEntry, type QuotaStopSpoolRecord } from "./blocked-prompts.ts";
 import { deterministicResumeMessageId, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, type PendingResume, type PluginState, type StateStore, type SwitchTransaction } from "./state.ts";
 import { WinCredError } from "./wincred.ts";
-import { maskEmails } from "./error-log.ts";
+import { sanitizeLogText } from "./error-log.ts";
 
 // G3-01: sanitized, length-capped error text for job-failure logs (never leaks emails/credentials).
 function safeJobErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return maskEmails(message).slice(0, 300);
+  // AG-R1（派单 140-A）：漏斗升级 sanitizeLogText（邮箱+主目录+凭据+公网 IP），先脱敏后限长。
+  return sanitizeLogText(message).slice(0, 300);
 }
 
 export const CONTINUATION_PROMPT =

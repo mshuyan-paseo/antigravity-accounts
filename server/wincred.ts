@@ -5,7 +5,7 @@ import { access, readFile, unlink } from "node:fs/promises";
 import { join, posix, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { safeStderrTail, subprocessFailure } from "./credential-diagnostics.ts";
-import { maskEmails } from "./error-log.ts";
+import { sanitizeLogText } from "./error-log.ts";
 import { LINUX_CRED_HELPER, WIN_CRED_HELPER } from "./runtime-assets.generated.ts";
 import { isMissingPath, renameAtomic, stageRuntimeFile } from "./runtime-paths.ts";
 
@@ -288,7 +288,7 @@ export class WinCredService {
         this.#repairRequired = true;
         if (attempt !== 0 || operation === "write") throw error;
         // C2: error text goes through the repo redaction funnel (maskEmails + 300-char cap).
-        console.warn("[antigravity-accounts] WinCred helper will be rebuilt after start failure: " + maskEmails(error.message).slice(0, 300));
+        console.warn("[antigravity-accounts] WinCred helper will be rebuilt after start failure: " + sanitizeLogText(error.message).slice(0, 300));
       }
     }
   }

@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-22`（派单 137-A：S1 verify:ui 有界收尾 + S2 挂起防线（有界轮询等待 + --test-timeout）+ C1 底线抬升 >=0.22.2；前次：派单 134-C）
+- 最后更新：`2026-12-22`（派单 140-A：AG-R1 主目录脱敏漏斗升级 + RPC 注册边界统一收口 + bridge 诊断同构 home 规则；前次：派单 137-A）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -209,9 +209,10 @@
 - 原始需求：凭据读取持续不可用时不得无界拉起凭据助手、不得以同质错误冲爆日志缓冲：readEmail 失败进入有界指数退避（默认 15s→30s→60s→120s→300s 封顶，可注入 readFailureBackoffMs 供确定性单测），退避窗内非 force 读取不拉起助手、直接抛带只读 fromFailureCache 标记的缓存错误（仍为 WinCredError 实例并保留原 code）；force:true 始终穿透实测；任一次成功或 invalidateCache() 立即清零退避。tick 失败日志仅首条与每第 10 条实际探测失败输出（附累计失败次数），退避缓存命中静默沿用 activeEmail，恢复时输出 1 条脱敏恢复日志并归零计数；switch-guard 连续写失败同型节流并在写入成功后输出 1 条恢复提示。
 - 验收场景与真实宿主契约：
   1. WinCredService 失败负缓存：持续返回 UNAVAILABLE 的 WinCredRunner 替身（忠实真实 JSON 协议 status=unavailable→WinCredError UNAVAILABLE，模拟 win32=1312）+ 可控时钟，25 次 30s 间隔 readEmail({force:false}) 实际拉起有界（≤8，默认退避表下为 6 次）；缓存命中错误带 fromFailureCache:true 且保留原 code；force:true 穿透退避窗真实拉起（失败也计入退避）；恢复成功后退避清零、再失败从首档 15s 重新开始；invalidateCache() 立即清空失败退避状态。既有 wincred 单测意图核查：无「失败后未推进假时钟也未传 force 而预期二次拉起」的有效断言，零削弱。
-  2. tick 日志节流门（index.server.ts createTickReadEmailReader，runTick 经其读取 activeEmail）：连续 25 个 tick 失败仅第 1/10/20 条实际探测失败输出脱敏 console.error（maskEmails+300 限长，附累计失败次数），退避缓存命中期间零日志且沿用既有 activeEmail；随后探测成功输出恰好 1 条脱敏 console.info 恢复日志并归零计数；再次失败重新从首条开始。零退避注入（readFailureBackoffMs:[0]）确定性触发第 10/20 条阈值。
+  2. tick 日志节流门（index.server.ts createTickReadEmailReader，runTick 经其读取 activeEmail）：连续 25 个 tick 失败仅第 1/10/20 条实际探测失败输出脱敏 console.error（sanitizeLogText 漏斗+300 限长，AG-R1 升级含主目录归一，附累计失败次数），退避缓存命中期间零日志且沿用既有 activeEmail；随后探测成功输出恰好 1 条脱敏 console.info 恢复日志并归零计数；再次失败重新从首条开始。零退避注入（readFailureBackoffMs:[0]）确定性触发第 10/20 条阈值。
   3. switch-guard 写失败节流（server/switch-guard.ts #warn）：连续 25 次写失败仅首条+每第 10 条脱敏 warn（附累计次数），写入成功清零计数并输出 1 条恢复提示，再失败重新首条；绝不抛出崩主流程、后续写入可恢复（R37-G3 既有语义保留）。
   4. AG-02（测试夹具余量，非生产缺陷）：tests/open-model-config-retry.test.ts 加速 initialize 超时用例注入 AGY_OPEN_RETRY_INIT_TIMEOUT_MS 500→2000ms（生产默认 10s 不变）；第 2 次挂起永不响应仍稳定触发 initialize-timeout，第 3 次恢复在全套件并行负载下获得充足余量，消除间歇假红。
+  5. AG-R1（派单 140-A，audit-138-z1 立项）：主目录路径脱敏按漏斗与边界统一收口——`server/error-log.ts` 新增导出 `redactHomePath`（与本仓已同步母版 `local-daemon-connection.ts` `redactHomePaths` 同构复用，不改母版同步文件；当前用户 home 按平台大小写规则匹配完整前缀、`\`/`/` 互通，其他用户 `X:\Users\<name>`、`/home/<name>`、`/Users/<name>` 段同样脱敏）并入 `sanitizeLogText` 漏斗（先脱敏、调用方再限长）；`maskEmails` 语义保持不变（notifications 部分掩码与 account-provider 审计标识依赖原语义）。全出口横扫收口：`switch-guard.ts #warn`、`transaction.ts safeJobErrorMessage`、`wincred.ts` 重建 warn、`index.server.ts` logAsyncFailure/attemptAccountProviderStart/tick/quota-suspect（修复原 slice 先于掩码顺序缺陷）/legacy cleanup/startup 两处均升级 `sanitizeLogText`；`readErrorLogTail` 面板展示行经漏斗零主目录。新增 `server/rpc-boundary.ts`（`wrapPluginHandler`/`sanitizeRpcError`/`RPC_BOUNDARY_MARKER`），`index.server.ts` 全部 4 个 RPC 注册经 `handleSanitized` 统一包装（resumeQuotaTurns 的 stateStore.update 原子写失败原样重抛含主目录 fs 错误——宿主 describeError 仅透传 message，plugin-process.js:19-21/:850 第一手实证；control 既有中文/路径守卫保留，包装幂等）；取消类错误原样透传、name/code/固定文案保留、store 内部原始错误不改写。`runtime/agy-bridge.mjs` `redactDiagnostic` 与 `sanitizeLogText` 增自包含同构 `redactHomePaths`（先脱敏后限长），`runtime-assets.generated.ts` 经 `npm run generate:runtime` 再生成。真实子进程验证软额度提示转译错误与顶层 catch stderr 零主目录；结构性断言新增 RPC 未走包装自动红。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/wincred-backoff.test.ts` :: `AG-01-B1: readEmail 持续 UNAVAILABLE`
@@ -220,6 +221,18 @@
   - `tests/tick-read-email-throttle.test.ts` :: `AG-01-B2 behavior: 默认退避下 25 tick 仅首条 error`
   - `tests/tick-read-email-throttle.test.ts` :: `AG-01-B2 threshold: 零退避注入下 25 次实际探测失败仅第 1/10/20 条 error`
   - `tests/r37-switch-guard.test.ts` :: `R37-G3: 写盘失败降级为脱敏 warn 且不抛出，后续写入恢复`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 漏斗：sanitizeLogText 主目录变体归一为 ~（maskEmails 语义不变）`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 漏斗：先脱敏后截断——主目录跨 200/300/400 字截断边界不泄漏用户名残片`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 readErrorLogTail：error.log 中的主目录路径不得进入面板展示行`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 switch-guard：写失败 warn 的主目录归一且错误码可读（节流保留）`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 RPC 边界结构性：全部 server.handle 注册经统一脱敏包装（新增未包装自动红）`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 泄漏源证明：StateStore.update 原样重抛含主目录的 fs 错误（store 内部保留原始错误）`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 bridge：软额度提示转译错误中的主目录路径归一（真实子进程 redactDiagnostic）`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 bridge：顶层 catch stderr 的主目录路径归一（真实子进程 sanitizeLogText）`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 sanitizeRpcError：主目录变体/类型码保留/固定文案不变/原对象不改`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 取消类错误原样透传：AbortError/CanceledError/ABORT_ERR 不得变成普通失败`
+  - `tests/error-log-funnel-wiring.test.ts` :: `AG-R1 wiring: the funnel redacts home paths and the bridge carries the same rule`
+  - `tests/browser/ui.test.mjs` :: `AG-R1: 主机降级 error.log 面板展示行零主目录——真实漏斗 readErrorLogTail + 真实渲染像素可见`
 
 ### REQ-12：测试门禁挂起防线与有界收尾（S1/S2）
 - 状态：`active`
@@ -256,6 +269,7 @@
 
 - `2026-12-22`（派单 137-A，R46 集中根治，audit-136-z1 §3.1 立项，基线 dev `15855d0c` / v0.8.1，仅推 dev 不发版）：新增 REQ-12。① S1：`tests/browser/ui.test.mjs` after() 移植 session-workbench SW-01 有界收尾（新增 `tests/browser/teardown.ts`：每步 5s 超时帽 + SIGKILL 兜底 + closeAllConnections + 故障隔离，诊断 home 归一 ~ 经 sanitizeLogText 限长），根治负载下浏览器意外退出/keep-alive 连接致 verify:ui worker 永久挂起。② S2：新增 `tests/bounded-wait.ts` `waitForCondition`（完成/超时必清 interval），替换 `quota-review-rework.test.ts` 两处无界 setInterval joiner 等待（aborted 用例不再留残留句柄）；`package.json` test 补 `--test-timeout=120000`（卡死用例快失败，显式用例超时保留）。③ C1：`requirements.paseo` >=0.22.2（母版 137-M REQUIRED_PASEO 对齐，sync-gates --apply 同步门禁与共享连接模块）。先红后绿：旧代码 S2-W1 wiring 红 + S1 import 红 + 覆盖探针 6 项红 + 残留句柄实证红 + 无界收尾 watchdog 挂起实证，落盘 `artifacts/self-check-133/fix-137a/red-baseline-ag.log`（不入 Git）；修复后全门禁绿 + verify:ui 5/5，quota-review-rework B1 既有断言零削弱。
 - `2026-12-22`（派单 134-C，AG-01 必修 + AG-02 建议，audit-133-g1 立项，基线 dev `ec77786c` / v0.8.1，仅推 dev 不发版）：新增 REQ-11。① AG-01：`server/wincred.ts` readEmail 增加失败负缓存与有界指数退避（默认 [15,30,60,120,300]s，构造参数 readFailureBackoffMs 可注入），退避窗内 !force 不拉起凭据助手、抛带 fromFailureCache:true 的 WinCredError 缓存错误（保留原 code），force 始终穿透，成功/invalidateCache 立即清零；`index.server.ts` 新增 createTickReadEmailReader 节流门并接线 runTick（缓存命中静默沿用 activeEmail，实际探测失败仅首条+每第 10 条脱敏 console.error 附累计次数，恢复 1 条脱敏 console.info 归零）；`server/switch-guard.ts` #warn 同型首条+每第 10 条节流，#writeAtomic 成功清零并记 1 条恢复提示。② AG-02：open-model-config-retry 加速初始化超时用例注入 500→2000ms（生产默认 10s 不变，消除并行负载假红）。先红后绿：旧代码 5 红（B1 拉起 25 次无界、W3 25 条 warn、B2 导出缺失/接线缺失）落盘 `artifacts/self-check-133/fix-134c-ag-dsh-sw/red-baseline.log`（不入 Git）；修复后相关 38/38 绿，连续 3 次完整 npm test 0 失败。既有 wincred/r37/C2 脱敏漏斗断言零削弱。
+- `2026-12-22`（派单 140-A，AG-R1，R46 终审 audit-138-z1 立项，基线 dev `b7c84c7` / v0.8.1，仅推 dev 不发版）：主目录路径脱敏漏斗与边界统一收口——error-log.ts 新增 redactHomePath（母版同构复用，不改母版同步文件）并入 sanitizeLogText；maskEmails 语义不变；switch-guard/transaction/wincred/index.server 全部自由文本错误出口升级 sanitizeLogText（quota-suspect 修复 slice 先于掩码顺序缺陷）；新增 server/rpc-boundary.ts 统一包装全部 4 个 RPC 注册（取消类透传、name/code/固定文案保留、store 原始错误不改写；control 既有路径守卫保留幂等）；agy-bridge.mjs redactDiagnostic/sanitizeLogText 增自包含 redactHomePaths 并再生成 runtime-assets.generated.ts。wiring 测试升级锁定更强漏斗（sanitizeLogText+限长+home 规则在位，断言强度不降）。先红后绿：旧代码 7/8 红（漏斗变体/跨帽残片/error.log 面板/switch-guard warn/RPC 结构性/bridge 转译错误/bridge stderr 全部真泄漏，1 条 store 源证明恒绿）落盘 `artifacts/self-check-133/fix-140a/red-baseline-ag.log`（不入 Git）；修复后契约 10/10 绿 + 全套门禁绿。REQ-11 增补验收场景 5 与 11 条绑定。
 
 - `2026-12-21`（派单 120-B，AG-01～AG-06、G1-MASTER-04 与 SDK 0.22.2 对齐，audit-117-g2 立项，基线 dev `7be518f5` / v0.8.0，仅推 dev 不发版）：① AG-01：`server/switch-guard.ts` 仅活动态（`active || gateBlocked || quotaWaiting`）允许 30s 心跳保鲜 `updatedAt`（非活动态仅变化落盘使 90s TTL 生效），`deriveSwitchGuardState` 支持 `suppressIdlePendingResumes`，`index.server.ts` 在 `autoSwitchEnabled===false`、`current-state-unverified`、退避期三条非活动路径抑制误导等待名单。② AG-02：`@getpaseo/client`、`@getpaseo/plugin` 精确升至 `0.22.2` 并同步 lockfile，`requirements.paseo` 保持 `>=0.22.0`。③ AG-03：彻底移除 `OVERVIEW.md` 残留 `### Unreleased` 并收敛现时态契约，未发布变更移入 `CHANGELOG.md` 顶部 `## Unreleased`。④ AG-04：`index.server.ts` 普通回合/常规轮询遵循 `respectReadBackoff: true`，`runTick` 经 `runBoundedActivePoll` 注入 18s 有界 `AbortSignal` 并在长轮询后刷新 `sessionsCache`。⑤ AG-05：`server/quota-store.ts` `refreshAll("scheduled")` 已退避账号不入 `retryQueue`、≥3 不同账号 500 触发波次级快失败降重试；`sampleCandidatesForElection` 退避窗带缓存候选 3s 短等待 + 健康第一梯队就绪后 8s 收尾宽限。⑥ AG-06：`AccountProvider` `refreshQuotaShared` 增加可选 `signal?: AbortSignal`，超时即 abort waiter。⑦ G1-MASTER-04：清理 `server/paseo-client.ts` 与 `tests/paseo-client-ipc.test.ts` 中 `readLocalCredentialText`/`readLocalCredentialSafe`/`legacyLocalCredential`/`local-credential`/`sockPath` 残留。红基线落盘 `artifacts/self-check-0222/fix-120-b/red-baseline.log`（不入 Git）。
 

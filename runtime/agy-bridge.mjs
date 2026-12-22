@@ -5,6 +5,7 @@ import { mkdir, open, readdir, readFile, stat, unlink } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // R34（派单 106-C）：软额度提示（助手文本 + 正常 end_turn）必须同步转译为 JSON-RPC 错误，
@@ -284,21 +285,40 @@ async function scanRuntimeAuthFromLog(logPath) {
 
 // A2: strict redaction for any diagnostic text surfaced to Paseo or the plugin log.
 function redactDiagnostic(text) {
-  return text
+  // AG-R1（派单 140-A）：主目录归一先于限长，防截断边界漏出用户名残片。
+  return redactHomePaths(text
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
     .replace(/ya29\.[A-Za-z0-9._-]+/g, '<redacted>')
     .replace(/1\/\/[A-Za-z0-9._-]+/g, '<redacted>')
-    .replace(/Bearer\s+\S+/g, '<redacted>')
+    .replace(/Bearer\s+\S+/g, '<redacted>'))
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 180);
+}
+
+// AG-R1（派单 140-A）：主目录前缀归一为 ~，与母版 local-daemon-connection.ts redactHomePaths
+// 及 server/error-log.ts redactHomePath 同构（自包含零三方依赖）。当前用户 home 按平台大小写
+// 规则匹配完整前缀，其他用户 X:\Users\<name>、/home/<name>、/Users/<name> 段同样脱敏。
+function redactHomePaths(text) {
+  const home = homedir().replace(/[\\/]+$/, '');
+  let out = text;
+  if (home) {
+    const winStyle = /^[A-Za-z]:[\\/]/.test(home) || process.platform === 'win32';
+    const pattern = home.split(/[\\/]/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\\\/]');
+    out = out.replace(new RegExp(pattern + '(?=[\\\\/]|$)', winStyle ? 'gi' : 'g'), '~');
+  }
+  return out
+    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>|]+(?=[\\/]|$)/gi, '~')
+    .replace(/\/home\/[^/\s"'<>|]+(?=\/|$)/g, '~')
+    .replace(/\/Users\/[^/\s"'<>|]+(?=\/|$)/g, '~');
 }
 
 // 派单 100-C AG-2（新门禁 G1-12 检出的真实未脱敏出口根治）：顶层 catch 的 process.stderr.write
 // 统一经此漏斗。自包含零三方依赖，契约对齐舰队 sanitizeLogText（先脱敏再限长，防截断边界泄漏
 // 部分令牌），并覆盖本域邮箱与 Google 令牌形态（ya29./1//）。
 function sanitizeLogText(text, cap = 200) {
-  const clean = String(text)
+  // AG-R1：主目录归一并入漏斗，先脱敏后限长。
+  const clean = redactHomePaths(String(text)
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/ya29\.[A-Za-z0-9._-]+/g, '[REDACTED]')
@@ -306,7 +326,7 @@ function sanitizeLogText(text, cap = 200) {
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1[REDACTED]@')
     .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, '$1?[REDACTED]')
     .replace(/\b(api[_-]?key|access[_-]?key|token|secret|password|authorization)\s*[=:]\s*(?!\[REDACTED\]|Bearer\b)\S+/gi, '$1=[REDACTED]')
-    .replace(/\b[A-Za-z0-9+/=_-]{32,}\b/g, '[REDACTED]')
+    .replace(/\b[A-Za-z0-9+/=_-]{32,}\b/g, '[REDACTED]'))
     .replace(/\s+/g, ' ')
     .trim();
   return clean.length > cap ? `${clean.slice(0, cap)}…` : clean;

@@ -15,11 +15,12 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
-import { mkdir, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { launchHeadlessBrowser } from './launch-edge.mjs';
 import { createBoundedTeardown } from './teardown.ts';
+import { readErrorLogTail } from '../../server/error-log.ts';
 
 const evidenceDir = process.env.CA_EVIDENCE_DIR?.trim() || join(tmpdir(), 'r26-82a-antigravity-evidence');
 
@@ -324,4 +325,38 @@ test('REQ-07: 离线/缓存降级——断连横幅与离线徽标像素可见�
   await shot(page, 'offline-degradation.png');
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test('AG-R1: 主机降级 error.log 面板展示行零主目录——真实漏斗 readErrorLogTail + 真实渲染像素可见', { timeout: 60000 }, async () => {
+  const { page, errors } = await openPage('screen');
+  // 真实服务端漏斗：临时目录写入含真实主目录路径的 error.log，经 readErrorLogTail 读取面板展示行。
+  const dir = await mkdtemp(join(tmpdir(), 'ag-140a-ui-'));
+  try {
+    await mkdir(join(dir, 'logs'), { recursive: true });
+    await writeFile(
+      join(dir, 'logs', 'error.log'),
+      `2026-12-22T10:00:00.000000000+08:00 ERROR antigravity_tools_lib: lock exhausted at ${join(homedir(), '.antigravity', 'state.json')}\n`,
+      'utf8',
+    );
+    const tail = await readErrorLogTail(dir);
+    assert.equal(tail.present, true);
+    const snap = liveSnapshot();
+    snap.hostHealth = { degraded: true, consecutiveTemporaryCycles: 3, errorLog: tail };
+    await seed(page, snap);
+    await mount(page);
+    await page.getByText('服务端错误日志（脱敏尾部）：', { exact: true }).waitFor({ state: 'visible' });
+    await page.waitForFunction(() => document.body.textContent.includes('lock exhausted'));
+    const bodyText = await page.evaluate(() => document.body.textContent ?? '');
+    assert.ok(!bodyText.includes(homedir()), `面板不得泄漏真实主目录: ${bodyText.slice(0, 400)}`);
+    assert.ok(!bodyText.includes(basename(homedir())), `面板不得泄漏 OS 用户名: ${bodyText.slice(0, 400)}`);
+    assert.ok(!bodyText.includes(dir), `面板不得泄漏夹具临时路径: ${bodyText.slice(0, 400)}`);
+    assert.ok(bodyText.includes('~'), '主目录前缀归一为 ~ 可见');
+    const lineBox = await page.getByText(/lock exhausted/).first().boundingBox();
+    assert.ok(lineBox && lineBox.height > 0 && lineBox.width > 0, 'error.log 展示行像素可见');
+    await shot(page, 'ag-r1-errorlog-redacted.png');
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
