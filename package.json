@@ -29,7 +29,7 @@
     "verify:ui": "node --test tests/browser/*.test.mjs"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.22.2",
+    "@getpaseo/plugin": "0.22.3",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
@@ -44,7 +44,7 @@
     "zod": "4.6.7"
   },
   "dependencies": {
-    "@getpaseo/client": "0.22.2",
+    "@getpaseo/client": "0.22.3",
     "ws": "8.23.2"
   },
   "paseoGates": {

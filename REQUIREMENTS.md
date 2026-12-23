@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-23`（派单 152-B R59/R60：Windows 无桌面会话 WinCred win32=1312 结构化识别、账号页固定原因提示、自动切号暂停与凭据依赖动作统一拒绝、恢复自动解除；前次：派单 143-A AG01 statusUpdates 同步订阅包装）
+- 最后更新：`2026-12-23`（派单 152-A 前置：SDK `@getpaseo/client`/`@getpaseo/plugin` 精确对齐 `0.22.3`、运行底线保持 `>=0.22.2`；前次：派单 152-B R59/R60 WinCred win32=1312 凭据提示）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -314,6 +314,7 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（派单 152-A 前置，基线 dev `aeab6fe` / v0.8.1，仅推 dev 不发版）：`package.json` 既有 `@getpaseo/client`（dependencies）、`@getpaseo/plugin`（devDependencies）精确升 `0.22.3`，`package-lock.json` 同步（`@getpaseo/protocol`/`relay` 随锁到 `0.22.3`）；`paseo-plugin.json` 的 `requirements.paseo` 保持 `>=0.22.2`（无新接口依赖）；`OVERVIEW.md` 现时态 SDK 叙述更新，历史实测/源码出处/变更记录全部保留。未改业务代码、版本号或母版脚本；本阶段只跑 typecheck、本机 0.22.3 宿主 build:check、check-docs 并按主控安排暂不跑完整套件/不发版。
 - `2026-12-23`（派单 152-B，R59/R60，基线 dev `2b5e2f9` / v0.8.1，仅推 dev 不发版；主控范围调整：A 0.22.3 对齐暂缓）：新增 REQ-13。`server/wincred.ts` 识别真实助手 `status=unavailable` + 白名单诊断 `win32=1312` → `SESSION0_UNAVAILABLE`/`win32Code` + 只读 `credentialAccess`，仅成功实际探测或其他真实错误清空，失败负缓存保留结构化字段并沿用原退避/日志节流；`shared/credential-access.ts` 固定文案/结构化视图，`shared/contracts.ts` 新增可选 `credentialAccess` 与 `quotaAutomation.status="paused-credentials"`；`server/credential-access.ts` 动作分类/守卫/竞态映射，`index.server.ts` 快照、自动恢复与自动切号门控、control 手动凭据动作同一拒绝原因、恢复自动解除；`client/view-state.ts credentialAccessNotice` + `client/accounts-screen.tsx` 顶部固定提示与自动切号“已暂停 · 无法读取凭据”。先红后绿：旧代码新增单测/纯函数 12 例多项红（旧实现把带 stderr 的助手替身判成 INVALID_RESPONSE、结构化字段/模块缺失、快照丢弃未知字段、旧 UI 10s 内无提示超时），证据 `artifacts/self-check-133/fix-152/logs/ag-red-session0-unit.log`、`ag-red-browser.log`（不入 Git）；修复后定向 12/12 绿 + 真实浏览器新增用例绿，桌面 1280×900 与移动 390×844 截图 7 张留存。既有 AG-01 退避/节流与全部旧断言零削弱；`tests/runtime-assets.test.ts` 最小 checkout 夹具仅补拷贝 wincred 新增的共享依赖 `shared/credential-access.ts`（加载闭包完整，无断言削弱）。
 - `2026-12-23`（派单 145-A，design-goal-state-machine 四点五节第 9 条 R56 切号事实，基线 dev `b6daed8` / v0.8.1，只写本仓、仅推 dev 不发版）：REQ-10 增补第 6 条。`switch-guard.json` 新增可选 `lastSwitch:{id,at}`（事务编号+完成时间，零账号信息，旧字段/version 1 不变）；仅切号事务账本成功落定 `ready` 且原始账号与最终账号不同才由 `onSwitchSucceeded`→`SwitchGuardWriter.recordSuccessfulSwitch` 写入，手动/自动均覆盖，失败/取消/recovery 关闸/续跑落定/同账号重新登录不更新；writer 读回旧事实并在 update/心跳/dispose 原样保留，同 id 幂等。
 - `2026-12-22`（派单 143-A AG01，audit-142-z1 §3.2 必修，基线 dev `2ee6959` / v0.8.1，仅推 dev 不发版）：`statusUpdates` 服务端订阅不再经 async `wrapPluginHandler`（旧路径宿主 Promise 微任务解析 undefined → 立即 `close`/abort → pushLoop 见 aborted 返回、实时快照 0 送达）。`server/rpc-boundary.ts` 新增 `wrapPluginSubscription`（同步原样返回清理函数/undefined，同步抛错经 `sanitizeRpcError` 脱敏）与 `wrapPluginContractHandler`（`"event" in contract` 选同步、否则既有 async）；`index.server.ts` `handleSanitized` 改用契约路由，将 `accounts.status` 处理器抽为可注入导出的 `createStatusUpdatesHandler`（推流语义不变，显式同步返回幂等清理函数：删订阅者+清 keep-alive 定时器）。新增 `tests/subscription-boundary-ag01.test.ts` 7 例 + `tests/host-doubles/plugin-subscription-handlers-0222.ts` 忠实真实 0.22.2 生命周期替身；另以解包真实 `subscription-handlers.js` 驱动行为探针。先红后绿：旧代码探针 `result → subscription.closed`、0 快照；新增测试模块因导出缺失红；修复后定向 7/7 绿 + 真实模块探针 GREEN（持续 4 帧、释放后 0 帧、清理恰 1 次）。REQ-07 增补验收场景 4 并绑定 7 条，REQ-11 增补验收场景 7。证据 `artifacts/self-check-133/fix-143a/`（不入 Git）。

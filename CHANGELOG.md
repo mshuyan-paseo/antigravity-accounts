@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 派单 152-A 前置（SDK 精确对齐 Paseo 0.22.3，仅推 dev 不发版）
+
+- `package.json` 中既有的 `@getpaseo/client`（dependencies）与 `@getpaseo/plugin`（devDependencies）由精确 `0.22.2` 升至精确 `0.22.3`，同步 `package-lock.json`（连带锁定的 `@getpaseo/protocol`、`@getpaseo/relay` 同为 `0.22.3`，其余依赖不动）。`paseo-plugin.json` 的 `requirements.paseo` 保持 `>=0.22.2`：0.22.2→0.22.3 的 plugin/client/protocol/relay 除各自 package.json 外逐字节相同，本仓没有依赖新接口；server 侧差异仅 Claude 模型清单、一处 Claude 报错正则、claude-agent-sdk 版本与 Mistral 用量，不涉及本仓业务代码。`OVERVIEW.md` 现时态 SDK 叙述同步为 `0.22.3`，历史记录保留。未改运行时业务代码、版本号或 `scripts/` 母版。
+
 ### 派单 152-B（R59/R60：WinCred 1312 无桌面会话凭据提示与暂停门控，仅推 dev 不发版）
 
 - **结构化识别**：`server/wincred.ts` 仅在凭据助手返回 `status=unavailable` 且白名单诊断精确为 `credential-helper win32 … win32=1312` 时，抛 `WinCredError.code="SESSION0_UNAVAILABLE"`、`win32Code=1312`，并由 `WinCredService.credentialAccess` 只读给出 `{status:"session0-unavailable",win32Code:1312}`；实际读取成功（含 null 未登录）或其他真实错误自动清空，未登录、普通 UNAVAILABLE、其他 win32 码、噪声 stderr 与写入 `unknown-result` 均不置位。失败负缓存命中保留原结构化 code/win32 与 `fromFailureCache:true`，沿用既有 15/30/60/120/300 秒退避与首条+每第 10 条日志节流，不新增助手拉起或日志刷屏；`WinCredRunner` 注入替身新增可选 `{stdout,stderr}` 返回形状（旧纯字符串替身完全兼容）。
