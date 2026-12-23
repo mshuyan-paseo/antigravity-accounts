@@ -844,7 +844,6 @@ async function runAcp(resolvedPath) {
     // 先推进代号再终止旧子进程：旧子进程的 close/ stdout 一律按过期代号忽略。
     childGen += 1;
     terminateChild(oldChild, oldLogPath);
-    st.attempt += 1;
     st.phase = 'backoff';
     st.bufferedLines = [];
     st.bufferedBytes = 0;
@@ -864,6 +863,9 @@ async function runAcp(resolvedPath) {
         return;
       }
       spawnAgyChild();
+      // 154-C：只有真正调用 spawnAgyChild() 拉起下一子进程时才计入新尝试；退避中预算耗尽不递增，
+      // 结算文案/失败事件只反映实际拉起过的尝试次数。首次尝试在进入本函数前已计为 1。
+      st.attempt += 1;
       st.phase = 'reinit';
       const initId = `or-init:${childGen}:${randomUUID()}`;
       st.innerInitKey = keyOf(initId);

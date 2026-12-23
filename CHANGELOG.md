@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 派单 154-C 补修（open-retry 尝试计数只在实际拉起子进程时递增，独立提交，仅推 dev 不发版）
+
+- **根因**：`runtime/agy-bridge.mjs` 的 `startOpenRetryBackoff` 在退避定时器之前就 `st.attempt += 1`。若退避期间总预算耗尽，定时器醒来 `rem <= 0` 分支直接 `settleOpenRetryFailure(..., "open-retry-budget-exhausted")` 并终止旧子进程，并未调用 `spawnAgyChild()` 拉起新尝试，却按已递增的 `st.attempt` 在 `retry/failed` 事件与错误文案中虚报“已尝试 2 次”（实际只拉起初始 1 个子进程）。
+- **修法**：把 `st.attempt += 1` 从退避调度处移到退避定时器内、紧随实际 `spawnAgyChild()` 调用之后；`rem <= 0`、取消、closing/父断开等未拉起新子进程的路径不再增加计数。读取点逐一核对保持语义：初始 `attempt:1`；`openRetryCanRetry` 仍以 `st.attempt <= maxRetries` 判定（`maxRetries=2` 共 3 次实际尝试、`maxRetries=1` 共 2 次）；`openRetryBackoffWaitMs` 仍按 `backoffMs[attempt-1]` 取当前已失败尝试对应的退避档；`startOpenRetryBackoff` 的 `retry` 日志仍记刚失败的实际序号；`recovered`、`settleOpenRetryFailure` 的 `failed` 事件与错误文案均按实际拉起次数；`phase`/`open-retry-event` 结构不变。重试上限、各档退避时长、取消/关闭行为零改动。
+- **先红后绿**：`tests/open-model-config-retry.test.ts` 新增场景5c，使用 `tests/helpers/virtual-clock-preload.mjs`（仅 `AGY_TEST_CLOCK_FILE` 生效）驱动真实 bridge/fake 子进程：真实退避 3000ms、虚拟预算 10000ms，初始降级并进入退避后由测试把共享虚拟时钟推进到 `startedAt+budget`；旧代码失败在“未拉起新子进程时文案必须是已尝试 1 次”（实际虚报 2 次），红基线 `artifacts/self-check-133/fix-154/evidence-c/red-baseline-154c-openretry-backoff.log`；修复后 `green-154c-openretry-backoff.log` 通过：fake 子进程计数文件=1、错误文案含“已尝试 1 次”且不含“已尝试 2 次”、`failed={attempt:1,maxAttempts:3,retryable:true,reason:"open-retry-budget-exhausted"}`、`retry` 事件一次 `attempt=1,backoffMs=3000`。同一用例子例 b：`AGY_OPEN_RETRY_MAX=1` 正常拉起第 2 个子进程后耗尽，仍报“已尝试 2 次”、计数=2、`failed.attempt=2,maxAttempts=2`。修复后完整 `tests/open-model-config-retry.test.ts` **15 pass / 1 既有 Windows SIGTERM skip / 0 fail（65.48s）**，既有场景1/5/6/补充全保持绿。
+- **嵌入与文档**：`npm run generate:runtime` 重新生成 `server/runtime-assets.generated.ts`（`runtime/private-text-redaction.mjs` 无差异）；`node scripts/embed-runtime.mjs --check`、`node --check runtime/agy-bridge.mjs`、`npm run typecheck` 均 exit 0。REQ-14 新增并绑定场景5c；152-A 前置记录的产品边界标注已由本次独立补修解决。
+
 ### 派单 154-C（C-01：唯一“切换成功落定”函数补齐 recovery→ready 三出口的 `lastSwitch`，仅推 dev 不发版）
 
 - **根因（终审只读复现）**：`lastSwitch` 通知原只在普通成功路径 `#reloadAndVerify.settleSuccess()`；`#handleIncompleteReload` 的账号运行时鉴权健康自动隔离、部分恢复重试耗尽自动隔离，以及手动 `skipUnverifiedRecovery()` 三处都直接把账本写成 `phase:"ready"`、释放闸门并触发续跑，却从未调用 `onSwitchSucceeded`。守卫写入器只能保留旧事实，必须等插件重启 `initialize()` 才补写；在运行期新工作台看到的仍是旧编号/空，真实成功的恢复切号不会被识别为一次切换。

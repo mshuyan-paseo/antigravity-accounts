@@ -263,6 +263,60 @@ test("A4 场景5: 重试耗尽/预算超限以清晰脱敏错误结算，附尝�
   assert.equal(await h2.attemptCount(), 2);
 });
 
+test("A4 场景5c（154-C）: 退避中预算耗尽只计已实际拉起的子进程；正常重试仍报实际尝试次数", async (t) => {
+  // a) 退避期间预算耗尽：虚拟时钟只在初始（第 1 次）尝试已降级、退避定时器已挂起后推进到预算终点。
+  //    定时器醒来 rem<=0，不调用 spawnAgyChild、不拉起第 2 个子进程，因此结算只能是“已尝试 1 次”。
+  const virtualStart = 3_000_000;
+  const virtualBudget = 10_000;
+  const h = await setup(t, {
+    TEST_OPEN_DEGRADE_ATTEMPTS: "9", TEST_OPEN_FAIL_LOG: TLS_FAILURE,
+    AGY_OPEN_RETRY_BUDGET_MS: String(virtualBudget), AGY_OPEN_RETRY_BACKOFF_MS: "3000",
+  }, fakeOpenRetry, { virtualClockStart: virtualStart });
+  h.send({ id: 1, method: "initialize", params: {} });
+  await h.waitFrame(1);
+  h.send({ id: 2, method: "session/new", params: {} });
+  await waitFor(() => h.openRetryEvents.some((e) => e.event === "retry"), 5_000);
+  const retry = h.openRetryEvents.find((e) => e.event === "retry")!;
+  assert.equal(retry.attempt, 1, "首个降级尝试之后才安排重试");
+  assert.equal(retry.backoffMs, 3000, "退避时长取第一档配置");
+  assert.equal(retry.maxAttempts, 3);
+  assert.equal(await h.attemptCount(), 1, "退避期间尚未拉起第二个子进程");
+  // 在真实退避窗口内把共享虚拟时钟推进到 startedAt+budget：下一次定时器醒来 rem<=0。
+  await writeFile(join(h.dir, ".test-virtual-clock"), String(virtualStart + virtualBudget));
+  const res = await h.waitFrame(2, 12_000);
+  assert.equal(res.error?.code, -32000);
+  assert.ok(res.error.message.includes("已尝试 1 次"), "未拉起新子进程时文案必须是已尝试 1 次");
+  assert.ok(!res.error.message.includes("已尝试 2 次"), "不得把未发生的重试计入尝试次数");
+  assert.equal(await h.attemptCount(), 1, "只拉起过初始 1 个子进程");
+  const failed = h.openRetryEvents.find((e) => e.event === "failed")!;
+  assert.equal(failed.attempt, 1, "失败事件同样只记已实际尝试的 1 次");
+  assert.equal(failed.maxAttempts, 3);
+  assert.equal(failed.retryable, true);
+  assert.equal(failed.reason, "open-retry-budget-exhausted");
+  assert.equal(h.openRetryEvents.filter((e) => e.event === "retry").length, 1);
+
+  // b) 正常重试不受影响：maxRetries=1 → 实际拉起第 2 个子进程并再次降级，重试上限耗尽后报“已尝试 2 次”。
+  const h2 = await setup(t, {
+    TEST_OPEN_DEGRADE_ATTEMPTS: "9", TEST_OPEN_FAIL_LOG: TLS_FAILURE,
+    AGY_OPEN_RETRY_MAX: "1", AGY_OPEN_RETRY_BACKOFF_MS: "30",
+  });
+  h2.send({ id: 1, method: "initialize", params: {} });
+  await h2.waitFrame(1);
+  h2.send({ id: 2, method: "session/new", params: {} });
+  const res2 = await h2.waitFrame(2, 12_000);
+  assert.equal(res2.error?.code, -32000);
+  assert.ok(res2.error.message.includes("已尝试 2 次"), "正常重试仍按实际拉起的 2 次尝试结算");
+  assert.equal(await h2.attemptCount(), 2, "初始 1 次 + 正常重试 1 次");
+  const failed2 = h2.openRetryEvents.find((e) => e.event === "failed")!;
+  assert.equal(failed2.attempt, 2);
+  assert.equal(failed2.maxAttempts, 2);
+  const retries2 = h2.openRetryEvents.filter((e) => e.event === "retry");
+  assert.equal(retries2.length, 1);
+  assert.equal(retries2[0]!.attempt, 1);
+  assert.equal(retries2[0]!.backoffMs, 30);
+  assert.equal(retries2[0]!.maxAttempts, 2);
+});
+
 test("A4 场景6a: 退避期间用户取消干净中止——结算 cancelled、终止子进程、清理定时器/日志、不再重试", async (t) => {
   const h = await setup(t, { TEST_OPEN_DEGRADE_ATTEMPTS: "1", TEST_OPEN_FAIL_LOG: TLS_FAILURE, AGY_OPEN_RETRY_BACKOFF_MS: "1500" });
   h.send({ id: 1, method: "initialize", params: {} });
