@@ -64,6 +64,8 @@ test("loaded runtime ignores the stale config after deleting its checkout", asyn
     }
     // 派单 144-A AG04：error-log 的脱敏权威改为共享模块，最小 checkout 必须同时携带它。
     await copyFile(new URL("../shared/private-text-redaction.ts", import.meta.url), join(sharedDir, "private-text-redaction.ts"));
+    // 派单 152-B R59：wincred.ts 读取结构化凭据状态常量/类型的共享权威模块。
+    await copyFile(new URL("../shared/credential-access.ts", import.meta.url), join(sharedDir, "credential-access.ts"));
     for (const name of ["linux-cred-helper.py", "WinCredHelper.cs", "agy-bridge.mjs", "private-text-redaction.mjs"]) {
       await writeFile(join(runtime, name), "obsolete checkout asset");
     }

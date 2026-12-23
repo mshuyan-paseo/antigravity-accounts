@@ -1,4 +1,5 @@
 import { accountUnavailabilityKinds, readFailureKinds, safeGoogleAccountUrl } from "./account-health.ts";
+import { CREDENTIAL_SESSION0_STATUS, CREDENTIAL_SESSION0_WIN32 } from "./credential-access.ts";
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
@@ -27,7 +28,7 @@ const quotaMonitorSchema = z.object({
 
 const quotaAutomationSchema = z.object({
   enabled: z.boolean(),
-  status: z.enum(["off", "watching", "blocked", "recommended", "switching", "cooldown"]),
+  status: z.enum(["off", "watching", "blocked", "recommended", "switching", "cooldown", "paused-credentials"]),
   reason: z.string().optional(),
   recommendedAccountId: z.string().optional(),
   standbyAccountId: z.string().optional(),
@@ -84,6 +85,15 @@ const hostHealthSchema = z.object({
   }).optional(),
 });
 
+/**
+ * 派单 152-B（R59/R60）：Windows 凭据读取被环境阻塞的结构化状态。仅当 WinCred 助手明确返回
+ * win32=1312 时出现；未登录、偶发读取失败或其他错误不输出该字段（旧快照缺省仍合法）。
+ */
+const credentialAccessSchema = z.object({
+  status: z.literal(CREDENTIAL_SESSION0_STATUS),
+  win32Code: z.literal(CREDENTIAL_SESSION0_WIN32),
+});
+
 export const accountSchema = z.object({
   id: z.string(),
   email: z.string(),
@@ -130,6 +140,7 @@ export const snapshotSchema = z.object({
   quotaAutomation: quotaAutomationSchema.optional(),
   quotaRefresh: quotaRefreshSchema.optional(),
   hostHealth: hostHealthSchema.optional(),
+  credentialAccess: credentialAccessSchema.optional(),
 });
 
 const operationSchema = z.object({

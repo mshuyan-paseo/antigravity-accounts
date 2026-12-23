@@ -1,4 +1,5 @@
 import { accountHealthLabels, accountUnavailabilityKinds, displayedUnavailability, READ_FAILURE_GUIDANCE, readFailureLabels, safeGoogleAccountUrl } from "../shared/account-health.ts";
+import { CREDENTIAL_SESSION0_MESSAGE, isSession0CredentialAccess } from "../shared/credential-access.ts";
 import type { Snapshot } from "../shared/contracts";
 import { isWeeklyAccountWindowLabel, remainingPercent } from "../shared/quota-summary.ts";
 
@@ -137,6 +138,16 @@ export function accountReadFailurePresentation(account?: Snapshot["accounts"][nu
     guidance: READ_FAILURE_GUIDANCE,
     nextRetryAt: failure.nextRetryAt,
   };
+}
+
+/**
+ * 派单 152-B（R59/R60）：仅当服务端快照携带结构化 `{status:"session0-unavailable",win32Code:1312}`
+ * 时展示固定原因；未登录、偶发读取失败、缺省旧快照或其他状态一律不显示该提示。
+ */
+export function credentialAccessNotice(snapshot?: Pick<Snapshot, "credentialAccess"> | null) {
+  return isSession0CredentialAccess(snapshot?.credentialAccess)
+    ? { message: CREDENTIAL_SESSION0_MESSAGE }
+    : undefined;
 }
 
 function refreshAccountSummary(report: QuotaRefreshReport, accounts: readonly Snapshot["accounts"][number][]): string {

@@ -12,6 +12,7 @@ import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
+import { credentialSession0Error, guardCredentialDependentAction, isCredentialSession0Blocked } from "./server/credential-access.ts";
 import { readErrorLogTail, sanitizeDisplayText, sanitizeLogText } from "./server/error-log.ts";
 import { wrapPluginContractHandler } from "./server/rpc-boundary.ts";
 import { hostHealthLogLine } from "./server/host-health.ts";
@@ -1346,7 +1347,9 @@ export default function contribute(server: PluginServerContext) {
 
       if (!exclusive && !authorization && !engine.inFlight) {
         await reconcileLaunchMode();
-        if (launchManaged()) {
+        // 派单 152-B（R60）：WinCred win32=1312 是环境阻塞，自动恢复/自动切号不得发起；
+        // 仅真实成功探测（自动退避到期或用户手动凭据动作）清空该状态后才恢复自动路径。
+        if (launchManaged() && !isCredentialSession0Blocked(wincred.credentialAccess)) {
           await engine.maybeAutoRecover().catch(() => undefined);
         }
         activeEmail = await readActiveEmailForTick(activeEmail);
@@ -1507,7 +1510,9 @@ export default function contribute(server: PluginServerContext) {
             nextDelay = Math.min(nextDelay, UNCONFIRMED_NOTICE_POLL_MS);
           }
 
-          if (stateStore.current.autoSwitchEnabled && !engine.inFlight &&
+          // 派单 152-B（R60）：即使 activeEmail 仍有上一次成功缓存，只要凭据读取被 1312 阻塞，
+          // 就不得评估或发起任何自动切号；恢复可读清除状态后下一轮 tick 自动继续。
+          if (stateStore.current.autoSwitchEnabled && !isCredentialSession0Blocked(wincred.credentialAccess) && !engine.inFlight &&
               (!engine.transaction || ["ready", "canceled"].includes(engine.transaction.phase))) {
             if (Date.now() < autoSwitchBackoffUntil) {
               nextDelay = Math.min(nextDelay, TICK_NORMAL_MS);
@@ -1900,10 +1905,16 @@ export default function contribute(server: PluginServerContext) {
         ? lastDecision
         : null;
     const autoBackingOff = autoEnabled && !engine.inFlight && Date.now() < autoSwitchBackoffUntil;
+    // 派单 152-B（R59/R60）：结构化凭据状态来自 WinCredService 单一权威；仅 1312 存在该字段。
+    // 凭据阻塞不是“操作失败”：自动切号单列 paused-credentials（优先于推荐/冷却/监控中），
+    // 页面显示固定原因；未登录/普通读取失败不会进入此分支。
+    const credentialAccess = wincred.credentialAccess;
+    const credentialBlocked = isCredentialSession0Blocked(credentialAccess);
 
     const autoRecovering = Boolean(autoEnabled && !engine.inFlight && tx?.phase === "recovery");
     const autoStatus: NonNullable<Snapshot["quotaAutomation"]>["status"] =
       !autoEnabled ? "off"
+      : credentialBlocked ? "paused-credentials"
       : engine.inFlight && tx?.auto ? "switching"
       : autoRecovering ? "blocked"
       : cooling && decisionForActive?.reasonCode === "cooldown" ? "cooldown"
@@ -1944,12 +1955,14 @@ export default function contribute(server: PluginServerContext) {
       quotaAutomation: {
         enabled: autoEnabled,
         status: autoStatus,
-        reason: autoRecovering
+        reason: credentialBlocked
+          ? "Windows 登录凭据当前不可读，自动切换已暂停；恢复可读后自动继续。"
+          : autoRecovering
           ? (tx?.detail || "切号未完成，正在自动重试或重新选号。")
           : autoBackingOff
           ? (lastAutoSwitchError || "自动切换暂未完成，稍后将自动重试。")
           : decisionForActive?.reasonText,
-        recommendedAccountId: eligibleId(tx?.auto && engine.inFlight ? tx.accountId : decisionForActive?.targetAccountId),
+        recommendedAccountId: credentialBlocked ? undefined : eligibleId(tx?.auto && engine.inFlight ? tx.accountId : decisionForActive?.targetAccountId),
         standbyAccountId: eligibleId(decisionForActive?.standbyAccountId) ?? eligibleId(previewStandby?.accountId),
         checkedAt: activeMonitor.checkedAt,
         nextRecoveryAt: decisionForActive?.nextRecoveryAt
@@ -1961,6 +1974,7 @@ export default function contribute(server: PluginServerContext) {
       },
       quotaRefresh: quotaStore.refreshView(),
       hostHealth,
+      ...(credentialBlocked ? { credentialAccess } : {}),
       sessions: sessionsCache.filter((s) => !s.archived).map((s) => {
         const b = bridgeByAgent.get(s.id);
         const sessionResumes = state.pendingResumes.filter((r) => r.agentId === s.id);
@@ -2156,6 +2170,9 @@ export default function contribute(server: PluginServerContext) {
     if (exclusive) throw new Error("已有账号管理操作正在运行。");
     exclusive = true;
     try {
+      // 派单 152-B（R60）：需要本机凭据的手动操作（切换/添加账号/恢复/移除等）在阻塞时先强制
+      // 实测；仍为 1312 统一给出固定原因，恢复可读则自动解除并放行。非凭据动作不进入守卫。
+      await guardCredentialDependentAction(input.action, wincred.credentialAccess, () => wincred.readEmail({ force: true }));
       let authorizationUrl: string | undefined;
       let authorizationClaim: string | undefined;
       const pickAccount = () => {
@@ -2286,6 +2303,9 @@ export default function contribute(server: PluginServerContext) {
       const switching = input.action === "switch" || input.action === "retry";
       return { snapshot: await buildSnapshot(!switching), authorizationUrl, authorizationClaim };
     } catch (error) {
+      // 竞态兜底：任何路径冒出的结构化 1312 都归一为固定中文原因；其他错误不套用此提示。
+      const session0 = credentialSession0Error(error);
+      if (session0) throw session0;
       if (error instanceof BackendError) {
         throw new Error(error.code === "UNKNOWN_RESULT" ? "账号服务未确认结果，请核对后重试。" : "本机账号服务请求未完成。");
       }

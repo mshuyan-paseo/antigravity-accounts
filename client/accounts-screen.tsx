@@ -9,6 +9,7 @@ import { useStatusSubscription } from "./use-status-subscription";
 import {
   accountGridSlots, accountHealthPresentation, accountQuotaRefreshPresentation, accountReadFailurePresentation,
   activeQuotaPresentation, authorizationCompletion,
+  credentialAccessNotice,
   extractSafeControlError, formatConsumed, formatRelativeReset, formatRemaining,
   groupAccountQuotaWindows, hostHealthPresentation, isGoogleAuthorizationUrl,
   phaseLabel, quotaAutomationPresentation, quotaRefreshPresentation, remainingPercent, selectNewestSnapshot,
@@ -313,6 +314,7 @@ function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: Plug
   });
   const quotaAutomation = snapshot && quotaAutomationPresentation(snapshot, { disconnected: connectionError, pending });
   const hostDegraded = snapshot ? hostHealthPresentation(snapshot) : undefined;
+  const credentialNotice = snapshot ? credentialAccessNotice(snapshot) : undefined;
 
   const activeAccount = useMemo(() => {
     if (!snapshot?.activeEmail) return undefined;
@@ -416,6 +418,17 @@ function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: Plug
             <View style={styles.bannerBody}>
               <Icon name="AlertCircle" size={16} color={theme.colors.statusDanger} />
               <Text style={[styles.body, styles.dangerText, styles.bannerText]}>{actionError}</Text>
+            </View>
+          </View>
+        )}
+
+        {credentialNotice && (
+          <View testID="credential-access-notice" style={[styles.banner, styles.bannerWarning]} accessibilityLiveRegion="polite">
+            <View style={styles.bannerBody}>
+              <Icon name="KeyRound" size={16} color={theme.colors.statusWarning} />
+              <View style={styles.bannerCopy}>
+                <Text style={[styles.body, styles.bannerText]}>{credentialNotice.message}</Text>
+              </View>
             </View>
           </View>
         )}
@@ -874,9 +887,10 @@ function ActiveHeroCard({
   const autoLabels: Record<NonNullable<typeof automation>["status"], string> = {
     off: "已关闭", offline: "离线", watching: "监控中",
     blocked: "等待中", recommended: "准备切号", switching: "切号中", cooldown: "冷却中",
+    "paused-credentials": "已暂停 · 无法读取凭据",
   };
   const autoDotColor = !automation || automation.status === "off" || automation.status === "offline" ? theme.colors.foregroundMuted
-    : automation.status === "blocked" ? theme.colors.statusWarning
+    : automation.status === "blocked" || automation.status === "paused-credentials" ? theme.colors.statusWarning
     : automation.status === "recommended" || automation.status === "switching" ? theme.colors.accent
     : theme.colors.statusSuccess;
 

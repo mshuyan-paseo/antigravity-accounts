@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-22`（派单 143-A AG01：statusUpdates 订阅改用同步包装并返回幂等清理函数，真实 0.22.2 订阅生命周期回归；前次：派单 140-A 补充双层路径脱敏 + 20 条统一验收样例夹具）
+- 最后更新：`2026-12-23`（派单 152-B R59/R60：Windows 无桌面会话 WinCred win32=1312 结构化识别、账号页固定原因提示、自动切号暂停与凭据依赖动作统一拒绝、恢复自动解除；前次：派单 143-A AG01 statusUpdates 同步订阅包装）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -279,6 +279,32 @@
   - `tests/bounded-wait.test.ts` :: `S2-W1 wiring: quota-review-rework uses the bounded wait`
   - `tests/browser/ui.test.mjs` :: `A3/L1: 移动端设置入口在忠实 PageLayout 壳体内无 flex:1 塌陷`
 
+### REQ-13：Windows 无桌面后台会话读不到凭据时说明原因并暂停凭据依赖操作（R59/R60，派单 152-B）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-23 `artifacts/self-check-133/dispatch-152.md` §B R59/R60，经主控变更改为分批发版、本仓单独收口；现场：笔记本 Paseo 运行在 Windows 会话 0 无桌面，WinCred 恒返回 1312，页面仅“操作未完成，请刷新状态后重试。”“尚未检测到生效中的本机登录账号”，自动切号仍“监控中”）。
+- 原始需求：① 服务端把 win32=1312 识别为单独的结构化状态，与“未登录（not-found/null）”“偶发读取失败（普通 UNAVAILABLE/其他 win32/超时/解析失败）”区分，并沿用现有失败退避与日志节流；② 页面显示一条明确提示：“Paseo 正运行在没有桌面的后台会话，Windows 不允许读取登录凭据。请在这台电脑的桌面上退出并重新打开 Paseo。”；③ 此状态下自动切号不得显示“监控中”，改为“已暂停 · 无法读取凭据”，自动切号本身不发起；手动切换、添加账号等需要凭据的操作给出同一原因，不再是笼统“操作未完成，请刷新状态后重试。”；④ 凭据恢复可读后自动解除，无需用户操作；⑤ 其他真实错误不得被套用这条提示。
+- 验收场景与真实宿主契约：
+  1. 服务端单一权威：`server/wincred.ts` 仅在助手返回 `status=unavailable` 且经白名单 `safeStderrTail` 过滤后的结构化诊断精确为 `credential-helper win32 <异常类型> win32=1312` 时，抛 `WinCredError.code="SESSION0_UNAVAILABLE"`、`win32Code=1312`，并在服务实例只读 `credentialAccess` 置 `{status:"session0-unavailable",win32Code:1312}`。读成功（含 null 未登录）或实际探测到其他错误即清空；普通 UNAVAILABLE、win32=5/13120/前导零、非结构化 stderr、`status=ok` 噪声、写入 `unknown-result` 均不置位。失败负缓存命中保留原结构化 code/win32 与 `fromFailureCache:true`，不新增探测、不刷日志、不清状态；真实探测成功自动清空。`WinCredRunner` 注入替身可返回纯 stdout（兼容旧测）或 `{stdout,stderr}` 真实双子进程形状。
+  2. 快照契约：`snapshotSchema.credentialAccess` 可选且仅接受 `{status:"session0-unavailable",win32Code:1312}`；旧快照缺省合法。`quotaAutomation.status` 新增独立 `paused-credentials`，阻塞时优先于 inFlight/recovery/backoff/cooldown/recommended/watching，原因为“Windows 登录凭据当前不可读，自动切换已暂停；恢复可读后自动继续。”，不输出推荐目标；恢复健康后回到既有 watching/off/等状态。
+  3. 自动切号门控：`runTick` 在 `wincred.credentialAccess` 为结构化阻塞时跳过 `engine.maybeAutoRecover()`，且自动切号分支在进入 `evaluateAutoSwitch`/`startSwitch(auto:true)` 前显式检查阻塞——即使 `activeEmail` 还缓存着上次成功账号也不发起；自动 `startSwitch` 仍只有被门控的这一处。恢复由既有 tick 退避到期真实探测成功或手动凭据动作 `force:true` 成功自动完成，无需用户操作/重启。
+  4. 手动动作统一原因：`server/credential-access.ts` 是唯一动作守卫（`index.server.ts` control 主 try 在所有需凭据分支前调用）。凭据依赖动作：`switch`、`retry`、`remove`、`authorize`、`submit-authorization`、`complete-authorization`、`skip-recovery`、`reload-session`；非凭据动作：`refresh`、`recheck`、`cancel`、`cancel-authorization`、`set-auto-switch`、`set-auto-continue`、`retry-resume` 不被拦截。阻塞时守卫以 `wincred.readEmail({force:true})` 实测一次：仍 1312 → 固定中文原因（无底层诊断/WinCred 前缀）；已恢复 → 服务状态自动清零并放行；其他错误 → 原样透传。control catch 对任何竞态冒出的结构化 1312 统一映射固定原因，其他 BackendError/中文校验/兜底逻辑不变。
+  5. 页面与交互：`client/view-state.ts credentialAccessNotice` 仅对结构化 1312 产出固定原文；`client/accounts-screen.tsx` 在桌面路由与移动设置入口共用的内容顶部渲染唯一 `credential-access-notice` 提示（`accessibilityLiveRegion="polite"`）。自动切号标题由 `paused-credentials` 映射为“自动切号 · 已暂停 · 无法读取凭据”（非“监控中”），状态点为警告色；恢复推送后提示自动消失并恢复“自动切号 · 监控中”。真实浏览器覆盖 1280×900 桌面与 390×844 移动端设置入口：提示像素可见、不越出视口、无横向溢出；真实点击“添加账号”与“切换账号→确认切换”后 toast/红色错误横幅显示同一固定原因，不出现“操作未完成，请刷新状态后重试。”；截图存 `artifacts/self-check-133/fix-152/ag-browser/`。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/credential-session0.test.ts` :: `R59-P1/R59-S1: 真实助手 stderr win32=1312 + status=unavailable 被识别为独立结构化错误，重启新实例同样识别`
+  - `tests/credential-session0.test.ts` :: `R59-E1/E2/B2: 未登录、偶发读取失败、其他 win32/畸形诊断/status=ok 噪声均不得套用 1312 状态`
+  - `tests/credential-session0.test.ts` :: `R60-E1/E2/S2 + R59-P1 write: 动作守卫只拦凭据依赖动作；阻塞时强制探测成功即放行，仍 1312 给同一中文原因，其他错误原样透传`
+  - `tests/credential-session0.test.ts` :: `R59-B1: 结构化 1312 沿用现有退避与日志节流——25 tick 有界探测、缓存命中保留结构化码且静默、恢复 1 条 info 清零后再败首条`
+  - `tests/credential-session0.test.ts` :: `R59-S2/R59-E3: 可读→1312→可读——15s 成功缓存内不误报，TTL 到期实际失败才阻塞，实际成功自动清除，非 1312 实际错误不冒用提示`
+  - `tests/credential-session0.test.ts` :: `R59-P2/R60-B2: snapshotSchema 携带结构化凭据状态，只接受 1312 枚举；旧快照缺省仍合法`
+  - `tests/credential-session0-wiring.test.ts` :: `R60-E3/R60-S3 wiring: 1312 阻塞优先于 inFlight/决策，自动切号状态为 paused-credentials，且不发起 maybeAutoRecover 或 startSwitch(auto:true)`
+  - `tests/credential-session0-wiring.test.ts` :: `R60-E1/E2 wiring: control 凭据动作在唯一主 try 内先过 guard，且 catch 将任何竞态 1312 错误统一映射为固定原因（其他错误不映射）`
+  - `tests/credential-session0-wiring.test.ts` :: `R59-P2 wiring: buildSnapshot 返回的 quotaAutomation/credentialAccess 经共享口径，不把普通读取失败或未登录当 1312`
+  - `tests/credential-access-view.test.mjs` :: `R60-P1/P3/B1: 只有结构化 1312 才产出固定原文提示，恢复/缺省/其他状态均不显示`
+  - `tests/credential-access-view.test.mjs` :: `R60-B1: extractSafeControlError 接受服务端固定中文原因，不替换为“操作未完成，请刷新状态后重试。”`
+  - `tests/credential-access-view.test.mjs` :: `R60-P1/P3/E4: 自动切号开启且 paused-credentials 时保留独立状态与原因，可关闭开关，不显示推荐/等待恢复时间`
+  - `tests/browser/ui.test.mjs` :: `R59/R60: WinCred 1312 结构化凭据提示——桌面与 390 宽移动真实布局、自动切号暂停、手动操作同一原因与恢复自动解除`
+
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
@@ -288,6 +314,7 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（派单 152-B，R59/R60，基线 dev `2b5e2f9` / v0.8.1，仅推 dev 不发版；主控范围调整：A 0.22.3 对齐暂缓）：新增 REQ-13。`server/wincred.ts` 识别真实助手 `status=unavailable` + 白名单诊断 `win32=1312` → `SESSION0_UNAVAILABLE`/`win32Code` + 只读 `credentialAccess`，仅成功实际探测或其他真实错误清空，失败负缓存保留结构化字段并沿用原退避/日志节流；`shared/credential-access.ts` 固定文案/结构化视图，`shared/contracts.ts` 新增可选 `credentialAccess` 与 `quotaAutomation.status="paused-credentials"`；`server/credential-access.ts` 动作分类/守卫/竞态映射，`index.server.ts` 快照、自动恢复与自动切号门控、control 手动凭据动作同一拒绝原因、恢复自动解除；`client/view-state.ts credentialAccessNotice` + `client/accounts-screen.tsx` 顶部固定提示与自动切号“已暂停 · 无法读取凭据”。先红后绿：旧代码新增单测/纯函数 12 例多项红（旧实现把带 stderr 的助手替身判成 INVALID_RESPONSE、结构化字段/模块缺失、快照丢弃未知字段、旧 UI 10s 内无提示超时），证据 `artifacts/self-check-133/fix-152/logs/ag-red-session0-unit.log`、`ag-red-browser.log`（不入 Git）；修复后定向 12/12 绿 + 真实浏览器新增用例绿，桌面 1280×900 与移动 390×844 截图 7 张留存。既有 AG-01 退避/节流与全部旧断言零削弱；`tests/runtime-assets.test.ts` 最小 checkout 夹具仅补拷贝 wincred 新增的共享依赖 `shared/credential-access.ts`（加载闭包完整，无断言削弱）。
 - `2026-12-23`（派单 145-A，design-goal-state-machine 四点五节第 9 条 R56 切号事实，基线 dev `b6daed8` / v0.8.1，只写本仓、仅推 dev 不发版）：REQ-10 增补第 6 条。`switch-guard.json` 新增可选 `lastSwitch:{id,at}`（事务编号+完成时间，零账号信息，旧字段/version 1 不变）；仅切号事务账本成功落定 `ready` 且原始账号与最终账号不同才由 `onSwitchSucceeded`→`SwitchGuardWriter.recordSuccessfulSwitch` 写入，手动/自动均覆盖，失败/取消/recovery 关闸/续跑落定/同账号重新登录不更新；writer 读回旧事实并在 update/心跳/dispose 原样保留，同 id 幂等。
 - `2026-12-22`（派单 143-A AG01，audit-142-z1 §3.2 必修，基线 dev `2ee6959` / v0.8.1，仅推 dev 不发版）：`statusUpdates` 服务端订阅不再经 async `wrapPluginHandler`（旧路径宿主 Promise 微任务解析 undefined → 立即 `close`/abort → pushLoop 见 aborted 返回、实时快照 0 送达）。`server/rpc-boundary.ts` 新增 `wrapPluginSubscription`（同步原样返回清理函数/undefined，同步抛错经 `sanitizeRpcError` 脱敏）与 `wrapPluginContractHandler`（`"event" in contract` 选同步、否则既有 async）；`index.server.ts` `handleSanitized` 改用契约路由，将 `accounts.status` 处理器抽为可注入导出的 `createStatusUpdatesHandler`（推流语义不变，显式同步返回幂等清理函数：删订阅者+清 keep-alive 定时器）。新增 `tests/subscription-boundary-ag01.test.ts` 7 例 + `tests/host-doubles/plugin-subscription-handlers-0222.ts` 忠实真实 0.22.2 生命周期替身；另以解包真实 `subscription-handlers.js` 驱动行为探针。先红后绿：旧代码探针 `result → subscription.closed`、0 快照；新增测试模块因导出缺失红；修复后定向 7/7 绿 + 真实模块探针 GREEN（持续 4 帧、释放后 0 帧、清理恰 1 次）。REQ-07 增补验收场景 4 并绑定 7 条，REQ-11 增补验收场景 7。证据 `artifacts/self-check-133/fix-143a/`（不入 Git）。
 - `2026-12-22`（派单 137-A，R46 集中根治，audit-136-z1 §3.1 立项，基线 dev `15855d0c` / v0.8.1，仅推 dev 不发版）：新增 REQ-12。① S1：`tests/browser/ui.test.mjs` after() 移植 session-workbench SW-01 有界收尾（新增 `tests/browser/teardown.ts`：每步 5s 超时帽 + SIGKILL 兜底 + closeAllConnections + 故障隔离，诊断 home 归一 ~ 经 sanitizeLogText 限长），根治负载下浏览器意外退出/keep-alive 连接致 verify:ui worker 永久挂起。② S2：新增 `tests/bounded-wait.ts` `waitForCondition`（完成/超时必清 interval），替换 `quota-review-rework.test.ts` 两处无界 setInterval joiner 等待（aborted 用例不再留残留句柄）；`package.json` test 补 `--test-timeout=120000`（卡死用例快失败，显式用例超时保留）。③ C1：`requirements.paseo` >=0.22.2（母版 137-M REQUIRED_PASEO 对齐，sync-gates --apply 同步门禁与共享连接模块）。先红后绿：旧代码 S2-W1 wiring 红 + S1 import 红 + 覆盖探针 6 项红 + 残留句柄实证红 + 无界收尾 watchdog 挂起实证，落盘 `artifacts/self-check-133/fix-137a/red-baseline-ag.log`（不入 Git）；修复后全门禁绿 + verify:ui 5/5，quota-review-rework B1 既有断言零削弱。

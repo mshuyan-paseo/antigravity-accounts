@@ -137,6 +137,41 @@ function staleSnapshot() {
   return snap;
 }
 
+/** 派单 152-B（R59/R60）：Windows Session 0 无桌面会话，WinCred 1312，尚未读到生效账号。 */
+const SESSION0_MESSAGE = 'Paseo 正运行在没有桌面的后台会话，Windows 不允许读取登录凭据。请在这台电脑的桌面上退出并重新打开 Paseo。';
+function session0Snapshot(revision = 10) {
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  const checkedAt = iso(now - 60_000);
+  const windows = (fiveHour, weekly) => [
+    { label: 'Gemini Models · 5h', remaining: fiveHour, resetAt: iso(now + 3_600_000) },
+    { label: 'Gemini Models · weekly', remaining: weekly, resetAt: iso(now + 86_400_000) },
+  ];
+  return {
+    epoch: 'e-cred', revision,
+    activeEmail: null, targetEmail: null,
+    phase: 'idle', message: '',
+    accounts: [
+      { id: 'a2', email: 'standby-low@example.test', label: '备用低', subscriptionTier: 'PRO', quota: { fetchedAt: checkedAt, windows: windows(90, 25) } },
+      { id: 'a3', email: 'standby-high@example.test', label: '备用高', subscriptionTier: 'PRO', quota: { fetchedAt: checkedAt, windows: windows(10, 85) } },
+    ],
+    sessions: [], operationId: null, ready: true, runtimeManaged: true, switchAllowed: true,
+    credentialAccess: { status: 'session0-unavailable', win32Code: 1312 },
+    quotaAutomation: {
+      enabled: true, status: 'paused-credentials',
+      reason: 'Windows 登录凭据当前不可读，自动切换已暂停；恢复可读后自动继续。',
+      checkedAt,
+    },
+  };
+}
+function recoveredSnapshot(revision = 11) {
+  const snap = liveSnapshot();
+  snap.epoch = 'e-cred';
+  snap.revision = revision;
+  snap.quotaAutomation = { enabled: true, status: 'watching', checkedAt: new Date().toISOString() };
+  return snap;
+}
+
 const seed = (page, snapshot) => page.evaluate((snap) => window.fixture.seedSnapshot(snap), snapshot);
 const mount = (page) => page.evaluate(() => window.fixture.mount());
 const shot = (page, name) => page.screenshot({ path: join(evidenceDir, name) });
@@ -358,5 +393,132 @@ test('AG-R1: 主机降级 error.log 面板展示行零主目录——真实漏�
   } finally {
     await page.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('R59/R60: WinCred 1312 结构化凭据提示——桌面与 390 宽移动真实布局、自动切号暂停、手动操作同一原因与恢复自动解除', { timeout: 120000 }, async () => {
+  const noticeSelector = '[data-testid="credential-access-notice"]';
+  const geometry = async (page) => page.evaluate((expected) => {
+    const notice = document.querySelector('[data-testid="credential-access-notice"]');
+    if (!notice) return null;
+    const text = [...notice.querySelectorAll('span')].find((el) => el.textContent === expected) ?? notice;
+    const rect = notice.getBoundingClientRect();
+    const textRect = text.getBoundingClientRect();
+    return {
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+      docScrollWidth: document.documentElement.scrollWidth, docClientWidth: document.documentElement.clientWidth,
+      notice: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height, scrollWidth: notice.scrollWidth, clientWidth: notice.clientWidth },
+      text: { left: textRect.left, right: textRect.right, top: textRect.top, bottom: textRect.bottom, width: textRect.width, height: textRect.height },
+    };
+  }, SESSION0_MESSAGE);
+
+  // ── 桌面 1280：提示 + 自动切号已暂停 + 恢复后自动解除 + 手动操作同一原因 ──
+  {
+    const { page, errors } = await openPage('screen', { width: 1280, height: 900 });
+    await seed(page, session0Snapshot(10));
+    await mount(page);
+    const notice = page.locator(noticeSelector).getByText(SESSION0_MESSAGE, { exact: true });
+    await notice.waitFor({ state: 'visible' });
+    assert.equal(await page.locator(noticeSelector).count(), 1, '桌面只显示一条 1312 明确提示');
+    const pausedTitle = page.getByText('自动切号 · 已暂停 · 无法读取凭据', { exact: true });
+    await pausedTitle.waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('自动切号 · 监控中', { exact: true }).count(), 0, '1312 状态下绝不显示监控中');
+    const desktopGeo = await geometry(page);
+    assert.ok(desktopGeo.notice.width > 0 && desktopGeo.notice.height > 0 && desktopGeo.text.height > 0, '桌面提示像素可见');
+    assert.ok(desktopGeo.notice.left >= 0 && desktopGeo.notice.right <= 1280.5, '桌面提示不越出视口');
+    assert.ok(desktopGeo.docScrollWidth <= desktopGeo.docClientWidth + 1, '桌面无横向溢出');
+    await shot(page, 'r60-desktop-1280-session0.png');
+
+    // 凭据恢复可读：服务端推送健康快照（无 credentialAccess → watching），无需点击任何按钮。
+    await page.evaluate((snap) => window.fixture.pushStatus(snap), recoveredSnapshot(11));
+    await page.locator(noticeSelector).waitFor({ state: 'detached' });
+    await page.getByText('自动切号 · 监控中', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal((await page.evaluate(() => document.body.textContent ?? '')).includes(SESSION0_MESSAGE), false, '恢复后提示自动消失');
+    assert.equal(await page.evaluate(() => window.fixture.controlCalls.length), 0, '恢复全程零用户操作/RPC');
+    await shot(page, 'r60-desktop-1280-recovered.png');
+
+    // 再次进入 1312 → 点击“添加账号”与“切换账号→确认切换”，服务端拒绝原因经真实 UI 错误出口展示。
+    await page.evaluate((snap) => window.fixture.pushStatus(snap), session0Snapshot(12));
+    await notice.waitFor({ state: 'visible' });
+    await page.evaluate((message) => window.fixture.failControl(message), SESSION0_MESSAGE);
+    await page.getByRole('button', { name: '添加账号', exact: true }).click();
+    await page.waitForFunction((expected) => window.fixture.toasts.some((t) => t.kind === 'error' && t.message === expected), SESSION0_MESSAGE);
+    await page.waitForFunction(() => window.fixture.controlCalls.some((c) => c.action === 'authorize'));
+    assert.equal(await page.getByText(SESSION0_MESSAGE, { exact: true }).count(), 2, '提示条 + 操作错误横幅各一条，均显示同一原因');
+    assert.equal((await page.evaluate(() => document.body.textContent ?? '')).includes('操作未完成，请刷新状态后重试。'), false, '添加账号不再给笼统失败');
+
+    await page.getByRole('button', { name: '切换账号', exact: true }).first().click();
+    const dialog = page.getByRole('dialog', { name: '确认切换账号' });
+    await dialog.waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '确认切换', exact: true }).click();
+    await page.waitForFunction((expected) => window.fixture.toasts.filter((t) => t.kind === 'error' && t.message === expected).length === 2, SESSION0_MESSAGE);
+    await page.waitForFunction(() => window.fixture.controlCalls.some((c) => c.action === 'switch'));
+    await dialog.waitFor({ state: 'detached' });
+    const desktopBody = await page.evaluate(() => document.body.textContent ?? '');
+    assert.ok(desktopBody.includes(SESSION0_MESSAGE));
+    assert.ok(!desktopBody.includes('操作未完成，请刷新状态后重试。'), '手动切换不再给笼统失败');
+    assert.equal(await page.getByText('自动切号 · 监控中', { exact: true }).count(), 0, '操作失败后仍保持已暂停，不显示监控中');
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-testid="screen-host"] [data-scrollview="true"]');
+      if (scroller) scroller.scrollTop = 0;
+    });
+    await shot(page, 'r60-desktop-1280-action-same-reason.png');
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // ── 390 宽移动端设置入口（忠实 PageLayout 自动高度壳体） ──
+  {
+    const { page, errors } = await openPage('settings', { width: 390, height: 844 });
+    await seed(page, session0Snapshot(10));
+    await mount(page);
+    const notice = page.locator(noticeSelector).getByText(SESSION0_MESSAGE, { exact: true });
+    await notice.waitFor({ state: 'visible' });
+    assert.equal(await page.locator(noticeSelector).count(), 1, '390 宽只显示一条 1312 提示');
+    const mobileGeo = await geometry(page);
+    assert.ok(mobileGeo.notice.width > 0 && mobileGeo.notice.height > 0 && mobileGeo.text.height > 0, '390 宽提示像素可见');
+    assert.ok(mobileGeo.notice.left >= 0 && mobileGeo.notice.right <= 390.5, `390 宽提示不越界: ${JSON.stringify(mobileGeo)}`);
+    assert.ok(mobileGeo.docScrollWidth <= mobileGeo.docClientWidth + 1, `390 宽无横向溢出: ${JSON.stringify(mobileGeo)}`);
+    assert.ok(mobileGeo.notice.scrollWidth <= mobileGeo.notice.clientWidth + 1, '提示容器内不横向溢出');
+    assert.ok(mobileGeo.text.right <= 390.5 && mobileGeo.text.left >= 0, '提示文字行盒留在 390 视口内');
+    await shot(page, 'r60-mobile-390-session0.png');
+
+    const pausedTitle = page.getByText('自动切号 · 已暂停 · 无法读取凭据', { exact: true });
+    await pausedTitle.waitFor({ state: 'visible' });
+    assert.equal(await page.getByText('自动切号 · 监控中', { exact: true }).count(), 0);
+    await pausedTitle.scrollIntoViewIfNeeded();
+    const pausedBox = await pausedTitle.boundingBox();
+    assert.ok(pausedBox && pausedBox.width > 0 && pausedBox.height > 0 && pausedBox.x >= 0 && pausedBox.x + pausedBox.width <= 390.5, `390 宽暂停文案完整可见: ${JSON.stringify(pausedBox)}`);
+    await shot(page, 'r60-mobile-390-auto-paused.png');
+
+    // 移动端恢复推送：提示与暂停自动解除。
+    await page.evaluate((snap) => window.fixture.pushStatus(snap), recoveredSnapshot(11));
+    await page.locator(noticeSelector).waitFor({ state: 'detached' });
+    await page.getByText('自动切号 · 监控中', { exact: true }).waitFor({ state: 'visible' });
+    await page.getByText('自动切号 · 监控中', { exact: true }).scrollIntoViewIfNeeded();
+    await shot(page, 'r60-mobile-390-recovered.png');
+
+    // 390 宽真实点击“添加账号”：同一固定原因可见且不溢出。
+    await page.evaluate((snap) => window.fixture.pushStatus(snap), session0Snapshot(12));
+    await page.locator(noticeSelector).waitFor({ state: 'visible' });
+    await page.evaluate((message) => window.fixture.failControl(message), SESSION0_MESSAGE);
+    await page.evaluate(() => {
+      const body = document.querySelector('[data-testid="settings-detail-scroll-body"]');
+      if (body) body.scrollTop = 0;
+    });
+    await page.getByRole('button', { name: '添加账号', exact: true }).click();
+    await page.waitForFunction((expected) => window.fixture.toasts.some((t) => t.kind === 'error' && t.message === expected), SESSION0_MESSAGE);
+    await page.waitForFunction(() => window.fixture.controlCalls.some((c) => c.action === 'authorize'));
+    assert.equal(await page.getByText(SESSION0_MESSAGE, { exact: true }).count(), 2, '390 宽错误横幅也显示同一原因');
+    const mobileAfter = await geometry(page);
+    assert.ok(mobileAfter.docScrollWidth <= mobileAfter.docClientWidth + 1, `390 宽错误态仍无横向溢出: ${JSON.stringify(mobileAfter)}`);
+    assert.ok((await page.evaluate(() => document.body.textContent ?? '')).includes('操作未完成，请刷新状态后重试。') === false, '390 宽添加账号也不是笼统失败');
+    await page.evaluate(() => {
+      const body = document.querySelector('[data-testid="settings-detail-scroll-body"]');
+      if (body) body.scrollTop = 0;
+    });
+    await shot(page, 'r60-mobile-390-action-same-reason.png');
+    assert.deepEqual(errors, []);
+    await page.close();
   }
 });

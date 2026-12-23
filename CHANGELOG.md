@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### 派单 152-B（R59/R60：WinCred 1312 无桌面会话凭据提示与暂停门控，仅推 dev 不发版）
+
+- **结构化识别**：`server/wincred.ts` 仅在凭据助手返回 `status=unavailable` 且白名单诊断精确为 `credential-helper win32 … win32=1312` 时，抛 `WinCredError.code="SESSION0_UNAVAILABLE"`、`win32Code=1312`，并由 `WinCredService.credentialAccess` 只读给出 `{status:"session0-unavailable",win32Code:1312}`；实际读取成功（含 null 未登录）或其他真实错误自动清空，未登录、普通 UNAVAILABLE、其他 win32 码、噪声 stderr 与写入 `unknown-result` 均不置位。失败负缓存命中保留原结构化 code/win32 与 `fromFailureCache:true`，沿用既有 15/30/60/120/300 秒退避与首条+每第 10 条日志节流，不新增助手拉起或日志刷屏；`WinCredRunner` 注入替身新增可选 `{stdout,stderr}` 返回形状（旧纯字符串替身完全兼容）。
+- **快照与自动切号**：`shared/contracts.ts` 新增可选 `credentialAccess`（严格 `session0-unavailable` + `1312`）与独立 `quotaAutomation.status="paused-credentials"`；`index.server.ts` 阻塞时输出结构化字段、暂停自动恢复 `maybeAutoRecover` 并在自动切号评估/`startSwitch(auto:true)` 前显式门控（即使 `activeEmail` 仍有上次成功缓存也不发起），状态优先于 switching/blocked/recommended/watching。恢复可读后由既有 tick 退避到期真实读取成功或手动凭据动作 `force:true` 成功自动清零状态，下一轮自动继续，无需用户操作/重启。
+- **手动动作同一原因**：新增 `shared/credential-access.ts`（固定原文唯一权威）与 `server/credential-access.ts`（动作分类/守卫/竞态映射）。`switch`、`retry`、`remove`、`authorize`、`submit-authorization`、`complete-authorization`、`skip-recovery`、`reload-session` 等凭据依赖动作在阻塞时先强制实测：仍 1312 统一抛出“Paseo 正运行在没有桌面的后台会话，Windows 不允许读取登录凭据。请在这台电脑的桌面上退出并重新打开 Paseo。”；已恢复则自动解除并放行；其他错误原样透传。刷新额度、开关自动切号、取消、重试续跑等非凭据动作不被拦截。
+- **页面**：`client/view-state.ts` 新增 `credentialAccessNotice`，`client/accounts-screen.tsx` 在桌面与移动共用的顶部显示唯一 `credential-access-notice` 明确提示；自动切号标题由独立状态映射为“已暂停 · 无法读取凭据”（非“监控中”），恢复推送后提示消失并恢复监控态。真实浏览器覆盖 1280×900 桌面与 390×844 移动设置入口，真实点击“添加账号”和“切换账号→确认切换”展示同一原因而非“操作未完成，请刷新状态后重试。”，截图留存 `artifacts/self-check-133/fix-152/ag-browser/`。
+- **测试与文档**：新增 `tests/credential-session0.test.ts`（6 例）、`tests/credential-session0-wiring.test.ts`（3 例）、`tests/credential-access-view.test.mjs`（3 例）与 `tests/browser/ui.test.mjs` R59/R60 真实浏览器用例；先红后绿（旧代码服务端/纯函数多项红与旧 UI 无提示超时，证据 `artifacts/self-check-133/fix-152/logs/ag-red-*.log`，不入 Git），修复后定向 12/12 + 浏览器绿；REQ-13 新增并绑定 13 条。未改 `runtime/`、依赖版本或 `scripts/` 母版；Paseo 0.22.3 对齐按主控变更暂缓。
+
 ### 派单 149（共享脱敏母版定稿同步 + bridge 运行时重新生成，仅推 dev 不发版）
 
 - 经 `sync-gates --apply --repos antigravity-accounts` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 同步后执行 `npm run generate:runtime` 重新生成 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`node scripts/embed-runtime.mjs --check` 通过；生成体与定稿母版擦除类型后的源码逐字节一致且已嵌入 bridge 资产。AG 日志/显示/bridge/maskEmails 出口沿用共享规则，全量门禁通过。

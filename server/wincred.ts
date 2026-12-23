@@ -8,6 +8,7 @@ import { safeStderrTail, subprocessFailure } from "./credential-diagnostics.ts";
 import { sanitizeLogText } from "./error-log.ts";
 import { LINUX_CRED_HELPER, WIN_CRED_HELPER } from "./runtime-assets.generated.ts";
 import { isMissingPath, renameAtomic, stageRuntimeFile } from "./runtime-paths.ts";
+import { CREDENTIAL_SESSION0_STATUS, CREDENTIAL_SESSION0_WIN32, type CredentialAccessView } from "../shared/credential-access.ts";
 
 const execFileAsync = promisify(execFile);
 const winCredHash = createHash("sha256").update(WIN_CRED_HELPER).digest("hex").slice(0, 12);
@@ -69,6 +70,7 @@ export type WinCredFailureCode =
   | "INVALID_INPUT"
   | "INVALID_RESPONSE"
   | "UNAVAILABLE"
+  | "SESSION0_UNAVAILABLE"
   | "UNKNOWN_RESULT";
 
 export class WinCredError extends Error {
@@ -78,17 +80,34 @@ export class WinCredError extends Error {
    * 调用方据此静默沿用上次结果、不重复刷日志。真实探测失败恒为 false。
    */
   readonly fromFailureCache: boolean;
+  /** 仅结构化识别到的原生 Win32 错误码（目前为无桌面会话的 1312）；普通 UNAVAILABLE 不携带。 */
+  readonly win32Code?: number;
 
-  constructor(code: WinCredFailureCode, detail?: string, options?: { fromFailureCache?: boolean }) {
+  constructor(code: WinCredFailureCode, detail?: string, options?: { fromFailureCache?: boolean; win32Code?: number }) {
     super(detail ? `WinCred error (${code}): ${detail}` : `WinCred error (${code})`);
     this.name = "WinCredError";
     this.code = code;
     this.fromFailureCache = options?.fromFailureCache ?? false;
+    this.win32Code = options?.win32Code;
   }
 }
 
+/**
+ * 注入替身可返回纯 stdout（既有单测全部兼容），或与真实子进程一致同时给出 stderr 诊断；
+ * 真实执行路径始终从 #runWindows/#runCredentialProcess 取得二者。
+ */
+export type WinCredRunnerResult = string | { stdout: string; stderr?: string };
+
 export interface WinCredRunner {
-  run(args: readonly string[], operation: Operation): Promise<string>;
+  run(args: readonly string[], operation: Operation): Promise<WinCredRunnerResult>;
+}
+
+/**
+ * 派单 152-B（R59）：只认本仓助手在白名单诊断里的原生 win32=1312，且由调用方保证
+ * 仅 status=unavailable 时使用；普通超时/其他 win32 码/畸形或噪声 stderr 一律不命中。
+ */
+export function isSession0CredentialDiagnostic(diagnostic: string): boolean {
+  return diagnostic.split(" | ").some((part) => /^credential-helper win32 [A-Za-z][A-Za-z0-9.]{0,79} win32=1312$/i.test(part.trim()));
 }
 
 const emailCacheTtlMs = 15_000;
@@ -129,6 +148,7 @@ export class WinCredService {
   #repairRequired = false;
   #emailCache: { email: string | null; at: number } | null = null;
   #readFailure: { count: number; nextRetryAt: number; lastError: WinCredError } | null = null;
+  #credentialAccess: CredentialAccessView | undefined;
 
   constructor(options: {
     dataDir: string;
@@ -147,6 +167,15 @@ export class WinCredService {
     this.#injectedRunner = options.runner;
     this.#now = options.now ?? Date.now;
     this.#readFailureBackoffMs = options.readFailureBackoffMs ?? DEFAULT_READ_FAILURE_BACKOFF_MS;
+  }
+
+  /**
+   * 派单 152-B（R59/R60）：最近一次真实凭据读取的结构化结论。成功/明确未登录（null）或其他
+   * 实际错误均清空；仅真实探测得到 status=unavailable + win32=1312 时置为
+   * `{status:"session0-unavailable",win32Code:1312}`。退避/成功缓存命中不改变该状态。
+   */
+  get credentialAccess(): CredentialAccessView | undefined {
+    return this.#credentialAccess;
   }
 
   invalidateCache(): void {
@@ -172,7 +201,10 @@ export class WinCredService {
     if (!options.force && this.#readFailure && now < this.#readFailure.nextRetryAt) {
       const cached = this.#readFailure.lastError;
       const retryInMs = Math.max(0, this.#readFailure.nextRetryAt - now);
-      throw new WinCredError(cached.code, `failure-cache hit; retry in ${retryInMs}ms; last: ${cached.message}`, { fromFailureCache: true });
+      throw new WinCredError(cached.code, `failure-cache hit; retry in ${retryInMs}ms; last: ${cached.message}`, {
+        fromFailureCache: true,
+        ...(cached.win32Code !== undefined ? { win32Code: cached.win32Code } : {}),
+      });
     }
     try {
       const result = await this.#invoke(["read"], "read");
@@ -186,8 +218,13 @@ export class WinCredService {
       }
       this.#emailCache = { email, at: this.#now() };
       this.#readFailure = null;
+      this.#credentialAccess = undefined;
       return email;
     } catch (error) {
+      // 实际探测失败：1312 在 #invoke 已置结构化阻塞；其他真实错误不得继续冒用 1312 提示。
+      if (!(error instanceof WinCredError && error.code === "SESSION0_UNAVAILABLE")) {
+        this.#credentialAccess = undefined;
+      }
       // 真实探测失败：记录负缓存并按退避表排定下次重试（封顶末档）；成功即清零。
       if (error instanceof WinCredError && this.#readFailureBackoffMs.length > 0) {
         const count = (this.#readFailure?.count ?? 0) + 1;
@@ -207,7 +244,18 @@ export class WinCredService {
       throw new WinCredError("INVALID_INPUT");
     }
     this.invalidateCache();
-    const result = await this.#invoke(["write", accountJsonPath, accountId], "write");
+    let result: Record<string, unknown>;
+    try {
+      result = await this.#invoke(["write", accountJsonPath, accountId], "write");
+    } catch (error) {
+      if (error instanceof WinCredError && error.code === "SESSION0_UNAVAILABLE") {
+        this.#credentialAccess = { status: CREDENTIAL_SESSION0_STATUS, win32Code: CREDENTIAL_SESSION0_WIN32 };
+      } else {
+        this.#credentialAccess = undefined;
+      }
+      throw error;
+    }
+    this.#credentialAccess = undefined;
     if (result.status === "verified") {
       await this.readEmail({ force: true }).catch(() => undefined);
       return;
@@ -298,7 +346,13 @@ export class WinCredService {
     let stderr = "";
     try {
       if (this.#injectedRunner) {
-        raw = await this.#injectedRunner.run(args, operation);
+        const injected = await this.#injectedRunner.run(args, operation);
+        if (typeof injected === "string") {
+          raw = injected;
+        } else {
+          raw = injected?.stdout ?? "";
+          stderr = injected?.stderr ?? "";
+        }
       } else if (this.#platform === "win32") {
         ({ stdout: raw, stderr } = await this.#runWindows(args, operation));
       } else if (this.#platform === "linux") {
@@ -328,7 +382,13 @@ export class WinCredService {
     } catch {
       throw new WinCredError(operation === "write" ? "UNKNOWN_RESULT" : "INVALID_RESPONSE", detail("parse", "invalid JSON"));
     }
-    if (result.status === "unavailable") throw new WinCredError("UNAVAILABLE", detail("exit", "status=unavailable"));
+    if (result.status === "unavailable") {
+      if (isSession0CredentialDiagnostic(safeStderr)) {
+        this.#credentialAccess = { status: CREDENTIAL_SESSION0_STATUS, win32Code: CREDENTIAL_SESSION0_WIN32 };
+        throw new WinCredError("SESSION0_UNAVAILABLE", detail("exit", "status=unavailable"), { win32Code: CREDENTIAL_SESSION0_WIN32 });
+      }
+      throw new WinCredError("UNAVAILABLE", detail("exit", "status=unavailable"));
+    }
     if (result.status === "unknown-result" && operation === "write") {
       throw new WinCredError("UNKNOWN_RESULT", detail("exit", "status=unknown-result"));
     }
