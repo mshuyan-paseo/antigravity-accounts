@@ -295,6 +295,45 @@ export class SwitchEngine {
     }
   }
 
+  /** 154-C：待落定的事务仍是当前账本中同一个未结算事务（未销毁、未被替换、未已 ready/canceled）。 */
+  #isSettlementCurrent(expectedId: string): boolean {
+    if (this.#disposed) return false;
+    const current = this.transaction;
+    if (!current || current.id !== expectedId) return false;
+    return current.phase !== "ready" && current.phase !== "canceled";
+  }
+
+  /**
+   * 154-C（design-goal-state-machine §4.5 第 9 条 / REQ-10 第 6 条）：唯一的“切换成功落定”函数。
+   * 固定顺序：确认事务仍是当前事务 → 释放闸门 → 持久化 ready → 仅在确实保存成功后写切号事实 → 触发续跑。
+   * settleSuccess、两处自动隔离出口、skipUnverifiedRecovery 全部经此落定；全文件只有这里的对象字面量写 ready。
+   * persist 返回 false（已销毁/事务被替换/放弃）或抛错时不写事实、不触发续跑；抛错继续交调用方按既有失败路径处理，
+   * 成功事实回调自身的异常由 #notifySwitchSucceeded 隔离，绝不把已保存成功的切号变成失败。
+   */
+  async #settleSwitchSuccess(
+    tx: SwitchTransaction,
+    outcomes: SwitchTransaction["outcomes"],
+    detail: string,
+    persist?: (ready: SwitchTransaction) => Promise<boolean>,
+  ): Promise<SwitchTransaction | null> {
+    if (!this.#isSettlementCurrent(tx.id)) return null;
+    this.#deps.setGate(false);
+    const settled: SwitchTransaction = {
+      ...tx,
+      phase: "ready",
+      outcomes,
+      reloadFailureRounds: 0,
+      partialRecoveryRounds: 0,
+      completedAt: this.#now(),
+      detail,
+    };
+    const saved = persist ? await persist(settled) : await this.#saveTxIfCurrent(settled, tx.id);
+    if (!saved) return null;
+    this.#notifySwitchSucceeded(settled);
+    this.#triggerResumes("all");
+    return settled;
+  }
+
   /**
    * Keeps the global gate closed while letting every already-verified healthy session send
    * messages immediately. Only call AFTER the target credential is committed (recovery/reload
@@ -475,7 +514,7 @@ export class SwitchEngine {
         );
         return "stop";
       },
-      (next) => this.#saveTx(next),
+      (next) => this.#saveTxIfCurrent(next, verifyRes.tx.id),
       true,
     );
   }
@@ -502,7 +541,7 @@ export class SwitchEngine {
   async #handleIncompleteReload(
     verifyRes: { outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[]; verifyStartedAt: number },
     escalate: (input: { reasonCode: string; detail: string; nextRounds: number }) => Promise<"retry" | "stop">,
-    saveRecovery: (next: SwitchTransaction) => Promise<void>,
+    saveRecovery: (next: SwitchTransaction) => Promise<boolean>,
     isRecoveryRetry: boolean,
   ): Promise<"retry" | "stop"> {
     const verifyTx = verifyRes.tx;
@@ -586,17 +625,12 @@ export class SwitchEngine {
         for (const id of unsettled) {
           outcomes[id] = { email: verifyTx.targetEmail, verified: false, skipped: true, reason: "session-reload-failed" };
         }
-        this.#deps.setGate(false);
-        await saveRecovery({
-          ...verifyTx,
-          phase: "ready",
+        await this.#settleSwitchSuccess(
+          verifyTx,
           outcomes,
-          reloadFailureRounds: 0,
-          partialRecoveryRounds: 0,
-          completedAt: this.#now(),
-          detail: `新账号核验登录成功；${unsettled.length} 个会话恢复失败已自动隔离，不影响账号与其他会话使用。`,
-        });
-        this.#triggerResumes("all");
+          `新账号核验登录成功；${unsettled.length} 个会话恢复失败已自动隔离，不影响账号与其他会话使用。`,
+          saveRecovery,
+        );
         return "stop";
       }
 
@@ -654,17 +688,12 @@ export class SwitchEngine {
       }
       if (verifyTx.ids.every((id) => outcomes[id]?.verified || outcomes[id]?.skipped)) {
         const skippedCount = verifyTx.ids.filter((id) => outcomes[id]?.skipped).length;
-        this.#deps.setGate(false);
-        await saveRecovery({
-          ...verifyTx,
-          phase: "ready",
+        await this.#settleSwitchSuccess(
+          verifyTx,
           outcomes,
-          reloadFailureRounds: 0,
-          partialRecoveryRounds: 0,
-          completedAt: this.#now(),
-          detail: `已切换账号并核对 ${verifiedCount} 个有效会话；${skippedCount} 个异常会话已自动隔离，不影响其他会话使用。`,
-        });
-        this.#triggerResumes("all");
+          `已切换账号并核对 ${verifiedCount} 个有效会话；${skippedCount} 个异常会话已自动隔离，不影响其他会话使用。`,
+          saveRecovery,
+        );
         return "stop";
       }
       const hasOldAccountBridge = unsettled.some((id) => {
@@ -781,17 +810,7 @@ export class SwitchEngine {
       outcomes[id] = { email: prev?.email ?? null, verified: false, skipped: true, reason: prev?.reason ?? "skipped-by-user" };
     }
 
-    this.#deps.setGate(false);
-    await this.#saveTx({
-      ...currentTx,
-      phase: "ready",
-      outcomes,
-      reloadFailureRounds: 0,
-      partialRecoveryRounds: 0,
-      completedAt: this.#now(),
-      detail: "已跳过异常会话并恢复本机消息发送。",
-    });
-    this.#triggerResumes("all");
+    await this.#settleSwitchSuccess(currentTx, outcomes, "已跳过异常会话并恢复本机消息发送。");
   }
 
   /**
@@ -1894,7 +1913,7 @@ export class SwitchEngine {
       const incomplete = await this.#handleIncompleteReload(
         verifyRes,
         ({ reasonCode, detail }) => handleTargetFailure(currentTx.accountId, currentTx.targetEmail, reasonCode, detail),
-        async (next) => { await this.#saveTx({ ...next, excludedAccountIds: [...excluded] }); },
+        async (next) => this.#saveTxIfCurrent({ ...next, excludedAccountIds: [...excluded] }, verifyRes.tx.id),
         false,
       );
       if (incomplete === "retry") continue;
@@ -2058,26 +2077,14 @@ export class SwitchEngine {
     const settleSuccess = async (): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[]; verifyStartedAt: number }> => {
       const verifiedCount = currentTx.ids.filter((id) => outcomes[id]?.verified).length;
       const skippedCount = currentTx.ids.filter((id) => outcomes[id]?.skipped).length;
-      this.#deps.setGate(false);
       const detail = skippedCount === 0
         ? "已切换账号并核对全部会话。"
         : verifiedCount > 0
           ? `已切换账号并核对 ${verifiedCount} 个有效会话；${skippedCount} 个会话因工作目录不存在已跳过重载。`
           : `已切换账号；${skippedCount} 个会话因工作目录不存在已跳过重载。`;
-      const savedTx: SwitchTransaction = {
-        ...currentTx,
-        phase: "ready",
-        outcomes,
-        reloadFailureRounds: 0,
-        partialRecoveryRounds: 0,
-        completedAt: this.#now(),
-        detail,
-      };
-      await this.#saveTx(savedTx);
-      // 145-A：账本已成功落定 ready 后才记录持久切号事实（失败/recovery 不会走到这里）。
-      this.#notifySwitchSucceeded(savedTx);
-      this.#triggerResumes("all");
-      return { allVerified: true, outcomes, tx: savedTx, uncertainIds: [...uncertainIds], verifyStartedAt };
+      // 154-C：与其余 ready 出口共用唯一落定函数；保存成功后它负责写事实并触发续跑。
+      const savedTx = await this.#settleSwitchSuccess(currentTx, outcomes, detail);
+      return { allVerified: true, outcomes, tx: savedTx ?? currentTx, uncertainIds: [...uncertainIds], verifyStartedAt };
     };
 
     // Nothing left to reload after pruning (or everything already settled): release directly.
@@ -2547,6 +2554,36 @@ export class SwitchEngine {
       }
     });
     this.#deps.onChanged?.();
+  }
+
+  /**
+   * 154-C：带事务身份校验的落盘（saveRecovery 与成功落定共用）。
+   * 在 StateStore.update 的原子回调内复核销毁状态、事务 id 与终态；已被替换/已销毁/已结算则不写。
+   * 再读回 StateStore.current 确认本次写入确实生效，调用方据此决定是否写成功事实/触发续跑。
+   */
+  async #saveTxIfCurrent(tx: SwitchTransaction, expectedId: string): Promise<boolean> {
+    if (!this.#isSettlementCurrent(expectedId)) return false;
+    await this.#deps.state.update((draft) => {
+      if (this.#disposed) return;
+      const current = draft.transaction;
+      if (!current || current.id !== expectedId) return;
+      if (current.phase === "ready" || current.phase === "canceled") return;
+      draft.transaction = tx;
+    });
+    const persisted = this.#deps.state.current.transaction;
+    const saved = Boolean(
+      persisted &&
+      persisted.id === tx.id &&
+      persisted.phase === tx.phase &&
+      persisted.completedAt === tx.completedAt &&
+      persisted.detail === tx.detail &&
+      persisted.startedAt === tx.startedAt,
+    );
+    if (!saved) return false;
+    // G3-01: a successful persist supersedes any in-memory recovery override.
+    this.#recoveryOverride = null;
+    this.#deps.onChanged?.();
+    return true;
   }
 
   async #saveTx(tx: SwitchTransaction): Promise<void> {
