@@ -1,5 +1,16 @@
 # 更新日志
 
+## Unreleased
+
+### 派单 154-C / v0.8.3（公司-笔记本 v0.8.2 安装失败根因：安装期只安装依赖、不在用户机运行生成脚本；兼容 Node v20.19.0）
+
+- **根因**：v0.8.2 的 `paseo-plugin.json` 在 `build` 中把 `["node","scripts/embed-runtime.mjs"]` 作为第二条安装步骤。公司-笔记本系统 Node v20.19.0 执行 `paseo plugin update` 时，该脚本顶层 `import { stripTypeScriptTypes } from "node:module"` 抛出 `SyntaxError: The requested module 'node:module' does not provide an export named 'stripTypeScriptTypes'`，安装失败停在 ec77786。此依赖由 b6daed8（144-A AG04）引入；而生成的 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 早已入库，并由 `tests/runtime-assets.test.ts` 的 `--check`/嵌入相等守护，安装期重新生成既多余又让安装受用户机 Node 版本限制。
+- **修法**：`paseo-plugin.json` 的 `build` 删除运行时生成步骤，只保留 `[["npm","ci","--omit=dev"]]`；开发期仍用 `npm run generate:runtime` 重新生成并提交产物，`--check` 继续防止入库漂移。不改 `scripts/embed-runtime.mjs`（不加 Node 版本兼容分支）、不改运行时代码或入库生成物、不要求升级用户 Node。
+- **新门禁先红后绿**：新增 `tests/install-build-manifest.test.ts`（`154-C/INSTALL-1`），断言清单 `build` 严格只含生产依赖安装步骤，安装期不得执行仓库内脚本/生成步骤。在 v0.8.2 清单上先红（actual 多出 `["node","scripts/embed-runtime.mjs"]`，证据 `artifacts/self-check-133/fix-154/evidence-c/red-baseline-v0.8.3-install-manifest.log`）；改后新测试与现有 `tests/runtime-assets.test.ts` 合并 **4 pass / 0 fail**（`green-v0.8.3-install-manifest-and-runtime-assets.log`）。
+- **Node v20.19.0 真机版本实测**：从官方 nodejs.org 下载 `node-v20.19.0-win-x64.zip` 并按官方 `SHASUMS256.txt` 核对 SHA-256 `be72284c…6a4f`，免安装解压只用于本任务子进程（系统 Node 仍 v24.24.0）。在无 `node_modules` 的干净副本按新清单用 Node20 自带 npm 10.8.2 实际执行唯一 build 步骤 `npm ci --omit=dev`：exit0、用时 16.09s，安装 `@getpaseo/client@0.22.3`、`ws@8.23.2`、`zod@4.6.7`，devDependencies 未安装。同 Node20 直接动态加载干净副本 `runtime/private-text-redaction.mjs` 并调用 `redactPrivateText`，合成邮箱/主目录/Bearer/长令牌均被正确遮罩；再真实启动干净副本 `runtime/agy-bridge.mjs`（ACP 模式，测试 fake 子 executor 亦由 Node20 运行）经真实 stdin/stdout 完成 `initialize`（`protocolVersion:1`）→ `session/new`（返回含 `gemini-3-pro` 的 model configOptions）→ `session/prompt`（`stopReason:"end_turn"`），stderr 为空，关闭 stdin 后退出码 0。证据 `node20-build-proof-result.json`、`node20-runtime-proof-result.json`。未发现 bridge 在 Node20 上的兼容问题，未扩大修改。
+- **母版建议**：本仓 `scripts/check-host-compile.mjs` 属母版同步文件本轮未改；其 `--managed-install` 目前写死只跑 `npm ci --omit=dev`，未逐条执行清单 `build`，所以没拦住 v0.8.2 安装步骤失败。建议主控统一改母版：`managed-install` 应从清单读取并逐条执行全部 `build` 步骤（失败即红、保留原始输出），再同步各仓。
+- **文档与绑定**：REQ-15 新增并绑定 `154-C/INSTALL-1` 与 runtime-assets `--check` 测试；变更记录同步。完整发布门禁与 v0.8.3 回读见 `artifacts/self-check-133/fix-154/report-154-c.md` 第十节。
+
 ## v0.8.2（2026-12-23）
 
 ### 派单 154-C 补修（open-retry 尝试计数只在实际拉起子进程时递增，独立提交，仅推 dev 不发版）

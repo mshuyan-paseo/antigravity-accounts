@@ -10,10 +10,6 @@
       "npm",
       "ci",
       "--omit=dev"
-    ],
-    [
-      "node",
-      "scripts/embed-runtime.mjs"
     ]
   ]
 }
