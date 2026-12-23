@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 派单 149（共享脱敏母版定稿同步 + bridge 运行时重新生成，仅推 dev 不发版）
+
+- 经 `sync-gates --apply --repos antigravity-accounts` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 同步后执行 `npm run generate:runtime` 重新生成 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`node scripts/embed-runtime.mjs --check` 通过；生成体与定稿母版擦除类型后的源码逐字节一致且已嵌入 bridge 资产。AG 日志/显示/bridge/maskEmails 出口沿用共享规则，全量门禁通过。
+
 ### 派单 143-A AG01（statusUpdates 订阅不得 async 包装，audit-142-z1 必修，仅推 dev 不发版）
 
 - **根因**：`handleSanitized` 把同步返回 `undefined` 的 `accounts.status` 订阅处理器套进 async `wrapPluginHandler`；真实 0.22.2 宿主 `subscription-handlers.js:79-89` 收到 Promise 后同步发 `result`/ack，微任务解析非清理函数即 `close(subscriptionId)` → `release` abort → `pushLoop` 见 aborted 直接 return，实时快照 0 送达、客户端退回兜底轮询。
