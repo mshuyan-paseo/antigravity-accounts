@@ -38,6 +38,20 @@ function pidExists(pid: number): boolean {
   }
 }
 
+// 契约依据（runtime/agy-bridge.mjs terminateChild）：先立即 proc.kill()，最多 2000ms 后若仍无退出
+// 结果再发 SIGKILL 兜底；close/退出事件与 OS 回收是异步的，桥接并不承诺“新进程就绪时旧进程已同步消失”。
+// 因此进程表可见性用有界等待：2s SIGKILL 兜底 + 1s 回收余量，超时仍是硬失败（真实孤儿会抓到）。
+const PROCESS_EXIT_WAIT_MS = 3_000;
+async function waitForPidExit(pid: number, message: string): Promise<void> {
+  const deadline = Date.now() + PROCESS_EXIT_WAIT_MS;
+  while (pidExists(pid)) {
+    if (Date.now() >= deadline) {
+      assert.fail(`${message}：PID ${pid} 在 ${PROCESS_EXIT_WAIT_MS}ms 内仍存活（桥接契约：立即终止 + 2000ms SIGKILL 兜底 + 1000ms 回收余量）`);
+    }
+    await sleep(25);
+  }
+}
+
 function hasModel(options: unknown): boolean {
   return Array.isArray(options) && options.some(
     (opt) => opt && typeof opt === "object" && (opt as Record<string, unknown>).category === "model" &&
@@ -145,7 +159,7 @@ test("A4 场景1: 降级 session/new 透明换新子进程重试，第2次/第3�
     // 旧子进程已退出，旧日志已清理，仅剩当前子进程日志。
     await waitFor(() => { const s = h.snapshot(); return s != null && s.childPid != null && s.childPid !== firstPid; });
     const newPid = h.snapshot()!.childPid!;
-    assert.ok(!pidExists(firstPid), "旧 agy 子进程已退出");
+    await waitForPidExit(firstPid, "旧 agy 子进程已退出");
     await waitFor(async () => (await h.logs()).length === 1);
     const remaining = await h.logs();
     assert.ok(remaining[0]!.startsWith(`${h.bridge.pid}-`), "剩余日志属于当前 bridge");
@@ -369,7 +383,7 @@ test("A4 场景6c: reopen 期间用户取消终止新子进程并结算 cancelle
   assert.equal(res.error?.code, -32000);
   assert.ok(res.error.message.includes("已取消"));
   await waitFor(() => h.bridge.exitCode !== null, 5_000);
-  assert.ok(!pidExists(retryPid), "重试子进程已终止");
+  await waitForPidExit(retryPid, "重试子进程已终止");
   await waitFor(async () => (await h.logs()).length === 0);
   assert.equal(h.openRetryEvents.filter((e) => e.event === "retry").length, 1);
 });
@@ -454,7 +468,7 @@ test("A3 场景9b: SIGTERM 终止活跃子进程并同步清理活跃日志，br
   h.bridge.kill("SIGTERM");
   await waitFor(() => h.bridge.exitCode !== null, 8_000);
   assert.equal(h.bridge.exitCode, 0, "清洁退出码 0");
-  assert.ok(!pidExists(pid), "活跃 agy 子进程已终止，无孤儿");
+  await waitForPidExit(pid, "活跃 agy 子进程已终止，无孤儿");
   await waitFor(async () => (await h.logs()).length === 0);
 });
 

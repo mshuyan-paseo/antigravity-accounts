@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 派单 154-C / v0.8.3 测试补丁（进程退出断言对齐桥接有界终止契约，不再以同步断言越过 2s SIGKILL 兜底）
+
+- **根因/契约依据**：v0.8.3 首次正式发版门禁在并发另一完整套件负载下，既有 `tests/open-model-config-retry.test.ts` 场景1失败于 `assert.ok(!pidExists(firstPid), "旧 agy 子进程已退出")`；隔离复跑通过。按 `runtime/agy-bridge.mjs:1069-1084` 核实：`terminateChild` 先关旧子进程 stdin 并立即 `proc.kill()`，最多 `2000ms` 后若 `exitCode/signalCode` 仍为空再无条件 `SIGKILL` 兜底；`close` 回调异步清定时器与旧日志。调用点为 fire-and-forget，契约只保证有界终止，不承诺“新进程就绪时旧进程已从 OS 进程表同步消失”。未发现旧进程可能长期存活；仅测试同步断言比契约更严，生产 runtime 不改。
+- **修改**：该测试新增 `PROCESS_EXIT_WAIT_MS = 3_000`（2000ms SIGKILL 兜底 + 1000ms 回收余量）与 `waitForPidExit(pid, message)`：每 25ms 复查 `pidExists`，退出即过，到达硬截止仍存活则 `assert.fail` 报 PID、3000ms 及契约依据。场景1旧子进程（原148行）、场景6c重试子进程（原372行）、场景9b POSIX活跃子进程（原457行）三处同步 `!pidExists` 全部替换为有界 `await waitForPidExit`，无断言删除、无无限放宽；全仓测试检索无其他同类同步进程存活断言。运行时、fake、生成资产均未改。
+- **验证与反证**：修改后完整 `tests/open-model-config-retry.test.ts` 经互斥启动器 `suite-lock.mjs antigravity-accounts -- node --test …`：exit0，**15 pass / 1 既有 Windows SIGTERM skip / 0 fail**（60.90s，`evidence-c/green-v083-bounded-exit-open-model-config-retry.log`）。另在 artifacts 隔离副本故意令 `terminateChild` 立即 return、既不关 stdin 也不终止旧子进程并仅在该副本重嵌入，运行同版场景1仍失败：`旧 agy 子进程已退出：PID 35544 在 3000ms 内仍存活（桥接契约：立即终止 + 2000ms SIGKILL 兜底 + 1000ms 回收余量）`（exit1，6572ms，`evidence-c/red-leak-proof-v083-sabotaged-terminate.log`），证明有界等待抓得住真实泄漏。REQ-16 与变更记录同步；v0.8.3 发布继续走互斥启动器。
+
 ### 派单 154-C / v0.8.3（公司-笔记本 v0.8.2 安装失败根因：安装期只安装依赖、不在用户机运行生成脚本；兼容 Node v20.19.0）
 
 - **根因**：v0.8.2 的 `paseo-plugin.json` 在 `build` 中把 `["node","scripts/embed-runtime.mjs"]` 作为第二条安装步骤。公司-笔记本系统 Node v20.19.0 执行 `paseo plugin update` 时，该脚本顶层 `import { stripTypeScriptTypes } from "node:module"` 抛出 `SyntaxError: The requested module 'node:module' does not provide an export named 'stripTypeScriptTypes'`，安装失败停在 ec77786。此依赖由 b6daed8（144-A AG04）引入；而生成的 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 早已入库，并由 `tests/runtime-assets.test.ts` 的 `--check`/嵌入相等守护，安装期重新生成既多余又让安装受用户机 Node 版本限制。

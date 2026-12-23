@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-23`（派单 154-C / v0.8.3：安装期 build 只保留 `npm ci --omit=dev`，运行时产物入库并由 `--check` 守护，修复 Node v20.19.0 笔记本升级失败；前次：154-C C-01 lastSwitch 与 open-retry 计数修复、152-A SDK 对齐 0.22.3、152-B R59/R60）
+- 最后更新：`2026-12-23`（派单 154-C / v0.8.3：安装期 build 只保留 `npm ci --omit=dev` 修复 Node v20.19.0 笔记本升级失败；v0.8.3 测试补丁：进程退出断言按 `terminateChild` 2s SIGKILL 兜底契约有界等待；前次：154-C C-01 lastSwitch 与 open-retry 计数修复、152-A SDK 对齐 0.22.3、152-B R59/R60）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -343,6 +343,21 @@
   - `tests/install-build-manifest.test.ts` :: `154-C/INSTALL-1 清单 build 只含依赖安装步骤，安装期不得执行仓库内脚本或运行时生成`
   - `tests/runtime-assets.test.ts` :: `generated runtime source matches all three maintained assets`
 
+### REQ-16：进程退出断言遵循桥接有界终止契约（派单 154-C / v0.8.3 测试补丁）
+- 状态：`active`
+- 来源：用户原始指令（2026-12-23 主控放行继续发 v0.8.3 前处理偶发失败：`tests/open-model-config-retry.test.ts:148` 的同步 `pidExists(firstPid)` 在并发另一完整套件负载下偶发失败，隔离复跑通过；要求先按 `runtime/agy-bridge.mjs` 源码核实契约，若旧进程可能长期存活则停下汇报）。
+- 原始需求：桥接 `terminateChild` 契约为立即终止旧子进程、最多 2000ms 后 SIGKILL 兜底，close/退出与 OS 回收异步，不承诺“新进程就绪时旧进程已同步消失”。核实不存在旧进程确实可能长期存活后，把过严的同步断言改为**有上限的等待**（2s 兜底加合理回收余量，超时仍判失败），不得删除断言或无限放宽；同文件约 372、457 行及其他测试的同类同步 `pidExists` 断言一并按各自契约核查处理；用故意不终止旧进程的方式证明新断言仍能抓到真实泄漏；单独提交并注明契约依据。
+- 验收场景与真实宿主契约：
+  1. 源码契约（`runtime/agy-bridge.mjs:1069-1084` `terminateChild`）：先 `proc.stdin?.end()`、立即 `proc.kill()`；`setTimeout(..., 2_000)` 内若 `proc.exitCode === null && proc.signalCode === null` 再无条件 `proc.kill('SIGKILL')`；`proc.once('close')` 清理定时器与旧日志。调用点（`startOpenRetryBackoff` 等）均为 fire-and-forget，无“旧进程已从进程表消失”的同步承诺。唯一本机偶发失败为并发高负载下新子进程已就绪而旧 PID 仍短暂可见；SIGKILL 兜底保证不会长期存活，隔离复跑通过，未发现需停下的长期存活缺陷。运行时源码不改。
+  2. 测试新增 `PROCESS_EXIT_WAIT_MS = 3_000`（2000ms SIGKILL 兜底 + 1000ms OS 回收余量）与 `async waitForPidExit(pid, message)`：每 25ms 复查 `pidExists(pid)`，一旦退出立即通过；到达硬截止仍存活则 `assert.fail` 并报告 PID/3000ms/契约依据。三处同步断言全部替换为 `await waitForPidExit(...)`，无删除、无无限等待：场景1旧 agy 子进程 `firstPid`；场景6c重试子进程 `retryPid`（取消后 terminateChild 2s 兜底）；场景9b活跃子进程 `pid`（POSIX SIGTERM 清理，同样走 terminateChild）。全仓测试检索 `pidExists(`/`process.kill(pid, 0)` 仅该文件此三处测试断言（其余为生产源码自身 liveness 辅助），无其他测试同类同步断言遗漏。
+  3. 正常路径回归：修改后完整 `tests/open-model-config-retry.test.ts` 通过套件互斥启动器 `suite-lock.mjs antigravity-accounts -- node --test tests/open-model-config-retry.test.ts`，exit0、**15 pass / 1 既有 Windows SIGTERM skip / 0 fail**、duration_ms 60895.4108（含场景1、场景6c 实际通过；场景9b 在 Windows 既有平台跳过）。
+  4. 真泄漏反证：在 `artifacts/self-check-133/fix-154/v083-leak-proof/checkout` 隔离副本（不入 Git）故意令 `terminateChild` 立即 `return`、既不关闭 stdin 也不 kill 旧子进程，并仅在该副本重新嵌入 sabotaged bridge；运行同一修改后场景1，退出码1、断言失败“旧 agy 子进程已退出：PID 35544 在 3000ms 内仍存活（桥接契约：立即终止 + 2000ms SIGKILL 兜底 + 1000ms 回收余量）”，耗时6572ms；证明有界等待仍会抓到真实泄漏而非吞掉。仓库 `runtime/agy-bridge.mjs` 未改，反证后无残留 sabotage 进程。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/open-model-config-retry.test.ts` :: `A4 场景1: 降级 session/new 透明换新子进程重试，第2次/第3次恢复健康响应，旧子进程退出且日志清理，事件零泄漏`
+  - `tests/open-model-config-retry.test.ts` :: `A4 场景6c: reopen 期间用户取消终止新子进程并结算 cancelled，日志清理`
+  - `tests/open-model-config-retry.test.ts` :: `A3 场景9b: SIGTERM 终止活跃子进程并同步清理活跃日志，bridge 清洁退出 0`
+
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
@@ -352,6 +367,7 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（派单 154-C / v0.8.3 测试补丁，基线 dev `3386a57`，仅测试/文档、不改生产 runtime）：新增 REQ-16。按 `runtime/agy-bridge.mjs:1069-1084` 核实契约：terminateChild 立即 proc.stdin.end + proc.kill，2000ms 后若仍无退出结果再 SIGKILL，close 异步清定时器/日志，调用点不等待旧进程从进程表消失；没有长期存活证据。`tests/open-model-config-retry.test.ts` 新增 `PROCESS_EXIT_WAIT_MS=3_000`（2s 兜底+1s 回收余量）与硬截止轮询 `waitForPidExit`，把场景1:148、场景6c:372、场景9b:457 三处同步 `!pidExists` 改为 `await waitForPidExit`；全仓仅此三处测试同步断言。正常全套该文件经 suite-lock exit0 15 pass/1 既有 Windows skip/0 fail（60.90s，`green-v083-bounded-exit-open-model-config-retry.log`）。反证：隔离 sabotaged copy 令 terminateChild 直接 return，不关 stdin 不 kill，场景1按3s硬截止失败并报 PID 在3000ms仍存活（exit1，`red-leak-proof-v083-sabotaged-terminate.log`），证明仍能抓真实泄漏；仓库 runtime 未改。
 - `2026-12-23`（派单 154-C / v0.8.3，公司-笔记本 v0.8.2 安装失败根因修复，基线 dev `bb4e76a` / 已发 v0.8.2，仅推 dev 后走正式发版）：新增 REQ-15。根因：v0.8.2 `paseo-plugin.json` 的 `build` 第二项 `["node","scripts/embed-runtime.mjs"]` 在用户机 `paseo plugin update` 时执行，`scripts/embed-runtime.mjs` 顶层 `import { stripTypeScriptTypes } from "node:module"` 在系统 Node v20.19.0 不存在导致安装失败；生成物 `runtime/private-text-redaction.mjs`、`server/runtime-assets.generated.ts` 本已入库并由 `--check` 守护。修法：`paseo-plugin.json` build 只保留 `[["npm","ci","--omit=dev"]]`；生成脚本/运行时/嵌入资产不改，不加 Node 兼容分支。新增 `tests/install-build-manifest.test.ts`：v0.8.2 清单先红（actual 多出 `node scripts/embed-runtime.mjs`，`red-baseline-v0.8.3-install-manifest.log`），改后新测试+现有 runtime-assets 4/4 绿（`green-v0.8.3-install-manifest-and-runtime-assets.log`）。官方 Node v20.19.0 zip SHA-256 核对后解压于 `fix-154/node20-v20.19.0/`；在 `fix-154/v083-node20-proof-1797997429829/checkout` 干净副本按新清单以 Node20/npm10.8.2 实跑 `npm ci --omit=dev` exit0（16.09s，生产依赖 @getpaseo/client0.22.3/ws8.23.2/zod4.6.7，dev 未装）；同 Node20 真实动态加载 `runtime/private-text-redaction.mjs` 调用成功，并真实启动 `runtime/agy-bridge.mjs` 完成 initialize/session/new/session/prompt 三帧往返、stderr 空、退出码0（`node20-build-proof-result.json`、`node20-runtime-proof-result.json`）。母版 `scripts/check-host-compile.mjs` 未在本仓改，建议写入报告。全量门禁与发布结果见 `report-154-c.md` 第十节。
 - `2026-12-23`（派单 154-C 独立补修，open-retry 尝试计数，基线 dev `3c81116` + C-01 `f1b394f` / v0.8.1，仅推 dev 不发版）：新增 REQ-14。`runtime/agy-bridge.mjs` 删除 `startOpenRetryBackoff` 中退避前的 `st.attempt += 1`，仅在退避定时器实际调用 `spawnAgyChild()` 后递增；`rem <= 0` 直接结算时保持实际拉起次数。读取点核对：初始 `attempt:1`；`openRetryCanRetry` 的 `<=maxRetries`、`openRetryBackoffWaitMs` 的 `backoffMs[attempt-1]`、`retry` 日志的当前已失败尝试序号均不变；`recovered`/`failed` 事件与错误文案按实际计数。`tests/open-model-config-retry.test.ts` 新增场景5c：用 `tests/helpers/virtual-clock-preload.mjs` 进程级虚拟时钟，初始降级并进入 3000ms 真实退避后推虚拟时钟至预算终点，旧代码红在错误文案不是“已尝试 1 次”（实际虚报 2 次），修复后只拉起 1 个子进程、文案“已尝试 1 次”、`failed.attempt=1`；子例 b 正常重试 `maxRetries=1` 仍拉起 2 个子进程并报“已尝试 2 次”。红/绿日志 `artifacts/self-check-133/fix-154/evidence-c/red-baseline-154c-openretry-backoff.log`、`green-154c-openretry-backoff.log`；修复后完整 `tests/open-model-config-retry.test.ts` 15 pass / 1 既有 Windows SIGTERM skip / 0 fail（65.48s）；`npm run generate:runtime` 重新嵌入并经 `embed-runtime.mjs --check`、`node --check runtime/agy-bridge.mjs`；`typecheck` PASS。场景5c 绑定见 REQ-14。
 - `2026-12-23`（派单 154-C，C-01 终审阻塞缺陷修复，基线 dev `3c811169151e90868fe6f23dbbe27e1461623cfb` / v0.8.1，仅推 dev 不发版）：新增 `tests/audit-145-ready-settlement.test.ts` 9 例绑定 REQ-10。根因：`lastSwitch` 通知原只在 `#reloadAndVerify.settleSuccess()`，而 `#handleIncompleteReload` 的账号健康自动隔离、部分恢复自动隔离与 `skipUnverifiedRecovery()` 三处直接写 `phase:"ready"` 后只触发续跑，未写成功事实，直到重启 `initialize()` 才补写。修法：抽出唯一 `#settleSwitchSuccess`（全部四个出口经它：确认事务仍是当前未销毁未结算事务 → `setGate(false)` → 持久化 `ready` → `save` 成功后才 `#notifySwitchSucceeded` → `#triggerResumes("all")`），原各出口 `detail`/`outcomes`/续跑范围/返回值不变；全文件仅该函数一处写 `phase:"ready"`（源码约束测试去注释后正则计数唯一，类型比较不算）。`saveRecovery` 与成功落定统一经 `#saveTxIfCurrent` 在 `StateStore.update` 原子回调中核对 disposed/事务 id/非终态，并读回确认；保存抛错不写事实不续跑，事务被替换/已销毁时放弃且不覆盖新事务、不写事实不续跑。回调抛错/守卫写盘失败由既有通知与 writer 降级，不影响已成功切号与续跑；重启 `initialize` 按 id 幂等不刷新 `at`、不重复发送。先红后绿：旧代码新增 9 例中 7 红（OUT-1/2/3、FAIL-1 轨迹走到错误 ready、STALE-1 旧落定覆盖替换事务、RESTART-1 首次无事实、READY-1 匹配 4 处写），红基线 `artifacts/self-check-133/fix-154/evidence-c/red-baseline-154c-ready-settlement.log`、修复后绿 `green-154c-ready-settlement.log`（9/9）。另用待发 `session-workbench a1dbfe8` 真实 `createSwitchGuard().observe/lastSwitch/status` 实测三出口落盘：新编号 `id-changed` 各恰好 1 次，全部 `settled` 携带同一新编号，按待发引擎仅空闲且编号变化才应用一次判定逐出口应用次数=1（部分恢复隔离与手动跳过的续跑阶段会产生同编号重复 `settled`，不重复应用）；证据 `probe-sw-reader-154c-result.json`。全量门禁由 `release.mjs` 串行执行。
