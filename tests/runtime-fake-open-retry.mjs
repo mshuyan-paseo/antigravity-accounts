@@ -22,6 +22,10 @@ const openDelayAttempt = Number(env.TEST_OPEN_DELAY_ATTEMPT ?? '0') || 0;
 const exitOnOpenAttempt = Number(env.TEST_OPEN_EXIT_ON_OPEN_ATTEMPT ?? '0') || 0;
 const initHangAttempt = Number(env.TEST_OPEN_INIT_HANG_ATTEMPT ?? '0') || 0;
 const initErrorAttempt = Number(env.TEST_OPEN_INIT_ERROR_ATTEMPT ?? '0') || 0;
+// 派单 152-A 前置：仅在显式配置的尝试响应前推进测试虚拟时钟（配合 virtual-clock-preload.mjs）。
+const testClockFile = env.AGY_TEST_CLOCK_FILE ?? '';
+const advanceClockAttempt = Number(env.TEST_ADVANCE_CLOCK_ON_OPEN_ATTEMPT ?? '0') || 0;
+const advanceClockTo = env.TEST_ADVANCE_CLOCK_TO ?? '';
 
 const counterFile = join(dir, '.test-open-attempt-counter');
 let attempt = 1;
@@ -73,6 +77,9 @@ input.on('line', (line) => {
   if (SESSION_OPEN.has(message.method)) {
     const sid = typeof message.params?.sessionId === 'string' ? message.params.sessionId : `native-new-${attempt}`;
     const respond = () => {
+      if (testClockFile && advanceClockTo !== '' && attempt === advanceClockAttempt) {
+        writeFileSync(testClockFile, advanceClockTo);
+      }
       if (exitOnOpenAttempt === attempt) {
         process.exit(3); // reopen 期间子进程意外退出
       }

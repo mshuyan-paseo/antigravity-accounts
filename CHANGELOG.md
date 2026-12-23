@@ -6,6 +6,12 @@
 
 - `package.json` 中既有的 `@getpaseo/client`（dependencies）与 `@getpaseo/plugin`（devDependencies）由精确 `0.22.2` 升至精确 `0.22.3`，同步 `package-lock.json`（连带锁定的 `@getpaseo/protocol`、`@getpaseo/relay` 同为 `0.22.3`，其余依赖不动）。`paseo-plugin.json` 的 `requirements.paseo` 保持 `>=0.22.2`：0.22.2→0.22.3 的 plugin/client/protocol/relay 除各自 package.json 外逐字节相同，本仓没有依赖新接口；server 侧差异仅 Claude 模型清单、一处 Claude 报错正则、claude-agent-sdk 版本与 Mistral 用量，不涉及本仓业务代码。`OVERVIEW.md` 现时态 SDK 叙述同步为 `0.22.3`，历史记录保留。未改运行时业务代码、版本号或 `scripts/` 母版。
 
+### 派单 152-A 前置测试去抖动（A4 场景5 预算子例改可控虚拟时钟，仅测试改动）
+
+- **根因（测试依赖真实墙钟/子进程冷启动，不是产品竞态）**：`tests/open-model-config-retry.test.ts` 场景5 b) 原以真实 `budget=1000ms`、每次 open 延迟 400ms、退避 30ms 驱动真实 bridge/fake 进程，并用 fake 子进程顶层启动后才写入的 `.test-open-attempt-counter` 断言 `attemptCount===2`。bridge 在 `startOpenRetryBackoff` 时按“已发起下一次尝试”把 `st.attempt` 加到 2，并在剩余预算耗尽时以“已尝试 2 次”结算；全套并行/机械盘高负载下第 2 个子进程可能在启动到 fake 写计数前就被预算钳制的定时器回收，于是产品事件与错误文案均为 2 次，测试文件却仍读到 1，形成测试假红。探针 `artifacts/self-check-133/fix-152/logs/a4-probe-isolated.log` 实录隔离时 retry→attempt2 spawn→fake 写计数→预算结算时序，预算判定与子进程计数落盘分属两层。
+- **修法（生产 runtime 零改动，断言零放宽）**：新增测试专用 `tests/helpers/virtual-clock-preload.mjs`，仅当 `AGY_TEST_CLOCK_FILE` 存在时经 `NODE_OPTIONS=--import` 预加载把 bridge/fake 的 `Date.now()` 指向测试共享虚拟时钟文件；`tests/runtime-fake-open-retry.mjs` 仅在显式配置 `TEST_ADVANCE_CLOCK_ON_OPEN_ATTEMPT` 时于指定尝试响应前推进该时钟；场景5 b) 以 `virtualStart=2_000_000`、`budget=55_000`（环境钳制上限）运行，attempt1 立即降级 → 退避后 attempt2 启动并写入计数 → fake 收到私有 open 后把虚拟时钟推进到 `startedAt+budget` 再响应降级，bridge 读到剩余预算 0 快失败，不再拉起第 3 次。保留全部原断言（错误码 -32000、包含“已尝试 2 次”、`attemptCount===2`）；真实 30ms 退避与 fake 50ms 响应延迟仅负责驱动进程/定时器次序，预算算术不再受墙钟与启动快慢影响。其他测试未启用虚拟时钟，生产 `runtime/agy-bridge.mjs` 与嵌入资产未改。
+- **验证**：`typecheck` PASS（15,990ms）；场景5 定向 PASS（8.565s，`logs/a4-scene5-virtual-clock-run1.log`）；完整 `tests/open-model-config-retry.test.ts` 文件 14 pass / 1 既有 Windows SIGTERM skip / 0 fail（60,543ms，`logs/a4-open-model-config-retry-file.log`）。按主控安排未重跑完整 `npm test`。
+
 ### 派单 152-B（R59/R60：WinCred 1312 无桌面会话凭据提示与暂停门控，仅推 dev 不发版）
 
 - **结构化识别**：`server/wincred.ts` 仅在凭据助手返回 `status=unavailable` 且白名单诊断精确为 `credential-helper win32 … win32=1312` 时，抛 `WinCredError.code="SESSION0_UNAVAILABLE"`、`win32Code=1312`，并由 `WinCredService.credentialAccess` 只读给出 `{status:"session0-unavailable",win32Code:1312}`；实际读取成功（含 null 未登录）或其他真实错误自动清空，未登录、普通 UNAVAILABLE、其他 win32 码、噪声 stderr 与写入 `unknown-result` 均不置位。失败负缓存命中保留原结构化 code/win32 与 `fromFailureCache:true`，沿用既有 15/30/60/120/300 秒退避与首条+每第 10 条日志节流，不新增助手拉起或日志刷屏；`WinCredRunner` 注入替身新增可选 `{stdout,stderr}` 返回形状（旧纯字符串替身完全兼容）。

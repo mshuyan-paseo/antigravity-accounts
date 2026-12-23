@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { RuntimeBroker, type OpenRetryEvent } from "../server/runtime-broker.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 
@@ -45,15 +45,32 @@ function hasModel(options: unknown): boolean {
   );
 }
 
-async function setup(t: TestContext, extraEnv: Record<string, string> = {}, fake: string = fakeOpenRetry) {
+async function setup(
+  t: TestContext,
+  extraEnv: Record<string, string> = {},
+  fake: string = fakeOpenRetry,
+  options: { virtualClockStart?: number } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), "open-model-retry-"));
   const openRetryEvents: OpenRetryEvent[] = [];
   const broker = new RuntimeBroker(dir, { onOpenRetryEvent: (ev) => openRetryEvents.push(ev) });
   await broker.start();
   const bridgeScript = await ensureStableBridgeFile(dir);
+  // 派单 152-A 前置：仅显式请求时给 bridge 及其 fake 子进程注入测试虚拟时钟（未请求零改动）。
+  let clockEnv: Record<string, string> = {};
+  if (options.virtualClockStart !== undefined) {
+    const clockFile = join(dir, ".test-virtual-clock");
+    await writeFile(clockFile, String(options.virtualClockStart));
+    const preload = pathToFileURL(join(testDir, "helpers", "virtual-clock-preload.mjs")).href;
+    clockEnv = {
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${preload}`].filter(Boolean).join(" "),
+      AGY_TEST_CLOCK_FILE: clockFile,
+    };
+  }
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fake, "acp"], {
     env: {
       ...process.env,
+      ...clockEnv,
       AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-1",
       TEST_RUNTIME_EMAIL: "first@example.test",
       AGY_OPEN_RETRY_BACKOFF_MS: "30,40",
@@ -221,14 +238,22 @@ test("A4 场景5: 重试耗尽/预算超限以清晰脱敏错误结算，附尝�
   assert.equal(failed.retryable, true);
   assert.ok(typeof failed.elapsedMs === "number" && failed.elapsedMs >= 0);
 
-  // b) 预算超限：budget=1000ms，每次 open 耗时 400ms、退避 30ms → 第 2 次尝试后剩余预算
-  //    不足以再支撑 backoff+minAttemptMs（floor(1000/4)=250），新守卫在第 2 次后快失败。
-  //    （W1：旧夹具用 backoff=1500>budget 触发耗尽；新契约要求退避后不足一次握手即 upfront
-  //    快失败，故改为累计尝试耗时耗尽预算，保留"第 2 次尝试时预算耗尽"的原始断言意图。）
+  // b) 预算超限（派单 152-A 前置去抖动）：原夹具依赖真实墙钟与真实子进程冷启动耗时——
+  //    budget=1000ms、open 延迟 400ms，在全套并行/E 盘机械盘负载下第 2 个子进程可能尚未跑到
+  //    fake 顶层计数写入就被预算钳制的 initTimer/openTimer 结算，出现“bridge 已计 2 次、fake
+  //    计数文件仍为 1”的测试假红。这里改用测试专用可控虚拟时钟（tests/helpers/virtual-clock-preload.mjs，
+  //    仅 AGY_TEST_CLOCK_FILE 存在时生效）：budget 取环境钳制上限 55000ms，退避真实 30ms 仅用于
+  //    驱动桥接定时器，fake 在第 2 次尝试已启动/完成计数并收到私有 open 后、响应降级前显式把
+  //    共享虚拟时钟推进到 startedAt+budget，桥接据此看到剩余预算恰为 0 → 不足 backoff+minAttemptMs
+  //    快失败，不再拉起第 3 次。预算判定不再依赖真实墙钟或进程启动快慢；断言全部保留。
+  const virtualStart = 2_000_000;
+  const virtualBudget = 55_000;
   const h2 = await setup(t, {
     TEST_OPEN_DEGRADE_ATTEMPTS: "9", TEST_OPEN_FAIL_LOG: TLS_FAILURE,
-    AGY_OPEN_RETRY_BUDGET_MS: "1000", AGY_OPEN_RETRY_BACKOFF_MS: "30", TEST_OPEN_DELAY_MS: "400",
-  });
+    AGY_OPEN_RETRY_BUDGET_MS: String(virtualBudget), AGY_OPEN_RETRY_BACKOFF_MS: "30",
+    TEST_OPEN_DELAY_MS: "50", TEST_OPEN_DELAY_ATTEMPT: "2",
+    TEST_ADVANCE_CLOCK_ON_OPEN_ATTEMPT: "2", TEST_ADVANCE_CLOCK_TO: String(virtualStart + virtualBudget),
+  }, fakeOpenRetry, { virtualClockStart: virtualStart });
   h2.send({ id: 1, method: "initialize", params: {} });
   await h2.waitFrame(1);
   h2.send({ id: 2, method: "session/new", params: {} });
