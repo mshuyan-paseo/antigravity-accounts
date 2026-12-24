@@ -306,6 +306,8 @@ export class StateStore {
   #recoveryHandler: ((state: PluginState) => void) | null = null;
   #reloadTimer: unknown = null;
   #reloadFailures = 0;
+  /** 修复引入-1：初始读取退避睡眠的可唤醒钩子；dispose 立即唤醒旧代 load，不再挂起到剩余等待。 */
+  #sleepWake: (() => void) | null = null;
   #pendingResetBackup: string | null = null;
   #lane: Promise<unknown> = Promise.resolve();
 
@@ -345,6 +347,10 @@ export class StateStore {
   dispose(): void {
     this.#disposed = true;
     this.#clearReloadTimer();
+    this.#recoveryHandler = null;
+    const wake = this.#sleepWake;
+    this.#sleepWake = null;
+    wake?.();
   }
 
   async load(): Promise<PluginState> {
@@ -423,6 +429,25 @@ export class StateStore {
     return next;
   }
 
+  #disposedReadError(): { error: unknown } {
+    return { error: Object.assign(new Error("STATE_DISPOSED"), { code: "STATE_DISPOSED" }) };
+  }
+
+  #sleepReadRetry(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (this.#sleepWake === wake) this.#sleepWake = null;
+        resolve();
+      };
+      const wake = (): void => finish();
+      this.#sleepWake = wake;
+      void this.#sleep(Math.max(0, ms)).then(finish, finish);
+    });
+  }
+
   async #loadWithRetryInLane(): Promise<void> {
     let firstFailureAt: number | null = null;
     let waitedTotal = 0;
@@ -446,7 +471,7 @@ export class StateStore {
       let waitMs = Math.min(READ_RETRY_CAP_MS, READ_RETRY_BASE_MS * 2 ** (attempts - 1));
       const remaining = this.#maxUnavailableWaitMs - elapsed;
       if (waitMs > remaining) waitMs = remaining;
-      await this.#sleep(waitMs);
+      await this.#sleepReadRetry(waitMs);
       waitedTotal += waitMs;
       if (this.#disposed) return;
     }
@@ -455,6 +480,7 @@ export class StateStore {
   async #attemptReloadInLane(): Promise<void> {
     const wasDegraded = this.#degraded;
     const result = await this.#tryLoadVariant();
+    if (this.#disposed) return;
     if (result === "loaded") {
       this.#clearReloadTimer();
       this.#reloadFailures = 0;
@@ -471,7 +497,9 @@ export class StateStore {
   }
 
   async #tryLoadVariant(): Promise<"loaded" | { error: unknown }> {
+    if (this.#disposed) return this.#disposedReadError();
     const read = await this.#classifyLedger();
+    if (this.#disposed) return this.#disposedReadError();
     if (read.kind === "ok") {
       const { state, changed } = pruneState(read.state, this.#now());
       this.#state = state;
@@ -520,9 +548,11 @@ export class StateStore {
   }
 
   async #handleMissing(): Promise<"loaded" | { error: unknown }> {
+    if (this.#disposed) return this.#disposedReadError();
     if (this.#pendingResetBackup) {
       const fresh = emptyState();
       try {
+        if (this.#disposed) return this.#disposedReadError();
         await this.#writeAtomic(fresh);
       } catch (error) {
         this.#emitLog("损坏账本已备份但重置写入失败，将继续重试: " + errorCode(error));
@@ -543,6 +573,7 @@ export class StateStore {
       return "loaded";
     }
     const legacy = await this.#migrateLegacyFiles();
+    if (this.#disposed) return this.#disposedReadError();
     const { state } = pruneState(legacy, this.#now());
     this.#state = state;
     this.#loaded = true;
@@ -558,6 +589,7 @@ export class StateStore {
   }
 
   async #handleCorrupt(reason: string): Promise<"loaded" | { error: unknown }> {
+    if (this.#disposed) return this.#disposedReadError();
     const stamp = new Date(this.#now()).toISOString().replace(/[-:.]/g, "");
     const backupPath = resolve(dirname(this.filePath), `state.json.corrupt-${stamp}-${randomBytes(4).toString("hex")}`);
     try {
@@ -567,6 +599,7 @@ export class StateStore {
       return { error };
     }
     try {
+      if (this.#disposed) return this.#disposedReadError();
       await this.#stat(backupPath);
     } catch (error) {
       this.#emitLog("状态账本备份确认失败，将继续重试: " + errorCode(error));
@@ -575,6 +608,7 @@ export class StateStore {
     this.#pendingResetBackup = backupPath;
     const fresh = emptyState();
     try {
+      if (this.#disposed) return this.#disposedReadError();
       await this.#writeAtomic(fresh);
     } catch (error) {
       this.#emitLog("损坏账本已备份但重置写入失败，将继续重试: " + errorCode(error));

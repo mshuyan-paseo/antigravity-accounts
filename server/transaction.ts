@@ -43,6 +43,17 @@ export interface PersistenceNotice {
 type CommitKind = "entry" | "progress" | "recovery";
 type RetryCommitResult<T = void> = TxCommitResult<T> | { ok: false; reason: "cancelled" | "disposed"; error?: unknown };
 type CommittedTxResult<T = void> = { ok: true; tx: SwitchTransaction | null; value: T };
+/** 修复引入-3：InterruptForDrain 已经调用 cancelAgent 后，重试等待中若被取消，必须把这些副作用随 canceled 原子落账。 */
+interface InterruptCancelCarry {
+  interruptedIds: string[];
+  originalNativeIds: Record<string, string[]>;
+  resumes: PendingResume[];
+}
+interface CommitFlowOptions {
+  /** 修复引入-4：信任输入与实际提交成功绑定，在 onChanged/republish 之前原子切换；失败不改旧投影。 */
+  trust?: StartupCredential;
+  interruptCarry?: InterruptCancelCarry;
+}
 /** 取消打断等待并已成功提交 canceled：已发布/已触发续跑，仅用于结束当前 job。 */
 class SwitchCanceledAfterRetry extends Error {}
 
@@ -220,6 +231,11 @@ export class SwitchEngine {
   #persistenceNotice: PersistenceNotice | null = null;
   /** 重试退避等待的可唤醒钩子（cancelWaiting 的 draining 打断 / dispose）。 */
   #retryWaitWake: (() => void) | null = null;
+  /**
+   * 必修-1（r2-4）：账本降级开闸期间放行的在飞回合。后台重读成功并迟到重关闸后，
+   * 只对该 txId 的恢复路径生效：等待 activeTurn/status running 或 bridge.busy 自然清空后才允许 reload/verify。
+   */
+  #degradedRecoveryTxId: string | null = null;
 
   constructor(deps: TransactionDeps) {
     this.#deps = deps;
@@ -357,10 +373,13 @@ export class SwitchEngine {
     this.#deps.onChanged?.();
     const tx = loaded.transaction;
     if (!tx || tx.phase === "ready" || tx.phase === "canceled") {
+      this.#degradedRecoveryTxId = null;
       this.#reportCredentialTrust("unknown");
       this.#deps.onChanged?.();
       return;
     }
+    // 必修-1：从这一刻起记录 r2-4 恢复路径；后续恢复核验先等在飞回合自然结束，绝不打断。
+    this.#degradedRecoveryTxId = tx.id;
     void (async () => {
       await this.#reportTrustFromCurrentEmail(tx);
       if (this.#disposed) return;
@@ -430,6 +449,43 @@ export class SwitchEngine {
     });
   }
 
+  #isDegradedRecoveryTx(txId: string | null | undefined): boolean {
+    return Boolean(txId && this.#degradedRecoveryTxId === txId);
+  }
+
+  /**
+   * 必修-1：判断是否仍有降级开闸窗口放行的在飞回合。只读观测，不调用 cancel/close/reload 加速。
+   * 任一 bridge 报 busy，或任一未归档会话 activeTurn 非空 / status running，都视为仍需等待自然结束。
+   */
+  async #hasInflightNaturalTurns(): Promise<boolean> {
+    const bridges = this.#deps.bridges();
+    if (bridges.some((bridge) => bridge.busy)) return true;
+    const sessions = await this.#deps.listSessions().catch(() => null);
+    const ids = sessions
+      ? sessions.filter((session) => !session.archived && session.status !== "closed").map((session) => session.id)
+      : [...new Set([
+          ...bridges.flatMap((bridge) => bridge.agentId ? [bridge.agentId] : []),
+          ...(this.transaction?.ids ?? []),
+        ])];
+    for (const id of ids) {
+      const session = sessions?.find((candidate) => candidate.id === id);
+      if (session?.status === "running") return true;
+      const bridge = bridges.find((candidate) => candidate.agentId === id);
+      if (bridge?.busy) return true;
+      const agent = await this.#deps.fetchAgent(id).catch(() => null);
+      if (agent && !agent.archivedAt && (agent.status === "running" || Boolean(agent.activeTurn))) return true;
+    }
+    return false;
+  }
+
+  /** 仅 r2-4 恢复路径使用：在飞回合自然结束（或被 dispose 终止）前不选择 reload 目标。 */
+  async #waitForDegradedNaturalIdle(txId: string): Promise<void> {
+    while (!this.#disposed && this.#isDegradedRecoveryTx(txId)) {
+      if (!(await this.#hasInflightNaturalTurns())) return;
+      await this.#sleep(200);
+    }
+  }
+
   /**
    * 229-3 单一提交封装 + r2-1 三类重试边界：
    * - entry（第一类）：新操作入口；累计最多 3 s；耗尽保留“未开始切号”终态失败提示并返回 io（旧请求作废、无定时器）。
@@ -437,11 +493,12 @@ export class SwitchEngine {
    * - recovery（第三类）：进入恢复状态的提交；250ms→5s 持续重试直到成功或 dispose，期间保持关闸与“正在重试”。
    * 只有 StateStore 返回 reason==="io" 才重试；program-error/conflict/unavailable 立即失败不重试。
    */
-  async #commit<T>(req: TxCommitRequest<T>, kind: CommitKind, interruptible = true): Promise<RetryCommitResult<T>> {
+  async #commit<T>(req: TxCommitRequest<T>, kind: CommitKind, interruptible = true, options: CommitFlowOptions = {}): Promise<RetryCommitResult<T>> {
     const budget = kind === "entry" ? ENTRY_RETRY_BUDGET_MS : kind === "progress" ? PROGRESS_RETRY_BUDGET_MS : Number.POSITIVE_INFINITY;
     let firstFailureAt: number | null = null;
     let waitedTotal = 0;
     let retryIndex = 0;
+    const cancelApplicable = (): boolean => kind === "progress" && interruptible && this.#cancelRequested && this.canCancel;
     for (;;) {
       if (this.#disposed) {
         if (this.#clearSaveNotice()) this.#deps.onChanged?.();
@@ -449,6 +506,12 @@ export class SwitchEngine {
       }
       const result = await this.#deps.state.commitTransaction(req);
       if (result.ok) {
+        // 修复引入-4：只在实际提交成功后、onChanged→republish 之前切换信任输入；
+        // 写失败重试期间的提示发布仍读取旧 startupCredential，旧已提交 recovery 的闸门/守卫保持完全一致。
+        if (options.trust !== undefined) this.#reportCredentialTrust(options.trust);
+        if (result.tx && (result.tx.phase === "ready" || result.tx.phase === "canceled")) {
+          if (this.#degradedRecoveryTxId === result.tx.id) this.#degradedRecoveryTxId = null;
+        }
         this.#persistenceNotice = null;
         this.#deps.onChanged?.();
         return result as CommittedTxResult<T>;
@@ -473,6 +536,11 @@ export class SwitchEngine {
         if (this.#clearSaveNotice()) this.#deps.onChanged?.();
         return { ok: false, reason: "disposed" };
       }
+      // 必修-3：写尝试在飞期间 cancelWaiting 已置旗标并返回 true（当时尚无 retry 等待可唤醒）。
+      // 该次写最终失败后、进入任何退避/耗尽返回之前必须立即消费取消，不能重试原请求或返回 io。
+      if (cancelApplicable()) {
+        return await this.#commitCanceledAfterInterrupt(result.error, options.interruptCarry);
+      }
       const elapsed = Math.max(now - firstFailureAt, waitedTotal);
       if (kind !== "recovery" && elapsed >= budget) {
         // entry：保留 not-started 终态失败提示；progress：保留 retrying 供任务失败转第三类继续（不残留由后续终局清理）。
@@ -484,24 +552,36 @@ export class SwitchEngine {
         const remaining = budget - elapsed;
         if (waitMs > remaining) waitMs = remaining;
       }
+      let remainingWait = waitMs;
       for (;;) {
-        const wake = await this.#sleepRetryOnce(waitMs);
+        if (cancelApplicable()) {
+          return await this.#commitCanceledAfterInterrupt(result.error, options.interruptCarry);
+        }
+        const sleepStartedAt = this.#now();
+        const wake = await this.#sleepRetryOnce(remainingWait);
         if (this.#disposed) {
           if (this.#clearSaveNotice()) this.#deps.onChanged?.();
           return { ok: false, reason: "disposed" };
         }
-        if (wake === "slept") break;
-        if (kind === "progress" && interruptible && this.#cancelRequested && this.canCancel) {
-          return await this.#commitCanceledAfterInterrupt(result.error);
+        // 必修-3：任何唤醒/等待回合结束后都重新评估取消，不只依赖注册后的 wake 回调。
+        if (cancelApplicable()) {
+          return await this.#commitCanceledAfterInterrupt(result.error, options.interruptCarry);
         }
-        // 其它唤醒（例如 cancelWaiting 但当前已不可取消）：继续等价等待，不应用旧请求。
+        if (wake === "slept") break;
+        // 无法消费的唤醒（例如 interruptible=false 时收到 cancel 旗标）：只补足剩余等待，不重睡完整周期。
+        const slept = Math.max(0, this.#now() - sleepStartedAt);
+        remainingWait -= slept;
+        if (remainingWait <= 0) break;
+        if (slept === 0) {
+          await Promise.resolve();
+        }
       }
       waitedTotal += waitMs;
     }
   }
 
   /** draining 用户取消打断第二类退避等待：放弃未落盘原请求，重新提交 canceled（仍第二类，预算重置）。 */
-  async #commitCanceledAfterInterrupt<T>(cause: unknown): Promise<RetryCommitResult<T>> {
+  async #commitCanceledAfterInterrupt<T>(cause: unknown, carry?: InterruptCancelCarry): Promise<RetryCommitResult<T>> {
     const current = this.transaction;
     if (!current || current.phase !== "draining" || !this.canCancel) return { ok: false, reason: "io", error: cause };
     const detail = "已取消切换。";
@@ -510,7 +590,31 @@ export class SwitchEngine {
       from: ["draining"],
       apply: (draft, live) => {
         if (!live) return;
-        draft.transaction = { ...live, phase: "canceled", retryable: false, detail, completedAt: this.#now() };
+        const interruptedIds = [...new Set([...(carry?.interruptedIds ?? [])])];
+        const next: SwitchTransaction = {
+          ...live,
+          ...(carry && interruptedIds.length > 0 ? {
+            ids: [...new Set([...live.ids, ...interruptedIds])],
+            interruptedIds: [...new Set([...live.interruptedIds, ...interruptedIds])],
+            originalNativeIds: { ...live.originalNativeIds, ...structuredClone(carry.originalNativeIds) },
+          } : {}),
+          phase: "canceled",
+          retryable: false,
+          detail,
+          completedAt: this.#now(),
+        };
+        draft.transaction = next;
+        // 修复引入-3：InterruptForDrain 已经真实调用 cancelAgent；取消路径把同一批 pendingResumes 原子落账并确认可续跑，
+        // 与取消落定同生共死（不丢失、不重复），开闸后由 processResumes 恰好补发一次。
+        if (carry) {
+          for (const r of carry.resumes) {
+            const dedup = resumeDedupKey(r.agentId, r.turnId);
+            if (!draft.sentKeys.includes(dedup) &&
+                !draft.pendingResumes.some((x) => x.agentId === r.agentId && x.turnId === r.turnId)) {
+              draft.pendingResumes.push({ ...structuredClone(r), confirmed: true });
+            }
+          }
+        }
       },
     }, "progress", false);
     if (canceled.ok) {
@@ -520,8 +624,8 @@ export class SwitchEngine {
     return canceled;
   }
 
-  async #commitOrThrow<T>(req: TxCommitRequest<T>, kind: CommitKind, interruptible = true): Promise<CommittedTxResult<T>> {
-    const result = await this.#commit(req, kind, interruptible);
+  async #commitOrThrow<T>(req: TxCommitRequest<T>, kind: CommitKind, interruptible = true, options: CommitFlowOptions = {}): Promise<CommittedTxResult<T>> {
+    const result = await this.#commit(req, kind, interruptible, options);
     if (result.ok) return result;
     if (result.reason === "cancelled") throw new SwitchCanceledAfterRetry();
     if (result.error instanceof Error) throw result.error;
@@ -533,6 +637,7 @@ export class SwitchEngine {
     from: readonly TxSource[],
     build: (current: SwitchTransaction, draft: PluginState) => SwitchTransaction,
     kind: CommitKind = "progress",
+    options: CommitFlowOptions = {},
   ): Promise<SwitchTransaction> {
     const result = await this.#commitOrThrow<SwitchTransaction>({
       id: base.id,
@@ -543,7 +648,7 @@ export class SwitchEngine {
         draft.transaction = next;
         return next;
       },
-    }, kind);
+    }, kind, true, options);
     return result.tx ?? base;
   }
 
@@ -576,6 +681,7 @@ export class SwitchEngine {
     tx: SwitchTransaction,
     outcomes: SwitchTransaction["outcomes"],
     detail: string,
+    trust?: StartupCredential,
   ): Promise<SwitchTransaction | null> {
     const result = await this.#commit<SwitchTransaction>({
       id: tx.id,
@@ -596,7 +702,7 @@ export class SwitchEngine {
         draft.transaction = settled;
         return settled;
       },
-    }, "progress");
+    }, "progress", true, trust !== undefined ? { trust } : {});
     if (!result.ok) {
       if (result.reason === "conflict" || result.reason === "disposed" || result.reason === "cancelled") return null;
       if (result.error instanceof Error) throw result.error;
@@ -658,10 +764,8 @@ export class SwitchEngine {
       };
 
       this.#cancelRequested = false;
-      // 新切号目标与当前本机凭据无关：先回退到保守信任（非目标），直到凭据写入并核验为目标。
-      this.#reportCredentialTrust(priorEmail === null ? "unknown" : "other");
       // 229-3 第一类入口提交：磁盘失败最多重试约 3 s，失败则账本/闸门/守卫完全不变并释放锁；
-      // 成功后 publisher 才按已提交 draining 关闸并发布，旧请求作废不因磁盘恢复自行开始。
+      // 成功后在同一提交边界先切换保守信任再发布 draining；失败期间旧已提交 recovery 的白名单/守卫不变（R84 FI-4）。
       await this.#commitOrThrow({
         id: null,
         from: ["none", "ready", "canceled", "recovery"],
@@ -669,8 +773,9 @@ export class SwitchEngine {
           draft.transaction = tx;
           return tx;
         },
-      }, "entry");
+      }, "entry", true, { trust: priorEmail === null ? "unknown" : "other" });
       if (this.#disposed || !this.#ownsReservation(token)) throw new Error("插件正在停止。");
+      this.#degradedRecoveryTxId = null;
       void this.#startJob(() => this.#runSwitch(tx, req.api), token);
       handedOff = true;
     } finally {
@@ -705,6 +810,7 @@ export class SwitchEngine {
     current: string | null,
     api?: HostApi,
     preserveIfAlreadyRecovery?: boolean,
+    startKind: CommitKind = "progress",
   ): Promise<void> {
     if (this.#disposed) return;
     const originPriorEmail = tx.originPriorEmail ?? tx.priorEmail;
@@ -755,8 +861,25 @@ export class SwitchEngine {
         detail: `${failedDetail} 已排除 ${tx.targetEmail}，改为切换到 ${next.email}。`,
       };
       this.#cancelRequested = false;
-      this.#reportCredentialTrust("other");
-      await this.#commitExisting(tx, ["recovery", "reloading", "draining", "switching", "resuming"], (current) => ({ ...current, ...reset, outcomes: reset.outcomes, ids: reset.ids }), "progress");
+      const applyReset = (current: SwitchTransaction): SwitchTransaction => ({ ...current, ...reset, outcomes: reset.outcomes, ids: reset.ids });
+      if (startKind === "entry") {
+        // 必修-4：maybeAutoRecover 目标被排除但选出有效 fallback 时，启动恢复运行的首个 draining 提交属第一类 3 s；
+        // 失败（io 预算耗尽/程序错误等）直接停在原 recovery，不抛给 #handleJobFailure 拖入第三类长期占锁。
+        const entry = await this.#commit<SwitchTransaction>({
+          id: tx.id,
+          from: ["recovery", "reloading", "draining", "switching", "resuming"],
+          apply(draft, current) {
+            if (!current) return reset;
+            const next = applyReset(current);
+            draft.transaction = next;
+            return next;
+          },
+        }, "entry", true, { trust: "other" });
+        if (!entry.ok) return;
+        await this.#runSwitch(entry.tx ?? reset, api);
+        return;
+      }
+      await this.#commitExisting(tx, ["recovery", "reloading", "draining", "switching", "resuming"], applyReset, "progress", { trust: "other" });
       await this.#runSwitch(reset, api);
       return;
     }
@@ -778,8 +901,8 @@ export class SwitchEngine {
     );
   }
 
-  async #recoverPostWriteReload(tx: SwitchTransaction, api?: HostApi): Promise<void> {
-    const verifyRes = await this.#reloadAndVerify(tx, api);
+  async #recoverPostWriteReload(tx: SwitchTransaction, api?: HostApi, prepruned?: { uncertainIds: string[] }): Promise<void> {
+    const verifyRes = await this.#reloadAndVerify(tx, api, prepruned);
     if (verifyRes.allVerified || this.#disposed) return;
 
     await this.#handleIncompleteReload(
@@ -991,6 +1114,41 @@ export class SwitchEngine {
     return "stop";
   }
 
+  /**
+   * R84 必修-4 + 修复引入-2 + 修复引入-4：
+   * 启动恢复核验前先按 r2-4 等在飞回合自然结束，先裁剪归档/关闭会话，再把裁剪结果作为
+   * 第一类 3 s 入口提交（reloading）的 apply 基础；信任 "target" 只在该入口提交成功后发布。
+   * 入口失败抛错：调用方（maybeAutoRecover）捕获后保持原 recovery 账本/旧投影并释放锁。
+   */
+  async #commitRecoveryReloadEntry(tx: SwitchTransaction, api?: HostApi): Promise<{ tx: SwitchTransaction; uncertainIds: string[] }> {
+    if (this.#isDegradedRecoveryTx(tx.id)) {
+      await this.#waitForDegradedNaturalIdle(tx.id);
+      if (this.#disposed) throw new Error("插件正在停止。");
+    }
+    const outcomes: SwitchTransaction["outcomes"] = structuredClone(tx.outcomes);
+    const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
+    const prunedBase: SwitchTransaction = { ...pruneRes.tx, outcomes };
+    if (this.#disposed) throw new Error("插件正在停止。");
+    const committed = await this.#commitOrThrow<SwitchTransaction>({
+      id: tx.id,
+      from: ["recovery"],
+      apply(draft, live) {
+        if (!live) return prunedBase;
+        const next: SwitchTransaction = {
+          ...live,
+          ...prunedBase,
+          id: live.id,
+          phase: "reloading",
+          outcomes: structuredClone(outcomes),
+          detail: "正在重新核对会话并恢复新账号。",
+        };
+        draft.transaction = next;
+        return next;
+      },
+    }, "entry", true, { trust: "target" });
+    return { tx: committed.tx ?? prunedBase, uncertainIds: [...pruneRes.uncertainIds] };
+  }
+
   async retryRecovery(api?: HostApi): Promise<void> {
     const token = this.#reserve("当前有切换操作正在进行。", "当前有切换操作正在进行。");
     let handedOff = false;
@@ -1002,30 +1160,22 @@ export class SwitchEngine {
       if (this.#disposed || !this.#ownsReservation(token) || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
         throw new Error("当前有切换操作正在进行。");
       }
+      if (this.#isDegradedRecoveryTx(tx.id)) {
+        await this.#waitForDegradedNaturalIdle(tx.id);
+        if (this.#disposed) throw new Error("插件正在停止。");
+      }
       const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
       if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
-        // 凭据/当前登录已核验为目标账号：先报告 target 信任，再提交 reloading 并发布白名单。
-        this.#reportCredentialTrust("target");
-        const reloading = await this.#commitOrThrow<SwitchTransaction>({
-          id: tx.id,
-          from: ["recovery"],
-          apply(draft, live) {
-            if (!live) return tx;
-            const next: SwitchTransaction = { ...live, phase: "reloading", detail: "正在重新核对会话并恢复新账号。" };
-            draft.transaction = next;
-            return next;
-          },
-        }, "entry");
-        const committedReloading = reloading.tx ?? tx;
+        // 凭据/当前登录已核验为目标账号：先裁剪归档会话，再由第一类入口提交 reloading 并原子发布 target 信任/白名单。
+        const preparedReload = await this.#commitRecoveryReloadEntry(tx, api);
         if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
-        void this.#startJob(() => this.#recoverPostWriteReload(committedReloading, api), token);
+        void this.#startJob(() => this.#recoverPostWriteReload(preparedReload.tx, api, { uncertainIds: preparedReload.uncertainIds }), token);
         handedOff = true;
         return;
       }
 
       if (targetExcluded) {
         this.#cancelRequested = false;
-        this.#reportCredentialTrust(current === null ? "unknown" : "other");
         const fallbackCommit = await this.#commitOrThrow<SwitchTransaction>({
           id: tx.id,
           from: ["recovery"],
@@ -1040,7 +1190,7 @@ export class SwitchEngine {
             draft.transaction = next;
             return next;
           },
-        }, "entry");
+        }, "entry", true, { trust: current === null ? "unknown" : "other" });
         const resumingFallback = fallbackCommit.tx ?? tx;
         if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
         void this.#startJob(() =>
@@ -1061,7 +1211,6 @@ export class SwitchEngine {
           detail: "正在重新核对会话并继续切号。",
         };
         this.#cancelRequested = false;
-        this.#reportCredentialTrust(current === null ? "unknown" : "other");
         const resetCommit = await this.#commitOrThrow<SwitchTransaction>({
           id: tx.id,
           from: ["recovery"],
@@ -1071,7 +1220,7 @@ export class SwitchEngine {
             draft.transaction = next;
             return next;
           },
-        }, "entry");
+        }, "entry", true, { trust: current === null ? "unknown" : "other" });
         const committedReset = resetCommit.tx ?? reset;
         if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
         void this.#startJob(() => this.#runSwitch(committedReset, api), token);
@@ -1100,6 +1249,13 @@ export class SwitchEngine {
       if (this.#disposed || !this.#ownsReservation(token) || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
         throw new Error("当前有切换操作正在进行。");
       }
+      if (this.#isDegradedRecoveryTx(tx.id)) {
+        await this.#waitForDegradedNaturalIdle(tx.id);
+        if (this.#disposed) throw new Error("插件正在停止。");
+        if (!this.#ownsReservation(token) || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
+          throw new Error("当前有切换操作正在进行。");
+        }
+      }
       if (!sameEmail(current, tx.targetEmail) || tx.excludedAccountIds?.includes(tx.accountId)) {
         throw new Error("当前本机登录尚未切换到目标账号，无法直接跳过恢复。");
       }
@@ -1124,10 +1280,9 @@ export class SwitchEngine {
         outcomes[id] = { email: prev?.email ?? null, verified: false, skipped: true, reason: prev?.reason ?? "skipped-by-user" };
       }
 
-      // 恢复核验确认当前=目标：先报告凭据信任，再由单一提交落定 ready（第二类）；耗尽走任务失败 EnterRecovery。
-      this.#reportCredentialTrust("target");
+      // 恢复核验确认当前=目标：目标信任随 ready 落定提交成功原子发布；耗尽走任务失败 EnterRecovery。
       try {
-        await this.#settleSwitchSuccess(currentTx, outcomes, "已跳过异常会话并恢复本机消息发送。");
+        await this.#settleSwitchSuccess(currentTx, outcomes, "已跳过异常会话并恢复本机消息发送。", "target");
       } catch (error) {
         if (error instanceof SwitchCanceledAfterRetry) throw error;
         await this.#handleJobFailure(error);
@@ -1188,6 +1343,9 @@ export class SwitchEngine {
       this.#recoveryAttempts = { txId: tx.id, count: 0, nextAt: 0 };
     }
     if (now < this.#recoveryAttempts.nextAt) return;
+    // 必修-1（r2-4）：仅对降级开闸后迟到重读的同一事务生效。在飞回合自然结束前只延后本轮自动恢复，
+    // 不占单飞锁、不推进 recoveryAttempts 退避、不写账本，更不 cancel/reload 加速；下一轮 tick 再来。
+    if (this.#isDegradedRecoveryTx(tx.id) && await this.#hasInflightNaturalTurns()) return;
     // Synchronous single-flight reservation BEFORE the first await (forced credential read).
     const token = this.#reserve("插件正在停止。", "当前切换操作正在进行。");
     let handedOff = false;
@@ -1209,8 +1367,15 @@ export class SwitchEngine {
         : Math.min(300_000, 30_000 * (2 ** (attempt - 3))));
 
       if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
-        this.#reportCredentialTrust("target");
-        const job = this.#startJob(() => this.#recoverPostWriteReload(tx), token);
+        // 必修-4 + 引入-2/4：先裁剪归档会话，再以第一类入口提交 reloading；target 信任仅随成功提交发布。
+        let preparedReload: { tx: SwitchTransaction; uncertainIds: string[] };
+        try {
+          preparedReload = await this.#commitRecoveryReloadEntry(tx);
+        } catch {
+          return;
+        }
+        if (this.#disposed || !this.#ownsReservation(token)) return;
+        const job = this.#startJob(() => this.#recoverPostWriteReload(preparedReload.tx, undefined, { uncertainIds: preparedReload.uncertainIds }), token);
         handedOff = true;
         await job;
         return;
@@ -1218,7 +1383,9 @@ export class SwitchEngine {
 
       if (targetExcluded) {
         if (!this.#deps.electFallbackTarget) return;
-        this.#reportCredentialTrust(current === null ? "unknown" : "other");
+        this.#cancelRequested = false;
+        // 必修-4：备用选举仍在单飞锁内采样；仅当确实选出有效 fallback 时，escalate 的首个 draining 提交才走第一类 3 s
+        // 入口边界并随提交成功原子切换信任。没有 fallback 时保持原 recovery 账本/详情不变（不预写 draining）。
         const job = this.#startJob(() =>
           this.#escalateTargetFailureFromRecovery(
             tx,
@@ -1227,6 +1394,7 @@ export class SwitchEngine {
             current,
             undefined,
             true,
+            "entry",
           ),
           token,
         );
@@ -1245,7 +1413,6 @@ export class SwitchEngine {
           detail: "正在自动重新执行切号流程。",
         };
         this.#cancelRequested = false;
-        this.#reportCredentialTrust(current === null ? "unknown" : "other");
         // 自动恢复重开切号的首个提交属第一类：3 s 失败预算，失败保留 recovery 原账本/提示，不自动起跑。
         const resetCommit = await this.#commit<SwitchTransaction>({
           id: tx.id,
@@ -1256,7 +1423,7 @@ export class SwitchEngine {
             draft.transaction = next;
             return next;
           },
-        }, "entry");
+        }, "entry", true, { trust: current === null ? "unknown" : "other" });
         if (!resetCommit.ok || this.#disposed || !this.#ownsReservation(token)) return;
         const committedReset = resetCommit.tx ?? reset;
         const job = this.#startJob(() => this.#runSwitch(committedReset), token);
@@ -1767,7 +1934,9 @@ export class SwitchEngine {
   async #reconcileInterruptedOnStartup(tx: SwitchTransaction): Promise<void> {
     const currentEmail = await this.#deps.readCurrentEmail(true).catch(() => null);
     if (tx.softSwitch && tx.phase === "draining" && tx.interruptedIds.length === 0 && sameLogin(currentEmail, tx.priorEmail)) {
-      await this.#abortSoftSwitch(tx, "插件重启前空闲预切换尚未开始，已自动取消。");
+      // 必修-2：启动对账内所有终局提交统一走第三类 recovery（持续 250ms→5s 重试直到成功/dispose），
+      // 不能用第二类 30s 预算，否则耗尽后释放锁却把账本永久留在 draining 并残留“正在重试”。
+      await this.#abortSoftSwitch(tx, "插件重启前空闲预切换尚未开始，已自动取消。", "recovery");
       return;
     }
     const recoveryBase = tx.softSwitch ? { ...tx, allowInterrupt: true } : tx;
@@ -1787,7 +1956,7 @@ export class SwitchEngine {
    * 229-3：取消落定同样经单一提交入口（第二类）；成功提交后由 publisher 按 committed canceled 开闸，
    * 引擎再触发续跑；失败时闸门保持原状，不提前放闸、不触发续跑。
    */
-  async #settleCanceled(tx: SwitchTransaction, detail: string): Promise<boolean> {
+  async #settleCanceled(tx: SwitchTransaction, detail: string, kind: CommitKind = "progress"): Promise<boolean> {
     const result = await this.#commit<SwitchTransaction>({
       id: tx.id,
       from: ["draining", "switching", "reloading", "resuming", "recovery"],
@@ -1803,7 +1972,7 @@ export class SwitchEngine {
         draft.transaction = canceled;
         return canceled;
       },
-    }, "progress", false);
+    }, kind, false);
     if (!result.ok) {
       if (result.reason === "conflict" || result.reason === "disposed" || result.reason === "cancelled") return false;
       if (result.error instanceof Error) throw result.error;
@@ -1819,8 +1988,8 @@ export class SwitchEngine {
     await this.#settleCanceled(tx, "已取消切换。");
   }
 
-  async #abortSoftSwitch(tx: SwitchTransaction, detail: string): Promise<void> {
-    await this.#settleCanceled(tx, detail);
+  async #abortSoftSwitch(tx: SwitchTransaction, detail: string, kind: CommitKind = "progress"): Promise<void> {
+    await this.#settleCanceled(tx, detail, kind);
   }
 
   async #runSwitch(initialTx: SwitchTransaction, api?: HostApi): Promise<void> {
@@ -1928,8 +2097,7 @@ export class SwitchEngine {
             attemptCount: (currentTx.attemptCount ?? 1) + 1,
             detail: `${detail} 已排除 ${failedEmail}，改为切换到 ${next.email}。`,
           };
-          this.#reportCredentialTrust("other");
-          currentTx = await this.#commitExisting(currentTx, ["draining", "switching", "reloading", "resuming", "recovery"], (current) => ({ ...current, ...currentTx, id: current.id }));
+          currentTx = await this.#commitExisting(currentTx, ["draining", "switching", "reloading", "resuming", "recovery"], (current) => ({ ...current, ...currentTx, id: current.id }), "progress", { trust: "other" });
           return "retry";
         }
       }
@@ -2220,13 +2388,12 @@ export class SwitchEngine {
 
       const alreadyOnTarget = sameEmail(incumbent, currentTx.targetEmail);
       if (!alreadyOnTarget && incumbent !== null && !sameLogin(incumbent, currentTx.priorEmail)) {
-        this.#reportCredentialTrust("other");
         const uncertain = await this.#commitExisting(currentTx, ["switching", "reloading", "draining", "resuming"], (current) => ({
           ...current,
           phase: "recovery",
           excludedAccountIds: [...excluded],
           detail: "切换期间检测到本机登录已变化，请核对后重试。",
-        }), "recovery");
+        }), "recovery", { trust: "other" });
         currentTx = uncertain;
         return;
       }
@@ -2265,13 +2432,12 @@ export class SwitchEngine {
             if (await handleNonTargetFailure("写入新账号凭据遇到临时错误。") === "retry") continue;
             return;
           }
-          this.#reportCredentialTrust("unknown");
           currentTx = await this.#commitExisting(currentTx, ["switching", "reloading", "draining", "resuming"], (current) => ({
             ...current,
             phase: "recovery",
             excludedAccountIds: [...excluded],
             detail: "账号凭据状态不确定，请检查本机登录并点击重试恢复。",
-          }), "recovery");
+          }), "recovery", { trust: "unknown" });
           return;
         }
       }
@@ -2279,8 +2445,7 @@ export class SwitchEngine {
       // Credential committed! Only automatic switches trigger the 5m cooldown & departed list;
       // manual switches clear stale cooldown so automation remains unblocked on the user-chosen account.
       const priorAcct = this.#deps.getAccountByEmail(currentTx.priorEmail);
-      // r3 第 2 条：凭据已写入并核验为目标账号 → 必须先 setStartupCredential("target")，再提交/发布 reloading。
-      this.#reportCredentialTrust("target");
+      // r3 第 2 条 + R84 FI-4：凭据已写入并核验为目标账号 → 仅当 reloading 提交成功时，在同一提交边界先切换 target 再发布守卫。
       const reloadCommit = await this.#commitOrThrow<SwitchTransaction>({
         id: currentTx.id,
         from: ["switching"],
@@ -2320,7 +2485,7 @@ export class SwitchEngine {
           draft.transaction = next;
           return next;
         },
-      }, "progress");
+      }, "progress", true, { trust: "target" });
       currentTx = reloadCommit.tx ?? currentTx;
 
       const verifyRes = await this.#reloadAndVerify(currentTx, api);
@@ -2383,6 +2548,11 @@ export class SwitchEngine {
       detail: "正在中止未结束的回合，准备安全切换。",
     };
     // 229-3/r2-5：重试时在最新账本上重算交易字段并重新按 sentKeys/pendingResumes 去重，绝不重复追加续跑登记。
+    // R84 修复引入-3：同一批已真实 cancelAgent 的副作用也作为取消 carry 传入；若本次第二类写最终失败窗口被取消，
+    // canceled 落定会原子带上 interruptedIds/originalNativeIds/pendingResumes，绝不丢弃。
+    const interruptCarry: InterruptCancelCarry | undefined = interrupted.length > 0 || newResumes.length > 0
+      ? { interruptedIds: [...new Set(interrupted)], originalNativeIds: nativeMap, resumes: newResumes }
+      : undefined;
     const result = await this.#commitOrThrow<SwitchTransaction>({
       id: tx.id,
       from: ["draining", "switching", "reloading", "resuming"],
@@ -2404,7 +2574,7 @@ export class SwitchEngine {
         }
         return next;
       },
-    }, "progress");
+    }, "progress", true, interruptCarry ? { interruptCarry } : {});
     return result.tx ?? fallbackTx;
   }
 
@@ -2494,12 +2664,27 @@ export class SwitchEngine {
   async #reloadAndVerify(
     tx: SwitchTransaction,
     api?: HostApi,
+    prepruned?: { uncertainIds: string[] },
   ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[]; verifyStartedAt: number }> {
     const verifyStartedAt = this.#now();
+    // 必修-1：r2-4 迟到重关闸后的恢复核验，在筛选未 settled 会话之前等待在飞回合自然结束。
+    if (this.#isDegradedRecoveryTx(tx.id)) {
+      await this.#waitForDegradedNaturalIdle(tx.id);
+      if (this.#disposed) return { allVerified: false, outcomes: { ...tx.outcomes }, tx, uncertainIds: [], verifyStartedAt };
+    }
     const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
-    const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
-    let currentTx = pruneRes.tx;
-    const uncertainIds = new Set(pruneRes.uncertainIds);
+    let currentTx: SwitchTransaction;
+    let uncertainIds: Set<string>;
+    if (prepruned) {
+      // 恢复入口提交前已完成一次权威裁剪（结果已写入 reloading 账本）；此处沿用同一次读取证据，
+      // 不再二次 list/fetch（否则瞬时失败计数会被提前消费，且归档 ID 已不可能回流）。
+      currentTx = tx;
+      uncertainIds = new Set(prepruned.uncertainIds);
+    } else {
+      const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
+      currentTx = pruneRes.tx;
+      uncertainIds = new Set(pruneRes.uncertainIds);
+    }
     const pendingQuotaIds = this.#quotaProtectedIds();
     const isSettled = (id: string) => Boolean(outcomes[id]?.verified || outcomes[id]?.skipped);
 
@@ -2524,7 +2709,16 @@ export class SwitchEngine {
     currentTx = await this.#commitExisting(
       currentTx,
       ["recovery", "reloading"],
-      (current) => ({ ...current, phase: "reloading", detail: "正在恢复原会话并核对新登录账号。" }),
+      // 修复引入-2：进入 reloading 的提交必须携带刚裁剪后的 ids/originalNativeIds/outcomes 快照，
+      // 不能只用账本旧 current 的完整字段，否则归档/关闭会话会被重新写回并传给 reloadAgent。
+      (current) => ({
+        ...current,
+        ids: [...currentTx.ids],
+        originalNativeIds: structuredClone(currentTx.originalNativeIds),
+        outcomes: structuredClone(outcomes),
+        phase: "reloading",
+        detail: "正在恢复原会话并核对新登录账号。",
+      }),
       "progress",
     );
 
@@ -2744,7 +2938,12 @@ export class SwitchEngine {
         // Also allow if original account is reached after a verified intermediate handoff.
         const returnedAfterHandoff = tx?.phase === "ready" && sameEmail(tx.targetEmail, currentEmail) &&
           tx.priorEmail && !sameEmail(tx.priorEmail, currentEmail) && (tx.completedAt ?? 0) > resume.createdAt;
-        if (!returnedAfterHandoff) return;
+        // R84 修复引入-3：用户取消已经打断的切号（InterruptForDrain 已实际 cancelAgent）时，
+        // canceled 落账保留了 confirmed pendingResume；在原账号仍通过下方正额度检查时允许续跑该被中断回合一次。
+        // 若原账号额度仍不足，下方 hasPositive 会拒绝并保留登记，待后续核验换号/恢复后处理。
+        const canceledInterruptOnSameAccount = tx?.phase === "canceled" && tx.id === resume.switchId &&
+          sameEmail(resume.failedEmail, currentEmail);
+        if (!returnedAfterHandoff && !canceledInterruptOnSameAccount) return;
       }
     } else if (resume.origin !== "switch" && sameEmail(resume.failedEmail, currentEmail)) {
       // Same-account quota recovery requires a real verified return after failure AND fresh positive quota.

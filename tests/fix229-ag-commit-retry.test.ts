@@ -86,7 +86,8 @@ test("R2-2a 第二类普通提交：draining 退避等待中 cancelWaiting 立�
     assert.equal(guard.active, false);
     assert.equal(guard.phase, "idle");
     assert.equal(guard.gateBlocked, false);
-    assert.equal(h.bridges.size >= 0, true);
+    assert.deepEqual(h.cancelCalls, [], "普通第二类退避取消发生在 InterruptForDrain 之前，不应中断任何会话");
+    assert.equal(h.sent.length, 0, "未被中断的会话没有 switch pendingResume，不得产生续跑");
   } finally {
     await h.dispose();
   }
@@ -123,7 +124,7 @@ test("R2-3 第二类耗尽→第三类持续重试：落定提交失败超过 30
     const failStart = h.now();
     try {
       try {
-        await waitFor(() => h.now() - failStart >= 31_000 && h.engine.persistenceNotice?.kind === "retrying" && skipOutcome === "pending", "第二类耗尽转入第三类持续重试");
+        await waitFor(() => h.now() - failStart >= 31_000 && h.engine.persistenceNotice?.kind === "retrying" && skipOutcome === "pending", "第二类耗尽转入第三类持续重试", 30_000);
       } catch {
         throw new Error(`第二类耗尽转入第三类失败：elapsed=${h.now() - failStart} notice=${JSON.stringify(h.engine.persistenceNotice)} skipOutcome=${skipOutcome} skipError=${String(skipError)} phase=${h.engine.transaction?.phase} failWrites=${h.disk.failWrites} writeFailures=${h.disk.writeFailures}`);
       }
@@ -154,8 +155,9 @@ test("R2-3 第二类耗尽→第三类持续重试：落定提交失败超过 30
       assert.equal(finalTx.phase, "ready");
       assert.equal(finalTx.outcomes["s2"]?.verified, true);
       assert.ok(h.reloadCalls.length > reloadsBefore, "必须实际重新 reloadAgent 核验，而不是直接落定");
-      assert.ok(h.reloadCalls.length >= reloadsBefore + 1);
-      assert.deepEqual(h.sent.length >= 0, true);
+      assert.equal(h.reloadCalls.at(-1), "s2", "只重新 reload 尚未 verified 的 s2；已提交 verified 的 s1 沿用已提交证据");
+      assert.equal(finalTx.outcomes["s1"]?.verified, true);
+      assert.equal(finalTx.ids.length, 2);
     } finally {
       console.error = originalError;
     }

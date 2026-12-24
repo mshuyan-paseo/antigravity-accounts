@@ -24,6 +24,8 @@ export interface HarnessOptions {
   stateOptions?: Record<string, unknown>;
   /** 引擎 sleep；缺省虚拟推进 now 并让出一个宏任务，保证第三类持续重试可被测试及时翻转磁盘后打断。 */
   sleep?: (ms: number) => Promise<void>;
+  /** 可选备用选举替身（默认无候选）；用于验证 targetExcluded 自动恢复入口边界。 */
+  electFallbackTarget?: TransactionDeps["electFallbackTarget"];
 }
 
 export function makeHarness(options: HarnessOptions) {
@@ -67,6 +69,7 @@ export function makeHarness(options: HarnessOptions) {
   const writer = new SwitchGuardWriter(options.dir, { epoch: "epoch-229-3", pid: 4242, now: () => now, log: (line) => logs.push("guard: " + line) });
   const sent: Array<{ agentId: string; messageId: string; text: string }> = [];
   const reloadCalls: string[] = [];
+  const reloadTimes: number[] = [];
   const cancelCalls: string[] = [];
   const closeCalls: string[] = [];
   const gateCalls: Array<{ blocked: boolean; allowAgentIds: string[] }> = [];
@@ -123,7 +126,7 @@ export function makeHarness(options: HarnessOptions) {
     isManagedLaunch: async () => true,
     bridges: () => [...bridges.values()],
     closeBridges: async () => { const ids = [...bridges.keys()]; bridges.clear(); closeCalls.push(...ids); return ids; },
-    listSessions: async () => [...agents.values()].map((a): ManagedSessionSummary => ({ id: a.id, title: a.id, status: a.status, archived: false, modelId: a.model ?? undefined, waitingOn: null, backgroundWorkCount: null, attentionReason: null })),
+    listSessions: async () => [...agents.values()].map((a): ManagedSessionSummary => ({ id: a.id, title: a.id, status: a.status, archived: Boolean(a.archivedAt), modelId: a.model ?? undefined, waitingOn: null, backgroundWorkCount: null, attentionReason: null })),
     fetchAgent: async (id) => agents.get(id) ?? null,
     fetchTailTimeline: async (id) => { const a = agents.get(id); return { agent: a ?? null, entries: a?.entries ?? [] }; },
     cancelAgent: async (id) => {
@@ -134,8 +137,10 @@ export function makeHarness(options: HarnessOptions) {
     reloadAgent: async (id, api) => {
       void api;
       reloadCalls.push(id);
+      reloadTimes.push(now);
       if (reloadFailIds.has(id)) throw new Error("reload failed");
       const a = agents.get(id)!;
+      if (a.archivedAt) throw new Error("agent not found");
       a.status = "idle";
       bridges.set(id, { agentId: id, bridgePid: 4000, childPid: 5000, email: currentEmail, busy: false, ready: true, starting: false, sessionIds: [`native-${id}`] });
     },
@@ -150,13 +155,13 @@ export function makeHarness(options: HarnessOptions) {
     fetchFreshQuota: async (id) => quotas.get(id)!,
     getCachedQuota: (id) => quotas.get(id),
     isTargetFreshForSwitch: async () => true,
-    electFallbackTarget: async () => null,
+    electFallbackTarget: options.electFallbackTarget ?? (async () => null),
     onChanged: () => { publisher.republish(); },
     onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
   } as TransactionDeps;
   engine = new SwitchEngine(deps);
   return {
-    state, broker, writer, publisher, engine, logs, disk, sent, reloadCalls, cancelCalls, closeCalls, gateCalls,
+    state, broker, writer, publisher, engine, logs, disk, sent, reloadCalls, reloadTimes, cancelCalls, closeCalls, gateCalls,
     agents, bridges, reloadFailIds, quotas, accounts,
     now: () => now,
     advance: (ms: number) => { now += ms; },

@@ -2364,6 +2364,9 @@ export default function contribute(server: PluginServerContext) {
     if (notifyScheduled) clearTimeout(notifyScheduled);
     clearAuthorization();
     engine.dispose();
+    // R84 修复引入-1：引擎停止后立即释放账本后台重读定时器并唤醒初始读取退避睡眠，
+    // 防止插件卸载/重载后旧 StateStore 实例继续重读、规范化甚至回写同一 dataDir。
+    stateStore.dispose();
     await Promise.all([
       switchGuard.dispose(),
       accountProvider.dispose(),
