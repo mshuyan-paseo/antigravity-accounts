@@ -1,5 +1,13 @@
 # 更新日志
 
+### Unreleased
+
+#### R76 终审共享脱敏母版同步（派单 258-C，仅推 `origin/dev`）
+
+- **终审母版与向量对齐**：经 `node scripts/sync-gates.mjs --apply --repos session-workbench,archived-session-cleanup,antigravity-accounts`，`shared/private-text-redaction.ts` 更新为全舰队终审权威母版 **`8d87cd8229261e8ac6f418ca1302c677956d0cc1e108b0af4896ad2806face6a`**（`8d87cd82…`），`tests/fixtures/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）；`sync-gates --check` 三仓对齐。
+- **runtime 资产重建**：执行 `npm run generate:runtime`（`node scripts/embed-runtime.mjs`）同步更新 `runtime/private-text-redaction.mjs`（SHA-256 `6e60c925…`）与 `server/runtime-assets.generated.ts`，`node scripts/embed-runtime.mjs --check` 退出 0，生成运行时与 `shared/private-text-redaction.ts` 经确定性类型剥离保持同源一致。
+- **定向验证**：12 个脱敏与 runtime 定向测试文件 2824/2824 通过，`typecheck`、`build:check`、日志脱敏/需求/文档门禁通过。开发期未改版本号、`main`/tag，未安装或重载插件。
+
 ### v0.8.4（2026-12-25）
 
 #### 派单 228-A 阶段二（228-M 母版精准同步至 487 向量、runtime 重建、SDK 诊断日志默认 `pathMode:"all"` 与 PEM 整块端到端回归；提交并推送 `origin dev`，版本保持 0.8.3）
