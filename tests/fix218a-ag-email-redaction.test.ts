@@ -1,6 +1,6 @@
 /**
  * Dispatch 218-A (217-M master sync) — AG must carry the shared email master (353 vectors at
- * 217-M; 444 vectors at 220-M) in
+ * 217-M; 444 at 220-M; 475 at 224-M) in
  * every production exit: server maskEmails/sanitizeLogText/sanitizeDisplayText, the generated
  * runtime/private-text-redaction.mjs module, and the real runtime/agy-bridge.mjs
  * redactDiagnostic/sanitizeLogText functions executed against that generated module.
@@ -106,17 +106,18 @@ test("218-A (217-M master): generated runtime module carries the same 217-M emai
   }
 });
 
-test("218-A: AG repo fixtures carry the 444-entry 220-M vector set", () => {
+test("224-M master sync: AG repo fixtures carry all 475 vectors (217-M/220-M/224-M groups)", () => {
   const fixture = JSON.parse(readFileSync(join(here, "fixtures", "path-redaction-vectors.json"), "utf8")) as { vectors: Array<{ id: string }> };
   const vectors = fixture.vectors;
-  assert.equal(vectors.length, 444, "synced shared vector fixture must hold 444 entries");
-  assert.equal(new Set(vectors.map((v) => v.id)).size, 444, "vector ids must be unique");
+  assert.equal(vectors.length, 475, "synced shared vector fixture must hold all 475 entries of the 224-M master");
+  assert.equal(new Set(vectors.map((v) => v.id)).size, 475, "vector ids must be unique");
   for (const id of ["d217-email-hyphen-suffix-please", "d217-email-idn-ascii-label-cn", "d217-email-atext-ampersand", "d217-email-quoted-local-ops"]) {
     assert.ok(vectors.some((v) => v.id === id), `missing 217-M vector ${id}`);
   }
+  assert.ok(vectors.length > 444, "224-M additions over the historical 444-entry 220-M set are present");
 });
 
-test("220-M (444 vectors): AG every exit masks quoted-@, domain-literal, Chinese-suffix and .mov exactly, keeps clip@2x.mov readable", () => {
+test("220-M regressions under the 475-vector 224-M master: AG every exit masks quoted-@, domain-literal, Chinese-suffix and .mov exactly, keeps clip@2x.mov readable", () => {
   const cases220M: Array<[string, string]> = [
     ['"alice@example.com"@example.org', "[email-redacted]"],
     ["user@[192.168.1.1]", "[email-redacted]"],

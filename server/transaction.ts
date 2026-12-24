@@ -372,10 +372,14 @@ export class SwitchEngine {
 
   /**
    * 154-C（design-goal-state-machine §4.5 第 9 条 / REQ-10 第 6 条）：唯一的“切换成功落定”函数。
-   * 固定顺序：确认事务仍是当前事务 → 释放闸门 → 持久化 ready → 仅在确实保存成功后写切号事实 → 触发续跑。
-   * settleSuccess、两处自动隔离出口、skipUnverifiedRecovery 全部经此落定；全文件只有这里的对象字面量写 ready。
-   * persist 返回 false（已销毁/事务被替换/放弃）或抛错时不写事实、不触发续跑；抛错继续交调用方按既有失败路径处理，
-   * 成功事实回调自身的异常由 #notifySwitchSucceeded 隔离，绝不把已保存成功的切号变成失败。
+   * fix 224-A / AG-02 起的固定顺序：确认事务仍是当前未结算事务 → 持久化 ready → **仅在保存成功后**
+   * 再次确认账本当前仍是这条 ready 事务 → 放开闸门 → 写成功事实 → 触发续跑。
+   * 闸门开放以 ready 已成功持久化为必要条件：persist 返回 false（已销毁/事务被替换/放弃）或抛错时
+   * 闸门保持原状（恢复期为关闭态及其白名单），不写事实、不触发续跑；抛错继续交调用方按既有失败路径处理。
+   * 已落盘 ready 后若在放闸前崩溃：重启 initialize 见到 phase:"ready" 走收尾分支 #setGate(false) 放开闸门，
+   * 并按事务编号幂等补写成功事实，不需另行修复账本。成功事实回调自身的异常由 #notifySwitchSucceeded 隔离，
+   * 绝不把已保存成功的切号变成失败。settleSuccess、两处自动隔离出口、skipUnverifiedRecovery 全部经此落定；
+   * 全文件只有这里的对象字面量写 ready。
    */
   async #settleSwitchSuccess(
     tx: SwitchTransaction,
@@ -384,10 +388,6 @@ export class SwitchEngine {
     persist?: (ready: SwitchTransaction) => Promise<boolean>,
   ): Promise<SwitchTransaction | null> {
     if (!this.#isSettlementCurrent(tx.id)) return null;
-    // Keep this literal dependency call direct: the 154-C/READY-1 source invariant pins the
-    // unique success-settlement gate release to `this.#deps.setGate(false)` before `phase: "ready"`.
-    this.#deps.setGate(false);
-    this.#gateState = { blocked: false, allowAgentIds: [] };
     const settled: SwitchTransaction = {
       ...tx,
       phase: "ready",
@@ -397,8 +397,19 @@ export class SwitchEngine {
       completedAt: this.#now(),
       detail,
     };
+    // 224-A / AG-02：先落盘、后放闸。旧的“先 setGate(false) 再 persist”让 ENOSPC/EPERM 等写失败
+    // 留下“真实 broker 已放行、账本仍 recovery”的分裂状态；放闸只在 saved === true 之后发生。
     const saved = persist ? await persist(settled) : await this.#saveTxIfCurrent(settled, tx.id);
     if (!saved) return null;
+    // 持久化 await 期间账本可能被销毁、替换或改写：放闸前再次确认当前仍是刚保存的这条 ready 事务。
+    // 不满足时保持闸门原状直接放弃，不写事实、不续跑。
+    const current = this.transaction;
+    if (this.#disposed || !current || current.id !== settled.id || current.phase !== "ready" ||
+        current.completedAt !== settled.completedAt) return null;
+    // Keep this literal dependency call direct: the READY-1 source invariant pins the unique
+    // success-settlement gate release to `this.#deps.setGate(false)`, now only after a durable ready.
+    this.#deps.setGate(false);
+    this.#gateState = { blocked: false, allowAgentIds: [] };
     this.#notifySwitchSucceeded(settled);
     this.#triggerResumes("all");
     return settled;
@@ -1527,29 +1538,38 @@ export class SwitchEngine {
     await this.#saveTx({ ...recoveryBase, phase: "recovery", detail: "Paseo 重启前切换未完成，未回滚到原账号，正在继续恢复。" });
   }
 
-  async #abortByUserCancel(tx: SwitchTransaction): Promise<void> {
-    this.#setGate(false);
-    await this.#saveTx({
-      ...tx,
-      phase: "canceled",
-      retryable: false,
-      detail: "已取消切换。",
-      completedAt: this.#now(),
-    });
-    // v0.7.3 defect B2: cancellation is a settlement too — redeliver gate-rejected messages.
-    this.#triggerResumes("all");
-  }
-
-  async #abortSoftSwitch(tx: SwitchTransaction, detail: string): Promise<void> {
-    this.#setGate(false);
-    await this.#saveTx({
+  /**
+   * fix 224-A / AG-02 同类根因收口：取消落定与成功落定同守“先落盘、后放闸”。
+   * 先以 #saveTxIfCurrent 原子写入 canceled（返回 true 才代表确实保存成功）；落盘后再确认引擎
+   * 未销毁且账本当前仍是刚保存的这条 canceled 事务，才 #setGate(false) 并触发续跑。
+   * 写盘抛错/返回 false/复核失败时闸门保持原状（不提前放闸），也不写成功事实或触发续跑。
+   */
+  async #settleCanceled(tx: SwitchTransaction, detail: string): Promise<boolean> {
+    const canceled: SwitchTransaction = {
       ...tx,
       phase: "canceled",
       retryable: false,
       detail,
       completedAt: this.#now(),
-    });
+    };
+    const saved = await this.#saveTxIfCurrent(canceled, tx.id);
+    if (!saved) return false;
+    const current = this.transaction;
+    if (this.#disposed || !current || current.id !== canceled.id || current.phase !== "canceled" ||
+        current.completedAt !== canceled.completedAt) return false;
+    this.#setGate(false);
     this.#triggerResumes("all");
+    return true;
+  }
+
+  async #abortByUserCancel(tx: SwitchTransaction): Promise<void> {
+    // v0.7.3 defect B2: cancellation is a settlement too — redeliver gate-rejected messages
+    // only after the canceled ledger entry is durable and the gate has been released.
+    await this.#settleCanceled(tx, "已取消切换。");
+  }
+
+  async #abortSoftSwitch(tx: SwitchTransaction, detail: string): Promise<void> {
+    await this.#settleCanceled(tx, detail);
   }
 
   async #runSwitch(initialTx: SwitchTransaction, api?: HostApi): Promise<void> {

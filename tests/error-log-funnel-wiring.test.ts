@@ -85,7 +85,11 @@ test("AG-R1 wiring: the funnel redacts home paths and the bridge carries the sam
   const maskBody = errorLogSource.slice(errorLogSource.indexOf("export function maskEmails"), errorLogSource.indexOf("export function redactHomePath"));
   assert.ok(maskBody.includes("redactPrivateText") && maskBody.includes("[email-redacted]"), "public maskEmails is shared-redaction safe");
   const notificationsSource = readFileSync(fileURLToPath(new URL("../server/notifications.ts", import.meta.url)), "utf8");
-  assert.ok(notificationsSource.includes("redactPrivateText") && notificationsSource.includes("redactEmails: false"), "notifications keeps partial readable email masking after shared path/credential hiding");
+  // fix 224-A / AG-01 阶段二：通知自由文本改用共享母版唯一扫描器 + 每地址回调生成部分打码文本；
+  // 不再保留本地 ASCII 邮箱正则，也不再把整封地址交给 [email-redacted] 全遮蔽。
+  const notificationMailBody = notificationsSource.slice(notificationsSource.indexOf("export function maskEmails"), notificationsSource.indexOf("export interface AccountNotifierOptions"));
+  assert.match(notificationMailBody, /redactPrivateText\([\s\S]*?redactEmails:\s*true[\s\S]*?emailPlaceholder:\s*\(address\)\s*=>\s*maskEmail\(address\)/, "notifications delegates free-text email recognition to the shared master and keeps partial masking via its per-address callback");
+  assert.ok(!notificationsSource.includes("EMAIL_IN_TEXT"), "the local ASCII email regex copy is deleted");
   // 140-A 补充：显示级漏斗与面板出口接线。
   assert.match(errorLogSource, /export function redactAbsolutePaths/, "display-tier all-path redaction exported");
   assert.match(errorLogSource, /export function sanitizeDisplayText/, "display funnel exported");

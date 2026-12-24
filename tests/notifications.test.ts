@@ -122,15 +122,17 @@ test("v0.7.1: a failure detail naming accounts in clear never reaches the push b
 });
 
 test("v0.7.1: maskEmails masks every address in free text and leaves the rest alone", () => {
-  assert.equal(maskEmails("a@b.cc"), "a@b.cc"); // short local parts were never shortened
+  // fix 224-A / AG-01（契约变更，按派单更新既有期望）：任何长度的本地部都必须打码，
+  // 长度 ≤5 只留首字符 + ***，更长的保持首 3 + *** + 尾 2；域名保留。
+  assert.equal(maskEmails("a@b.cc"), "a***@b.cc"); // was "a@b.cc" while short local parts leaked in clear
   assert.equal(maskEmails("first.last+tag@sub.example.co.uk"), "fir***ag@sub.example.co.uk");
   assert.equal(
     maskEmails("已排除 one@example.test，改为切换到 two.name@example.test。"),
-    "已排除 one@example.test，改为切换到 two***me@example.test。",
+    "已排除 o***@example.test，改为切换到 two***me@example.test。",
   );
   // A trailing sentence dot, a comma or a Chinese full stop is not part of the address.
-  assert.equal(maskEmails("x.y@example.test."), "x.y@example.test.");
-  assert.equal(maskEmails("see longname@example.test, then other@example.test;"), "see lon\*\*\*me@example.test, then other@example.test;");
+  assert.equal(maskEmails("x.y@example.test."), "x***@example.test.");
+  assert.equal(maskEmails("see longname@example.test, then other@example.test;"), "see lon\*\*\*me@example.test, then o***@example.test;");
   assert.equal(maskEmails("no address here"), "no address here");
   assert.equal(maskEmail(""), "未知账号");
   assert.equal(maskEmail(null), "未知账号");

@@ -324,6 +324,9 @@ test("154-C/FAIL-1 ready 持久化失败：不写切号事实、不触发续跑�
     assert.equal(tx.id, "tx-ready-save-fails");
     assert.deepEqual(facts, [], "保存失败不得写切号事实");
     assert.equal(h.sent.length, 0, "保存失败不得触发续跑发送");
+    // fix 224-A / AG-02：自动恢复路径的 ready 写盘失败不得提前放闸，原关闭闸门与已核验白名单原样保留。
+    assert.equal(h.gate.blocked, true, "保存失败后闸门必须保持关闭（自动恢复路径）");
+    assert.deepEqual(h.gate.allowed, ["s1"], "保存失败后已核验会话的闭闸白名单保持不变");
     const file = await readGuard(dir);
     assert.equal(file.lastSwitch, undefined);
     engine.dispose();
@@ -368,6 +371,9 @@ test("154-C/STALE-1 事务已被替换：放弃 ready 写入，不覆盖新事�
     assert.equal(stateNow.transaction.detail, "另一事务已接管账本。");
     assert.deepEqual(facts, [], "事务已被替换不得写切号事实");
     assert.equal(h.sent.length, 0, "事务已被替换不得触发续跑发送");
+    // fix 224-A / AG-02：保存返回 false（事务已被替换）同样不得放闸，闸门维持恢复期的关闭态与白名单。
+    assert.equal(h.gate.blocked, true, "落定被放弃时闸门必须保持关闭");
+    assert.deepEqual(h.gate.allowed, ["s1"], "落定被放弃时闭闸白名单原样保留");
     const file = await readGuard(dir);
     assert.equal(file.lastSwitch, undefined);
     assert.equal(file.txId, "tx-replacement-owner", "守卫刷新看到的是新事务");
@@ -501,9 +507,25 @@ test("154-C/READY-1 源码约束：transaction.ts 只有唯一落定函数一处
   assert.ok(fnStart >= 0, "唯一落定函数 #settleSwitchSuccess 必须存在");
   const fnEnd = code.indexOf("\n  /**", fnStart + 1);
   const fnBody = code.slice(fnStart, fnEnd > fnStart ? fnEnd : fnStart + 2600);
-  assert.match(fnBody, /this\.#deps\.setGate\(false\)/);
-  assert.ok(fnBody.indexOf("this.#deps.setGate(false)") < fnBody.indexOf("phase: \"ready\""));
-  assert.ok(fnBody.indexOf("await persist(") < fnBody.indexOf("this.#notifySwitchSucceeded("), "只有持久化成功返回后才写切号事实");
-  assert.ok(fnBody.indexOf("this.#notifySwitchSucceeded(") < fnBody.indexOf("this.#triggerResumes(\"all\")"), "事实必须先于触发续跑");
+  // fix 224-A / AG-02（按新契约更新 154-C/READY-1）：顺序固定为
+  // 确认当前事务 → 持久化 ready → 再次确认仍是当前 ready 事务 → 放开闸门 → 写成功事实 → 续跑。
+  // 旧断言“setGate(false) 先于 phase:ready”正是缺陷本身，已按派单改为“持久化成功后才放闸”。
+  const gateAt = fnBody.indexOf("this.#deps.setGate(false)");
+  const persistAt = fnBody.indexOf("await persist(");
+  const savedAt = fnBody.indexOf("if (!saved) return null;");
+  const notifyAt = fnBody.indexOf("this.#notifySwitchSucceeded(");
+  const resumeAt = fnBody.indexOf("this.#triggerResumes(\"all\")");
+  assert.ok(gateAt >= 0, "唯一落定函数仍直接调用 this.#deps.setGate(false) 放开闸门");
+  assert.ok(fnBody.indexOf("phase: \"ready\"") >= 0 && fnBody.indexOf("phase: \"ready\"") < persistAt, "ready 事务对象只在此构造");
+  assert.ok(persistAt >= 0 && savedAt > persistAt, "保存结果先落到 saved 判定");
+  assert.ok(gateAt > savedAt, "保存返回 false 时提前返回，闸门保持原状，绝不在持久化成功前放闸");
+  assert.ok(persistAt < gateAt, "ready 持久化成功之后才允许 setGate(false)");
+  const afterSave = fnBody.slice(savedAt, gateAt);
+  assert.match(afterSave, /const current = this\.transaction;/, "放闸前再次读取当前账本事务");
+  assert.match(afterSave, /current\.id !== settled\.id/, "再次确认仍是同一事务编号");
+  assert.match(afterSave, /current\.phase !== "ready"/, "再次确认账本当前确实是 ready");
+  assert.match(afterSave, /return null;/, "不再是当前 ready 事务时放弃放闸/事实/续跑");
+  assert.ok(gateAt < notifyAt, "放开闸门成功后才写切号事实");
+  assert.ok(notifyAt < resumeAt, "事实必须先于触发续跑");
   assert.ok(!/setGate\(false\)[\s\S]*#triggerResumes/.test(code.slice(code.indexOf("#handleIncompleteReload"), fnStart)), "漏写出口不得保留旧的无事实路径");
 });
