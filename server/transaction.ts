@@ -90,6 +90,32 @@ function mergeInterruptCarryIntoDraft(
   return next;
 }
 
+interface SwitchResumeConfirmation {
+  confirmKeys: string[];
+  dropKeys: string[];
+}
+
+/**
+ * R84-r3：在事务提交的同一个 apply 中原子确认/清理未确认的 switch pendingResumes。
+ * 只触及当前 txId 且仍 confirmed=false 的 switch 行：dropKeys 精确删除（权威 tail 已 turn_completed），
+ * confirmKeys 置 confirmed=true；已确认/其它事务/其它 origin 的行一律不动。确定性内存操作，无 I/O。
+ */
+function applyConfirmedSwitchResumes(draft: PluginState, txId: string, classification: SwitchResumeConfirmation): void {
+  const confirmKeys = new Set(classification.confirmKeys);
+  const dropKeys = new Set(classification.dropKeys);
+  if (confirmKeys.size === 0 && dropKeys.size === 0) return;
+  for (let i = draft.pendingResumes.length - 1; i >= 0; i -= 1) {
+    const row = draft.pendingResumes[i]!;
+    if (row.origin !== "switch" || row.switchId !== txId || row.confirmed) continue;
+    const key = resumeDedupKey(row.agentId, row.turnId);
+    if (dropKeys.has(key)) {
+      draft.pendingResumes.splice(i, 1);
+      continue;
+    }
+    if (confirmKeys.has(key)) row.confirmed = true;
+  }
+}
+
 // R37 (dispatch 107-C): synthetic goal-engine continuation/relay messageId prefixes owned by
 // session-workbench (its shared/goal/contracts.ts GOAL_MESSAGE_PREFIX + sendGoal action segment).
 // A gate-rejected message carrying one of these is the goal engine's own automatic continuation,
@@ -717,11 +743,15 @@ export class SwitchEngine {
     detail: string,
     trust?: StartupCredential,
   ): Promise<SwitchTransaction | null> {
+    // R84-r3：结案 ready 前只读查询权威时间线（不写盘、不污染第一类入口）；分类结果随本次 ready 提交
+    // 在同一 apply 里原子确认/删除未确认 switch pendingResumes，随后 normal onChanged/开闸/#triggerResumes("all")。
+    const resumeConfirmation = await this.#classifyUnconfirmedSwitchResumes(tx.id);
     const result = await this.#commit<SwitchTransaction>({
       id: tx.id,
-      from: ["reloading", "recovery"],
+      from: ["reloading", "recovery", "resuming"],
       apply: (draft, current) => {
         if (!current) return tx;
+        applyConfirmedSwitchResumes(draft, current.id, resumeConfirmation);
         const settled: SwitchTransaction = {
           ...current,
           ...tx,
@@ -2650,6 +2680,27 @@ export class SwitchEngine {
         else draft.pendingResumes[idx]!.confirmed = true;
       });
     }
+  }
+
+  /**
+   * R84-r3：只读分类当前 origin=switch/switchId=txId/!confirmed 的 pendingResumes。
+   * 复用权威 fetchTailTimeline：已见该 turnId 的 turn_completed → dropKeys（不得误续跑已正常完成回合）；
+   * 否则（含 fetch 失败仍保守确认）→ confirmKeys。绝不在此写 state.update，调用方把结果并入同一终局提交。
+   */
+  async #classifyUnconfirmedSwitchResumes(txId: string): Promise<SwitchResumeConfirmation> {
+    const unconfirmed = this.#deps.state.current.pendingResumes.filter(
+      (r) => r.origin === "switch" && r.switchId === txId && !r.confirmed,
+    );
+    const confirmKeys = new Set<string>();
+    const dropKeys = new Set<string>();
+    for (const row of unconfirmed) {
+      const key = resumeDedupKey(row.agentId, row.turnId);
+      const tail = await this.#deps.fetchTailTimeline(row.agentId).catch(() => null);
+      const completedNormally = Boolean(tail?.entries.some((e) => e.turnId === row.turnId && e.item.type === "turn_completed"));
+      if (completedNormally) dropKeys.add(key);
+      else confirmKeys.add(key);
+    }
+    return { confirmKeys: [...confirmKeys], dropKeys: [...dropKeys] };
   }
 
   /**

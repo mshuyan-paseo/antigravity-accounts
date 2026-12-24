@@ -45,6 +45,64 @@ async function seedLedger(dir: string, transaction: SwitchTransaction): Promise<
   seed.dispose();
 }
 
+/**
+ * R84-r3 用例 C/D 共用故障注入：无用户取消，InterruptForDrain 的 progress 写持续 ENOSPC 超过
+ * 第二类 30 s 后由第三类 recovery 提交落账（磁盘在该 recovery 提交前恢复）。
+ * 返回时账本应为 recovery、carry 已落账但 pendingResumes 保持权威确认前的 confirmed:false。
+ */
+async function driveInterruptProgressFailureToRecovery(t: TestContext, dirPrefix: string, txId: string) {
+  const dir = await makeTempDir(t, dirPrefix);
+  const h = makeHarness({ dir, startNow: BASE });
+  await h.engine.initialize();
+  const stateApi = h.state as unknown as {
+    commitTransaction: (req: { id: string | null; from: readonly string[]; apply: (draft: PluginState, current: SwitchTransaction | null) => unknown }) => Promise<{ ok: boolean; tx?: SwitchTransaction | null }>;
+  };
+  const original = stateApi.commitTransaction.bind(h.state);
+  let interruptAttempts = 0;
+  let recoverySeen = false;
+  stateApi.commitTransaction = async (req) => {
+    const currentPhase = h.state.current.transaction?.phase;
+    const isInterruptProgress = req.id === txId && currentPhase === "draining" &&
+      req.from.length === 4 &&
+      req.from.includes("draining") && req.from.includes("switching") && req.from.includes("reloading") && req.from.includes("resuming");
+    const isRecoveryCommit = req.id === txId && currentPhase === "draining" &&
+      req.from.length > 1 && req.from.includes("draining") && req.from.includes("recovery") && interruptAttempts > 0;
+    if (isInterruptProgress) {
+      interruptAttempts += 1;
+      if (interruptAttempts === 1) h.disk.failWrites = true;
+    }
+    if (isRecoveryCommit && !recoverySeen) {
+      recoverySeen = true;
+      h.disk.failWrites = false;
+    }
+    return await original(req as never) as { ok: boolean; tx?: SwitchTransaction | null };
+  };
+  await h.engine.startSwitch({ id: txId, accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false, allowInterrupt: true });
+  await waitFor(() => h.engine.transaction?.phase === "recovery" && !h.engine.inFlight, `${dirPrefix} Interrupt progress 30s 耗尽落入 recovery`, 60_000);
+  assert.deepEqual(h.cancelCalls, ["s1"]);
+  assert.ok(interruptAttempts >= 5, `progress 应经历多轮第二类重试，实际 ${interruptAttempts}`);
+  const recoveryTx = h.engine.transaction!;
+  assert.equal(recoveryTx.id, txId);
+  assert.equal(recoveryTx.phase, "recovery");
+  assert.ok(recoveryTx.ids.includes("s1"));
+  assert.deepEqual(recoveryTx.interruptedIds, ["s1"]);
+  assert.deepEqual(recoveryTx.originalNativeIds["s1"], ["native-s1"]);
+  assert.equal(h.engine.persistenceNotice, null);
+  const rows = h.state.current.pendingResumes.filter((r) => r.origin === "switch" && r.switchId === txId);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.agentId, "s1");
+  assert.equal(rows[0]!.turnId, "turn-1");
+  assert.equal(rows[0]!.confirmed, false, "无取消 progress 失败 carry 落账时保持待权威确认的 confirmed:false");
+  assert.equal(rows[0]!.dispatchState, "pending");
+  assert.deepEqual(rows[0]!.nativeIds, ["native-s1"]);
+  assert.equal(h.sent.length, 0);
+  return h;
+}
+
+function switchRows(h: ReturnType<typeof makeHarness>, txId: string) {
+  return h.state.current.pendingResumes.filter((r) => r.origin === "switch" && r.switchId === txId);
+}
+
 /** R84-修复引入-1a：生产清理闭包必须调用 stateStore.dispose()，否则降级后台重读定时器跨代存活。 */
 test("R84-修复引入-1a 生产清理闭包同步调用 stateStore.dispose()，与 engine.dispose 一并停止旧代读者/定时器", () => {
   const source = readFileSync(join(here, "..", "index.server.ts"), "utf8");
@@ -494,5 +552,84 @@ test("R84-r2 修复引入-3B 无用户取消但 InterruptForDrain progress 写�
     assert.equal(h.state.current.pendingResumes.filter((r) => r.origin === "switch").length, 0);
   } finally {
     await h.dispose();
+  }
+});
+
+/**
+ * R84-r3 用例 C：progress 持续 ENOSPC 转 recovery 的未确认 pendingResume，
+ * 走「当前邮箱已匹配目标」自动恢复（maybeAutoRecover → #commitRecoveryReloadEntry → #reloadAndVerify → ready）时，
+ * 必须在 ready 落定的同一 apply 内权威确认，然后正常开闸并恰好续跑一次。
+ */
+test("R84-r3 修复引入-3C progress 失败 recovery 的 confirmed:false 经目标邮箱已匹配自动恢复：ready 提交原子确认 pending，开闸后续跑恰好一次", async (t: TestContext) => {
+  const txId = "tx-r84-target-recover";
+  const h = await driveInterruptProgressFailureToRecovery(t, "r84-r3-c-", txId);
+  try {
+    // 模拟切号期间桌面端/其他进程已把本机登录切到目标账号：当前邮箱已匹配 target。
+    h.setEmail("acct-b@example.test");
+    await h.engine.maybeAutoRecover();
+    const settled = await h.engine.waitSettled();
+    assert.equal(settled?.id, txId);
+    assert.equal(settled?.phase, "ready", "目标已匹配恢复必须结案 ready");
+    assert.equal(settled?.outcomes["s1"]?.verified, true, "新账号核验目标成功，s1 完成 reload/verify");
+    assert.ok(h.reloadCalls.includes("s1"));
+    // ready 提交已原子确认；触发后的续跑轮与显式串行调用后，不得残留未确认 switch pending。
+    await h.engine.processResumes();
+    assert.equal(switchRows(h, txId).length, 0, "ready 后 pendingResume 必须已确认并派发收口，不得残留 confirmed:false");
+    assert.equal(h.state.current.pendingResumes.filter((r) => r.origin === "switch" && !r.confirmed).length, 0);
+    assert.equal(h.sent.length, 1, "被中断回合恰好续跑一次（不漏发、不重复）");
+    assert.equal(h.sent[0]!.agentId, "s1");
+    assert.equal(h.sent[0]!.text.includes("从中断处继续当前会话中最近的任务"), true);
+    assert.equal(h.broker.isBlocked(), false, "ready 落定成功后正常开闸");
+    // 再次驱动续跑不得重复补发。
+    await h.engine.processResumes();
+    assert.equal(h.sent.length, 1);
+  } finally {
+    await h.dispose();
+  }
+});
+
+/**
+ * R84-r3 用例 D：同一 confirmed:false recovery，改走手动 skipUnverifiedRecovery 结案 ready：
+ * 原子确认未完成回合并恰好续跑一次；若权威 tail 已见该回合 turn_completed，则同一 apply 准确删除、不误重发。
+ */
+test("R84-r3 修复引入-3D progress 失败 recovery 经 skipUnverifiedRecovery 结案：ready 提交原子确认并续跑一次；turn_completed 回合准确删除不重发", async (t: TestContext) => {
+  const txId = "tx-r84-skip-recover";
+  const h = await driveInterruptProgressFailureToRecovery(t, "r84-r3-d-skip-", txId);
+  try {
+    h.setEmail("acct-b@example.test");
+    h.bridges.delete("s1"); // 旧账号异常会话进程已关闭/不存在，满足手动 skip 的安全前提
+    await h.engine.skipUnverifiedRecovery(txId);
+    assert.equal(h.engine.transaction?.id, txId);
+    assert.equal(h.engine.transaction?.phase, "ready", "手动 skip 必须结案 ready");
+    assert.equal(h.engine.persistenceNotice, null);
+    await h.engine.processResumes();
+    assert.equal(switchRows(h, txId).length, 0, "skip 结案的 ready 提交必须原子确认并收口 pendingResume");
+    assert.equal(h.state.current.pendingResumes.filter((r) => r.origin === "switch" && !r.confirmed).length, 0);
+    assert.equal(h.sent.length, 1, "skip 恢复后已中断回合恰好续跑一次");
+    assert.equal(h.sent[0]!.agentId, "s1");
+    await h.engine.processResumes();
+    assert.equal(h.sent.length, 1, "不重复补发");
+    assert.equal(h.broker.isBlocked(), false);
+  } finally {
+    await h.dispose();
+  }
+
+  const completedTxId = "tx-r84-skip-completed";
+  const h2 = await driveInterruptProgressFailureToRecovery(t, "r84-r3-d-completed-", completedTxId);
+  try {
+    // 权威时间线显示原回合在取消/中断前后已正常 turn_completed：绝不能将其当作中断未完成回合补发。
+    h2.agents.get("s1")!.entries.push({ turnId: "turn-1", seqEnd: 20, item: { type: "turn_completed" } });
+    h2.setEmail("acct-b@example.test");
+    h2.bridges.delete("s1");
+    await h2.engine.skipUnverifiedRecovery(completedTxId);
+    assert.equal(h2.engine.transaction?.id, completedTxId);
+    assert.equal(h2.engine.transaction?.phase, "ready");
+    assert.equal(switchRows(h2, completedTxId).length, 0, "已 turn_completed 的回合必须由同一 ready apply 原子删除 pendingResume");
+    await h2.engine.processResumes();
+    assert.equal(h2.sent.length, 0, "已正常完成的回合不重发续跑");
+    assert.equal(h2.state.current.pendingResumes.filter((r) => r.origin === "switch").length, 0);
+    assert.equal(h2.broker.isBlocked(), false);
+  } finally {
+    await h2.dispose();
   }
 });
