@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-24`（派单 215-A / 阶段二收敛根治：同步 213-M 共享母版 `shared/private-text-redaction.ts` 与 292 条向量，重建 `runtime/private-text-redaction.mjs`、`runtime-assets.generated.ts` 并经 `embed-runtime --check`；`maskEmails`/`sanitizeLogText`/`sanitizeDisplayText`/SDK logger 200 字边界与 `runtime/agy-bridge.mjs` 的 `redactDiagnostic`/`sanitizeLogText` 对句末 `.`/`-`/省略点/Markdown/CJK 紧邻/长本地部/长域名标签邮箱整封遮蔽且资产倍率/版本号不误伤；版本保持 `0.8.3`。历史更新：`2026-12-24`（派单 207-C / AG-01..AG-07：SDK/锁/底线对齐 Paseo 0.22.4；PaseoLocalClient.dispose 重连退避即时释放 + 共享脱敏限流 SDK logger；额度按失败类别重试/Retry-After/有界 fetchFreshQuota/scheduled 可行预算；额度日志终态出口节流与恢复汇总；事务全入口同步单飞 token；refreshQuota 有界并发 5；成功/中性遥测 stdout info。**未发版，仅推 origin dev，不改 main/tag/版本号（版本保持 0.8.3）**。前次：154-C / v0.8.3）
+- 最后更新：`2026-12-24`（派单 218-A / 阶段二终轮收敛根治：经 `sync-gates --apply --repos antigravity-accounts` 同步 217-M 共享母版 `shared/private-text-redaction.ts` 与 353 条向量，重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 且 `embed-runtime --check` PASS；新增连字符后缀/ASCII+IDN 域/RFC 5322 atext/引号本地部邮箱回归；根治 AG-Z2-01 切号首个事务写盘失败永久锁死闸门——写盘前记录原 gate/allowed，`#saveTx` 失败且未交接 job 时立即回滚 gate 并刷新 switch guard；版本保持 `0.8.3`）。历史更新：`2026-12-24`（派单 215-A / 阶段二收敛根治：同步 213-M 共享母版 `shared/private-text-redaction.ts` 与 292 条向量，重建 `runtime/private-text-redaction.mjs`、`runtime-assets.generated.ts` 并经 `embed-runtime --check`；`maskEmails`/`sanitizeLogText`/`sanitizeDisplayText`/SDK logger 200 字边界与 `runtime/agy-bridge.mjs` 的 `redactDiagnostic`/`sanitizeLogText` 对句末 `.`/`-`/省略点/Markdown/CJK 紧邻/长本地部/长域名标签邮箱整封遮蔽且资产倍率/版本号不误伤；版本保持 `0.8.3`。历史更新：`2026-12-24`（派单 207-C / AG-01..AG-07：SDK/锁/底线对齐 Paseo 0.22.4；PaseoLocalClient.dispose 重连退避即时释放 + 共享脱敏限流 SDK logger；额度按失败类别重试/Retry-After/有界 fetchFreshQuota/scheduled 可行预算；额度日志终态出口节流与恢复汇总；事务全入口同步单飞 token；refreshQuota 有界并发 5；成功/中性遥测 stdout info。**未发版，仅推 origin dev，不改 main/tag/版本号（版本保持 0.8.3）**。前次：154-C / v0.8.3）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -415,6 +415,21 @@
   - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG injected SDK logger redacts before its 200-char cap at every straddling boundary`
   - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG runtime bridge caps stay 180/200 and keep trailing punctuation outside the masked span`
 
+### REQ-19：派单 218-A 217-M 母版同步、runtime 重建、新邮箱形态回归与 AG-Z2-01 闸门回滚
+- 状态：`active`
+- 来源：用户原始指令（2026-12-24 派单 218-A，依据 `artifacts/self-check-204/final-zero-216-z2.md` Z2-SHARED-01/02/03 与 AG-Z2-01）。**未发版**：仅推 `origin dev`，不改 `main`、不打 tag、不改版本号（保持 `0.8.3`）。
+- 原始需求：同步 217-M 共享脱敏母版（353 条向量）并重建所有 runtime 生成件；对 `alice@example.com-please`、`alice@example.中国`、`alice&bob@example.com`、`"alice ops"@example.com` 等新形态整封遮蔽且不误伤资产/版本号；切号首个事务写盘失败时不得把 broker 闸门永久留在 blocked，必须回滚到写盘前记录的 gate/allowed 状态并刷新 switch guard。
+- 验收场景与真实宿主契约：
+  1. `shared/private-text-redaction.ts` 与 `tests/fixtures/path-redaction-vectors.json`（353 条）经 `sync-gates --apply` 同步；`node scripts/embed-runtime.mjs` 重新生成 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`--check` PASS。`maskEmails`/`sanitizeLogText`/`sanitizeDisplayText`、生成的 runtime 模块与 `runtime/agy-bridge.mjs` 的 `redactDiagnostic`/`sanitizeLogText` 对连字符后缀（`-please`/`-oncall`/`-2fa`/`--retry`）、ASCII 二级域+IDN TLD（`alice@example.中国`、`alice@sub.例子.公司`）、CJK 紧邻、atext 标点（`& # / = ~ !`）与引号本地部整封遮为 `[email-redacted]`/`[邮箱已隐藏]`/`<email>` 并保留外部标点/词缀、幂等，`icon@2x.webp`/`left-pad@1.3.0-rc` 原样可读。
+  2. `SwitchEngine.startSwitch` 在同步 `setGate(true)` 前通过注入的 live broker `getGate`（纯测试回落为镜像）记录原 `blocked`/`allowAgentIds`；首个 `#saveTx` 拒绝且未交接 job 时立即经同一 `setGate` 依赖回滚并刷新 switch guard。真实 `RuntimeBroker` 对抗回归：`state.update` 拒绝后 `broker.isBlocked() === false`、无 allow-list 残留、reservation 释放、账本仍为旧态、guard 刷新两次，恢复后重试仍能正常关闸；原本 blocked+allow-list 的前态被原样恢复。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A (217-M master): AG every exit masks hyphen-suffix, ASCII+IDN, atext and quoted-string emails whole`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A (217-M master): generated runtime module carries the same 217-M email coverage`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A: AG repo fixtures carry the 353-entry 217-M vector set`
+  - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01: first startSwitch ledger write failure rolls the broker gate open and refreshes the guard`
+  - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01: rollback restores a pre-existing closed gate and its allowedAgentIds snapshot`
+
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
@@ -423,6 +438,8 @@
 - 切号失败绝不回滚切回原账号（前向-only），非新账号问题自动重走切号流程。
 
 ## 需求变更记录
+
+- `2026-12-24`（派单 218-A / 阶段二终轮收敛根治，基线 dev `f2f9135` / v0.8.3，只推 dev、不发版、不改版本号、不打 tag、不安装/重载线上插件）：经 `sync-gates --apply --repos antigravity-accounts` 同步 217-M 共享母版 `shared/private-text-redaction.ts` 与 353 条向量；`node scripts/embed-runtime.mjs` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`embed-runtime --check` PASS。新增 `tests/fix218a-ag-email-redaction.test.ts` 覆盖连字符后缀（`alice@example.com-please`/`-oncall`/`-2fa`/`--retry`）、ASCII 二级域+IDN TLD（`alice@example.中国`、`alice@sub.例子.公司`）、CJK 紧邻、atext 标点（`alice&bob@example.com` 等）与引号本地部（`"alice ops"@example.com`）经服务器各出口、生成 runtime 与 bridge 整封遮蔽且保留外部标点/词缀、幂等、零残片；`icon@2x.webp`/`left-pad@1.3.0-rc` 不误伤。旧生成 runtime 基线该文件红（`fix-218a/red-218a-ag-redaction-and-gate.log`），重建后绿。**AG-Z2-01**：`server/transaction.ts` 新增 `getGate?` 依赖、`#setGate/#snapshotGate/#restoreGate` 与 `#gateState` 镜像；`startSwitch` 在 `setGate(true)` 前记录原 blocked/allowed，`#saveTx` 抛错且未交接 job 时立即回滚 gate 并刷新 switch guard；`index.server.ts` 注入 `getGate: () => ({ blocked: broker.isBlocked(), allowAgentIds: broker.allowedAgentIds() })`。唯一落定函数保留 154-C/READY-1 源码约束的直接 `this.#deps.setGate(false)` 并同步镜像。新增 `tests/fix218a-ag-z2-01-gate-rollback.test.ts` 2 条真实 `RuntimeBroker` 对抗回归：旧代码红（写盘拒绝后 `broker.isBlocked()` 实为 true、allowed 清空），修复后绿且重试可正常切号；REQ-19 与绑定入档，`CHANGELOG.md`/`OVERVIEW.md` Unreleased 同步。
 
 - `2026-12-24`（派单 215-A / 阶段二收敛根治，基线 dev `be8bc0e` / v0.8.3，只推 dev、不发版、不改版本号、不打 tag、不安装/重载线上插件）：**EMAIL-01** 经 `sync-gates --apply --repos antigravity-accounts` 同步 213-M 共享母版 `shared/private-text-redaction.ts` 与 292 条向量；`runtime/agy-bridge.mjs` 保持唯一委托生成的共享模块（无本地邮箱补偿正则），补充 213-M 规则注释（尾随 `.`/`-` 先裁后校验、整封邮箱先于长秘密串、资产/版本号不误伤，先完整脱敏后 180/200 截断）；运行 `node scripts/embed-runtime.mjs` 重新生成 `runtime/private-text-redaction.mjs`（stripTypeScriptTypes 纯 JS）与 `server/runtime-assets.generated.ts`（嵌入最新 bridge 与生成模块），`embed-runtime --check` exit 0。新增 `tests/fix215a-ag-email-redaction.test.ts` 4 条：`maskEmails`/`sanitizeLogText`/`sanitizeDisplayText`/bridge `redactDiagnostic`/`sanitizeLogText` 对句末 `.`/`-`/省略点/Markdown/反引号/中文紧邻/弯引号/`o'brien@`/`alice!@`/36 与 64 字本地部/40 字域名标签/数字域邮箱整封遮蔽（`[email-redacted]` 或 `<email>`）并保留标点、幂等、零残片、无 `[redacted]@` 半遮；资产倍率与 semver 坐标原样；`createSanitizedSdkLogger({maxLength:200})` 260 个前缀边界零残片；bridge 180/200 边界零残片。旧生成 runtime 红基线 bridge 3/4 项红（`artifacts/self-check-204/fix-215a/30-ag-red-old-runtime.log`），重建后新测试 4/4 绿（`34-ag-green-new-email.log`），`path-redaction-vectors.test.ts` 全量 292 向量（含 d213-* 邮箱/非邮箱）bridge/显示/日志同源通过；`tests/path-redaction-vectors.test.ts` 注释同步 292。REQ-18 与绑定入档；`CHANGELOG.md` Unreleased 追加。
 

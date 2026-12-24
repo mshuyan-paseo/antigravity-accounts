@@ -2,6 +2,12 @@
 
 ### Unreleased
 
+#### 派单 218-A（217-M 母版同步、runtime 重建、新邮箱形态回归与 AG-Z2-01 闸门回滚；未发版，仅推 origin dev）
+
+- 经 `sync-gates --apply --repos antigravity-accounts` 同步 217-M 共享脱敏母版 `shared/private-text-redaction.ts` 与 353 条向量（`tests/fixtures/path-redaction-vectors.json`）；`node scripts/embed-runtime.mjs` 重新生成 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`embed-runtime --check` PASS；版本保持 `0.8.3`。
+- 新增 `tests/fix218a-ag-email-redaction.test.ts` 3 条：`maskEmails`/`sanitizeLogText`/`sanitizeDisplayText`、生成 runtime 模块与真实 `runtime/agy-bridge.mjs` 的 `redactDiagnostic`/`sanitizeLogText` 对 `alice@example.com-please`（及 `-oncall`/`-2fa`/`--retry`/多词后缀）、`alice@example.中国`（及 `alice@sub.例子.公司`、CJK 紧邻）、RFC 5322 atext（`alice&bob@example.com` 等）与引号本地部（`"alice ops"@example.com`）整封遮蔽并保留外部标点/后缀、幂等、零残片；`icon@2x.webp`/`left-pad@1.3.0-rc` 保持可读。旧 runtime 生成件上 bridge/runtime 断言先红（`artifacts/self-check-204/fix-218a/red-218a-ag-redaction-and-gate.log`），重建后 127/127 定向绿（`green-218a-ag-redaction-and-gate.log`）。
+- **AG-Z2-01**：`server/transaction.ts` 的 `TransactionDeps` 新增可选 live `getGate`，`SwitchEngine` 以 `#setGate` 单一漏斗记录 gate/allowed 镜像，`#snapshotGate`/`#restoreGate` 在 `startSwitch` 关闭闸门前记录原状态；首个 `#saveTx` 拒绝且未交接 job 时立即回滚并刷新跨插件 switch guard；`index.server.ts` 用真实 `broker.isBlocked()/allowedAgentIds()` 注入 `getGate`。新增 `tests/fix218a-ag-z2-01-gate-rollback.test.ts` 2 条对抗回归（真实 `RuntimeBroker`）：写盘拒绝后 `broker.isBlocked() === false`、无 allow-list 残留、reservation 释放、账本未变、guard 刷新两次、重试可恢复；原本 blocked+allow-list 前态原样恢复。旧代码红 → 修复后绿（同一 red/green 日志）。REQ-19 与绑定入档。
+
 #### 派单 215-A（EMAIL-01 共享母版同步与 AG 运行时重建；未发版，仅推 origin dev）
 
 - 经 `sync-gates --apply --repos antigravity-accounts` 同步 213-M 共享脱敏母版 `shared/private-text-redaction.ts` 与 292 条向量（`tests/fixtures/path-redaction-vectors.json`）；版本保持 `0.8.3`，未改 `main`/tag/发布。

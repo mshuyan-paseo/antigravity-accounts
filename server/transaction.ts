@@ -118,6 +118,12 @@ export interface TransactionDeps {
    */
   getRuntimeAuthEvidence?: (agentId: string, notBefore: number) => RuntimeAuthEvidence | undefined;
   setGate: (blocked: boolean, options?: { allowAgentIds?: readonly string[] }) => void;
+  /**
+   * AG-Z2-01: authoritative live gate snapshot. Production wires broker.isBlocked() +
+   * broker.allowedAgentIds() so a failed first ledger write can restore the exact pre-call gate.
+   * Optional for pure engine tests, which fall back to the last state applied through setGate.
+   */
+  getGate?: () => { blocked: boolean; allowAgentIds?: readonly string[] };
   closeBridges: (timeoutMs?: number) => Promise<string[] | void>;
   listSessions: (api?: HostApi) => Promise<ManagedSessionSummary[]>;
   fetchAgent: (agentId: string) => Promise<AgentDetail | null>;
@@ -204,6 +210,9 @@ export class SwitchEngine {
   // G3-01: in-memory recoverable transaction kept when a job fails AND the recovery persist itself
   // fails (e.g. the ledger write is still erroring). Superseded by the next successful #saveTx.
   #recoveryOverride: SwitchTransaction | null = null;
+  // AG-Z2-01: mirror of the last gate/allowed state this engine applied. Used only when the
+  // optional getGate dependency is absent (pure engine tests); production reads the live broker.
+  #gateState: { blocked: boolean; allowAgentIds: readonly string[] } = { blocked: false, allowAgentIds: [] };
 
   constructor(deps: TransactionDeps) {
     this.#deps = deps;
@@ -229,6 +238,32 @@ export class SwitchEngine {
 
   #releaseReservation(token: symbol): void {
     if (this.#reservation === token) this.#reservation = null;
+  }
+
+  /**
+   * AG-Z2-01: single gate funnel. Records the state actually applied so a failed transaction
+   * entry can roll back to the exact blocked/allowed snapshot it observed before closing the gate.
+   */
+  #setGate(blocked: boolean, options?: { allowAgentIds?: readonly string[] }): void {
+    this.#deps.setGate(blocked, options);
+    const allow = blocked && options?.allowAgentIds?.length ? [...options.allowAgentIds] : [];
+    this.#gateState = { blocked, allowAgentIds: allow };
+  }
+
+  /** AG-Z2-01: authoritative pre-call gate snapshot (live broker when wired, tracked mirror otherwise). */
+  #snapshotGate(): { blocked: boolean; allowAgentIds: readonly string[] } {
+    const live = this.#deps.getGate?.();
+    if (live) return { blocked: live.blocked, allowAgentIds: [...(live.allowAgentIds ?? [])] };
+    return { blocked: this.#gateState.blocked, allowAgentIds: [...this.#gateState.allowAgentIds] };
+  }
+
+  /** AG-Z2-01: replay a pre-call gate snapshot through the same dependency that refreshes the guard. */
+  #restoreGate(snapshot: { blocked: boolean; allowAgentIds: readonly string[] }): void {
+    if (snapshot.blocked && snapshot.allowAgentIds.length > 0) {
+      this.#setGate(true, { allowAgentIds: snapshot.allowAgentIds });
+      return;
+    }
+    this.#setGate(snapshot.blocked);
   }
 
   /** R37: a serialized processResumes round is in flight (guard file `resuming` authority). */
@@ -279,21 +314,21 @@ export class SwitchEngine {
     await this.ingestQuotaStopSpool().catch(() => undefined);
     const tx = this.transaction;
     if (!tx) {
-      this.#deps.setGate(false);
+      this.#setGate(false);
       return;
     }
     if (["draining", "switching", "reloading", "resuming"].includes(tx.phase)) {
-      this.#deps.setGate(true);
+      this.#setGate(true);
       await this.#reconcileInterruptedOnStartup(tx);
     } else if (tx.phase === "recovery") {
       const current = await this.#deps.readCurrentEmail(true).catch(() => null);
       if (sameEmail(current, tx.targetEmail) && !tx.excludedAccountIds?.includes(tx.accountId)) {
         this.#syncRecoveryGate(tx, tx.outcomes);
       } else {
-        this.#deps.setGate(true);
+        this.#setGate(true);
       }
     } else {
-      this.#deps.setGate(false);
+      this.#setGate(false);
       // 145-A：已持久化 ready 的成功事务在重启后补写/幂等保留切号事实（writer 按 id 幂等）。
       if (tx.phase === "ready") this.#notifySwitchSucceeded(tx);
     }
@@ -341,7 +376,10 @@ export class SwitchEngine {
     persist?: (ready: SwitchTransaction) => Promise<boolean>,
   ): Promise<SwitchTransaction | null> {
     if (!this.#isSettlementCurrent(tx.id)) return null;
+    // Keep this literal dependency call direct: the 154-C/READY-1 source invariant pins the
+    // unique success-settlement gate release to `this.#deps.setGate(false)` before `phase: "ready"`.
     this.#deps.setGate(false);
+    this.#gateState = { blocked: false, allowAgentIds: [] };
     const settled: SwitchTransaction = {
       ...tx,
       phase: "ready",
@@ -366,9 +404,9 @@ export class SwitchEngine {
   #syncRecoveryGate(tx: SwitchTransaction, outcomes: SwitchTransaction["outcomes"]): void {
     const verifiedIds = tx.ids.filter((id) => outcomes[id]?.verified);
     if (verifiedIds.length > 0) {
-      this.#deps.setGate(true, { allowAgentIds: verifiedIds });
+      this.#setGate(true, { allowAgentIds: verifiedIds });
     } else {
-      this.#deps.setGate(true);
+      this.#setGate(true);
     }
   }
 
@@ -424,8 +462,17 @@ export class SwitchEngine {
       };
 
       this.#cancelRequested = false;
-      this.#deps.setGate(true);
-      await this.#saveTx(tx);
+      // AG-Z2-01: record the pre-call gate/allowed state BEFORE the synchronous close. If the
+      // first ledger write rejects, the memory ledger still holds the pre-switch state, so the
+      // gate must be rolled back through setGate (which also refreshes the cross-plugin switch guard).
+      const priorGate = this.#snapshotGate();
+      this.#setGate(true);
+      try {
+        await this.#saveTx(tx);
+      } catch (error) {
+        if (!handedOff) this.#restoreGate(priorGate);
+        throw error;
+      }
       if (this.#disposed || !this.#ownsReservation(token)) throw new Error("插件正在停止。");
       void this.#startJob(() => this.#runSwitch(tx, req.api), token);
       handedOff = true;
@@ -510,13 +557,13 @@ export class SwitchEngine {
         detail: `${failedDetail} 已排除 ${tx.targetEmail}，改为切换到 ${next.email}。`,
       };
       this.#cancelRequested = false;
-      this.#deps.setGate(true);
+      this.#setGate(true);
       await this.#saveTx(reset);
       await this.#runSwitch(reset, api);
       return;
     }
 
-    this.#deps.setGate(true);
+    this.#setGate(true);
     if (preserveIfAlreadyRecovery && tx.phase === "recovery" && tx.excludedAccountIds?.includes(tx.accountId)) {
       return;
     }
@@ -613,7 +660,7 @@ export class SwitchEngine {
             reason: runtimeFault ? "runtime-auth-failed" : (outcomes[id]?.reason ?? "reload-failed"),
           };
         }
-        this.#deps.setGate(true);
+        this.#setGate(true);
         await saveRecovery({
           ...verifyTx,
           phase: "recovery",
@@ -679,7 +726,7 @@ export class SwitchEngine {
         });
         return "stop";
       }
-      this.#deps.setGate(true);
+      this.#setGate(true);
       await saveRecovery({
         ...verifyTx,
         phase: "recovery",
@@ -760,7 +807,7 @@ export class SwitchEngine {
       }
       const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
       if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
-        this.#deps.setGate(true);
+        this.#setGate(true);
         const reloading: SwitchTransaction = {
           ...tx,
           phase: "reloading",
@@ -775,7 +822,7 @@ export class SwitchEngine {
 
       if (targetExcluded) {
         this.#cancelRequested = false;
-        this.#deps.setGate(true);
+        this.#setGate(true);
         const resumingFallback: SwitchTransaction = {
           ...tx,
           ...(tx.softSwitch ? { allowInterrupt: true } : {}),
@@ -802,7 +849,7 @@ export class SwitchEngine {
           detail: "正在重新核对会话并继续切号。",
         };
         this.#cancelRequested = false;
-        this.#deps.setGate(true);
+        this.#setGate(true);
         await this.#saveTx(reset);
         if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
         void this.#startJob(() => this.#runSwitch(reset, api), token);
@@ -955,7 +1002,7 @@ export class SwitchEngine {
           detail: "正在自动重新执行切号流程。",
         };
         this.#cancelRequested = false;
-        this.#deps.setGate(true);
+        this.#setGate(true);
         const job = this.#startJob(async () => {
           await this.#saveTx(reset);
           await this.#runSwitch(reset);
@@ -1473,7 +1520,7 @@ export class SwitchEngine {
   }
 
   async #abortByUserCancel(tx: SwitchTransaction): Promise<void> {
-    this.#deps.setGate(false);
+    this.#setGate(false);
     await this.#saveTx({
       ...tx,
       phase: "canceled",
@@ -1486,7 +1533,7 @@ export class SwitchEngine {
   }
 
   async #abortSoftSwitch(tx: SwitchTransaction, detail: string): Promise<void> {
-    this.#deps.setGate(false);
+    this.#setGate(false);
     await this.#saveTx({
       ...tx,
       phase: "canceled",
@@ -1539,7 +1586,7 @@ export class SwitchEngine {
         }
         return "retry";
       }
-      this.#deps.setGate(true);
+      this.#setGate(true);
       if (currentTx.interruptedIds.length) {
         await this.#confirmInterruptedResumes(currentTx);
       }
@@ -1608,7 +1655,7 @@ export class SwitchEngine {
         }
       }
 
-      this.#deps.setGate(true);
+      this.#setGate(true);
       currentTx = {
         ...currentTx,
         ...(currentTx.softSwitch ? { allowInterrupt: true } : {}),
@@ -1886,7 +1933,7 @@ export class SwitchEngine {
 
       const alreadyOnTarget = sameEmail(incumbent, currentTx.targetEmail);
       if (!alreadyOnTarget && incumbent !== null && !sameLogin(incumbent, currentTx.priorEmail)) {
-        this.#deps.setGate(true);
+        this.#setGate(true);
         await this.#saveTx({
           ...currentTx,
           phase: "recovery",
@@ -1930,7 +1977,7 @@ export class SwitchEngine {
             if (await handleNonTargetFailure("写入新账号凭据遇到临时错误。") === "retry") continue;
             return;
           }
-          this.#deps.setGate(true);
+          this.#setGate(true);
           await this.#saveTx({
             ...currentTx,
             phase: "recovery",

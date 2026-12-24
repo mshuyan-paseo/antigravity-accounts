@@ -852,6 +852,9 @@ export default function contribute(server: PluginServerContext) {
       // R37: every gate transition (including allowAgentIds changes) refreshes the guard file.
       refreshSwitchGuard();
     },
+    // AG-Z2-01: expose the live gate so startSwitch can restore the exact pre-call state if
+    // its first ledger write rejects (the rollback goes through setGate and refreshes the guard).
+    getGate: () => ({ blocked: broker.isBlocked(), allowAgentIds: broker.allowedAgentIds() }),
     closeBridges: (timeoutMs) => broker.closeAll(timeoutMs),
     listSessions: (api) => paseoClient.listAntigravitySessions(api),
     fetchAgent: (id) => paseoClient.fetchAgent(id),
