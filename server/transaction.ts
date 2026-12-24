@@ -52,10 +52,43 @@ interface InterruptCancelCarry {
 interface CommitFlowOptions {
   /** 修复引入-4：信任输入与实际提交成功绑定，在 onChanged/republish 之前原子切换；失败不改旧投影。 */
   trust?: StartupCredential;
-  interruptCarry?: InterruptCancelCarry;
 }
 /** 取消打断等待并已成功提交 canceled：已发布/已触发续跑，仅用于结束当前 job。 */
 class SwitchCanceledAfterRetry extends Error {}
+
+/**
+ * 修复引入-3 全局根治：把 InterruptForDrain 已真实发生的副作用
+ * （cancelAgent 后的 ids/interruptedIds/originalNativeIds 与续跑登记）原子合并到当前克隆草稿。
+ * 纯内存确定性合并；每次提交/重试都在最新 StateStore 克隆上重算，pendingResumes 按 sentKeys 与
+ * 同 agentId+turnId 去重，绝不重复追加、不覆盖本轮之前已落账的其它条目。
+ */
+function mergeInterruptCarryIntoDraft(
+  draft: PluginState,
+  current: SwitchTransaction,
+  carry: InterruptCancelCarry,
+  confirmResumes: boolean,
+): SwitchTransaction {
+  const interruptedIds = [...new Set(carry.interruptedIds)];
+  const next: SwitchTransaction = {
+    ...current,
+    ...(interruptedIds.length > 0 ? {
+      ids: [...new Set([...current.ids, ...interruptedIds])],
+      interruptedIds: [...new Set([...current.interruptedIds, ...interruptedIds])],
+    } : {}),
+    originalNativeIds: { ...current.originalNativeIds, ...structuredClone(carry.originalNativeIds) },
+  };
+  for (const r of carry.resumes) {
+    const existing = draft.pendingResumes.find((x) => x.agentId === r.agentId && x.turnId === r.turnId);
+    if (existing) {
+      if (confirmResumes && existing.origin === "switch" && existing.switchId === r.switchId) existing.confirmed = true;
+      continue;
+    }
+    const dedup = resumeDedupKey(r.agentId, r.turnId);
+    if (draft.sentKeys.includes(dedup)) continue;
+    draft.pendingResumes.push({ ...structuredClone(r), confirmed: confirmResumes });
+  }
+  return next;
+}
 
 // R37 (dispatch 107-C): synthetic goal-engine continuation/relay messageId prefixes owned by
 // session-workbench (its shared/goal/contracts.ts GOAL_MESSAGE_PREFIX + sendGoal action segment).
@@ -236,6 +269,13 @@ export class SwitchEngine {
    * 只对该 txId 的恢复路径生效：等待 activeTurn/status running 或 bridge.busy 自然清空后才允许 reload/verify。
    */
   #degradedRecoveryTxId: string | null = null;
+  /**
+   * R84-r2（首轮 FI-3 未闭环）：本 job 已真实 cancelAgent、但尚未随任一终局提交成功落账的
+   * InterruptForDrain carry。生命周期只属于当前 job：#startJob 启动/finally 清理；progress 提交
+   * 成功、canceled 提交成功或 recovery 提交成功时立即清空；canceled 自身失败时保留给 #handleJobFailure，
+   * 由第三类 recovery 原子合并（confirmOnRecovery 决定 pendingResumes 是否直接 confirmed）。
+   */
+  #pendingInterruptCarry: { txId: string; carry: InterruptCancelCarry; confirmOnRecovery: boolean } | null = null;
 
   constructor(deps: TransactionDeps) {
     this.#deps = deps;
@@ -539,7 +579,7 @@ export class SwitchEngine {
       // 必修-3：写尝试在飞期间 cancelWaiting 已置旗标并返回 true（当时尚无 retry 等待可唤醒）。
       // 该次写最终失败后、进入任何退避/耗尽返回之前必须立即消费取消，不能重试原请求或返回 io。
       if (cancelApplicable()) {
-        return await this.#commitCanceledAfterInterrupt(result.error, options.interruptCarry);
+        return await this.#commitCanceledAfterInterrupt(result.error);
       }
       const elapsed = Math.max(now - firstFailureAt, waitedTotal);
       if (kind !== "recovery" && elapsed >= budget) {
@@ -555,7 +595,7 @@ export class SwitchEngine {
       let remainingWait = waitMs;
       for (;;) {
         if (cancelApplicable()) {
-          return await this.#commitCanceledAfterInterrupt(result.error, options.interruptCarry);
+          return await this.#commitCanceledAfterInterrupt(result.error);
         }
         const sleepStartedAt = this.#now();
         const wake = await this.#sleepRetryOnce(remainingWait);
@@ -565,7 +605,7 @@ export class SwitchEngine {
         }
         // 必修-3：任何唤醒/等待回合结束后都重新评估取消，不只依赖注册后的 wake 回调。
         if (cancelApplicable()) {
-          return await this.#commitCanceledAfterInterrupt(result.error, options.interruptCarry);
+          return await this.#commitCanceledAfterInterrupt(result.error);
         }
         if (wake === "slept") break;
         // 无法消费的唤醒（例如 interruptible=false 时收到 cancel 旗标）：只补足剩余等待，不重睡完整周期。
@@ -581,52 +621,46 @@ export class SwitchEngine {
   }
 
   /** draining 用户取消打断第二类退避等待：放弃未落盘原请求，重新提交 canceled（仍第二类，预算重置）。 */
-  async #commitCanceledAfterInterrupt<T>(cause: unknown, carry?: InterruptCancelCarry): Promise<RetryCommitResult<T>> {
+  async #commitCanceledAfterInterrupt<T>(cause: unknown): Promise<RetryCommitResult<T>> {
     const current = this.transaction;
     if (!current || current.phase !== "draining" || !this.canCancel) return { ok: false, reason: "io", error: cause };
+    const pending = this.#pendingInterruptCarry?.txId === current.id ? this.#pendingInterruptCarry : null;
+    if (pending) pending.confirmOnRecovery = true;
+    const carry = pending?.carry;
     const detail = "已取消切换。";
     const canceled = await this.#commit<void>({
       id: current.id,
       from: ["draining"],
       apply: (draft, live) => {
         if (!live) return;
-        const interruptedIds = [...new Set([...(carry?.interruptedIds ?? [])])];
+        const merged = carry ? mergeInterruptCarryIntoDraft(draft, live, carry, true) : live;
         const next: SwitchTransaction = {
-          ...live,
-          ...(carry && interruptedIds.length > 0 ? {
-            ids: [...new Set([...live.ids, ...interruptedIds])],
-            interruptedIds: [...new Set([...live.interruptedIds, ...interruptedIds])],
-            originalNativeIds: { ...live.originalNativeIds, ...structuredClone(carry.originalNativeIds) },
-          } : {}),
+          ...merged,
           phase: "canceled",
           retryable: false,
           detail,
           completedAt: this.#now(),
         };
         draft.transaction = next;
-        // 修复引入-3：InterruptForDrain 已经真实调用 cancelAgent；取消路径把同一批 pendingResumes 原子落账并确认可续跑，
-        // 与取消落定同生共死（不丢失、不重复），开闸后由 processResumes 恰好补发一次。
-        if (carry) {
-          for (const r of carry.resumes) {
-            const dedup = resumeDedupKey(r.agentId, r.turnId);
-            if (!draft.sentKeys.includes(dedup) &&
-                !draft.pendingResumes.some((x) => x.agentId === r.agentId && x.turnId === r.turnId)) {
-              draft.pendingResumes.push({ ...structuredClone(r), confirmed: true });
-            }
-          }
-        }
       },
     }, "progress", false);
     if (canceled.ok) {
+      if (this.#pendingInterruptCarry?.txId === current.id) this.#pendingInterruptCarry = null;
       this.#triggerResumes("all");
       return { ok: false, reason: "cancelled" };
     }
+    // canceled 自身失败：不清空 #pendingInterruptCarry（confirmOnRecovery 已置 true），让异常流向
+    // #handleJobFailure 由第三类 recovery 原子携带已中断会话/续跑登记，绝不丢失。
     return canceled;
   }
 
   async #commitOrThrow<T>(req: TxCommitRequest<T>, kind: CommitKind, interruptible = true, options: CommitFlowOptions = {}): Promise<CommittedTxResult<T>> {
     const result = await this.#commit(req, kind, interruptible, options);
-    if (result.ok) return result;
+    if (result.ok) {
+      // progress/canceled/recovery 任一成功落账后，本 job 的待落账中断 carry 已终结。
+      if (this.#pendingInterruptCarry !== null) this.#pendingInterruptCarry = null;
+      return result;
+    }
     if (result.reason === "cancelled") throw new SwitchCanceledAfterRetry();
     if (result.error instanceof Error) throw result.error;
     throw new Error("状态保存失败，操作未完成。");
@@ -1440,6 +1474,8 @@ export class SwitchEngine {
     // reservation is handed over to #job atomically in this synchronous section.
     if (token !== undefined && this.#reservation !== token) throw new Error("切换单飞令牌已失效。");
     this.#afterJobResume = null;
+    // R84-r2：未落账中断 carry 只属于当前 job；新 job 启动时先从干净状态开始，绝不跨 job 残留。
+    this.#pendingInterruptCarry = null;
     // G3-01: uniform top-level guard for #runSwitch and every recovery job. An unexpected failure
     // (e.g. a state-write rejection) must never escape through the `void #startJob(...)` entries as
     // an unhandledRejection that crashes the plugin worker; it falls to a recoverable transaction.
@@ -1447,6 +1483,7 @@ export class SwitchEngine {
     const job = Promise.resolve().then(fn)
       .catch((error) => error instanceof SwitchCanceledAfterRetry ? undefined : this.#handleJobFailure(error))
       .finally(() => {
+        this.#pendingInterruptCarry = null;
         if (this.#job === job) this.#job = null;
         this.#deps.onChanged?.();
         const target = this.#afterJobResume;
@@ -1475,12 +1512,18 @@ export class SwitchEngine {
         return;
       }
       const detail = "切号任务意外中断，已转入可恢复态，将自动重试。";
+      const pendingCarry = this.#pendingInterruptCarry;
       const result = await this.#commit<SwitchTransaction>({
         id: tx.id,
         from: ["draining", "switching", "reloading", "resuming", "recovery"],
         apply(draft, current) {
           if (!current) return tx;
-          const recovery: SwitchTransaction = { ...current, phase: "recovery", detail };
+          // canceled 自身失败或 InterruptForDrain progress 耗尽进入第三类：只要 carry 属于当前事务，
+          // 必须把已真实 cancelAgent 的 ids/interruptedIds/originalNativeIds 与去重 pendingResumes 原子并入 recovery。
+          const withCarry = pendingCarry && pendingCarry.txId === current.id
+            ? mergeInterruptCarryIntoDraft(draft, current, pendingCarry.carry, pendingCarry.confirmOnRecovery)
+            : current;
+          const recovery: SwitchTransaction = { ...withCarry, phase: "recovery", detail };
           draft.transaction = recovery;
           return recovery;
         },
@@ -1488,6 +1531,9 @@ export class SwitchEngine {
       if (!result.ok) {
         console.error("[antigravity-accounts] recovery state persist failed: " + safeJobErrorMessage(result.error ?? new Error(result.reason)));
         if (this.#clearSaveNotice()) this.#deps.onChanged?.();
+      } else {
+        // 第三类 recovery 提交成功即已落账 carry；立即清空，后续恢复/取消只读已提交账本。
+        this.#pendingInterruptCarry = null;
       }
     } catch (persistError) {
       console.error("[antigravity-accounts] recovery state persist failed: " + safeJobErrorMessage(persistError));
@@ -2548,33 +2594,29 @@ export class SwitchEngine {
       detail: "正在中止未结束的回合，准备安全切换。",
     };
     // 229-3/r2-5：重试时在最新账本上重算交易字段并重新按 sentKeys/pendingResumes 去重，绝不重复追加续跑登记。
-    // R84 修复引入-3：同一批已真实 cancelAgent 的副作用也作为取消 carry 传入；若本次第二类写最终失败窗口被取消，
-    // canceled 落定会原子带上 interruptedIds/originalNativeIds/pendingResumes，绝不丢弃。
-    const interruptCarry: InterruptCancelCarry | undefined = interrupted.length > 0 || newResumes.length > 0
-      ? { interruptedIds: [...new Set(interrupted)], originalNativeIds: nativeMap, resumes: newResumes }
-      : undefined;
+    // R84-r2：carry 生命周期绑定真实副作用而非某一次提交成功。完成 cancelAgent/构造 carry 后、调用提交前
+    // 立即存入 job 级 #pendingInterruptCarry；progress 成功/#commitOrThrow 清算、取消则 canceled 原子合并并确认，
+    // 任何终局提交失败（canceled 耗尽或 progress 耗尽）都保留给 #handleJobFailure 的第三类 recovery 原子落账。
+    const interruptCarry: InterruptCancelCarry = {
+      interruptedIds: [...new Set(interrupted)],
+      originalNativeIds: nativeMap,
+      resumes: newResumes,
+    };
+    this.#pendingInterruptCarry = { txId: tx.id, carry: interruptCarry, confirmOnRecovery: false };
     const result = await this.#commitOrThrow<SwitchTransaction>({
       id: tx.id,
       from: ["draining", "switching", "reloading", "resuming"],
       apply(draft, current) {
         if (!current) return fallbackTx;
+        const merged = mergeInterruptCarryIntoDraft(draft, current, interruptCarry, false);
         const next: SwitchTransaction = {
-          ...current,
-          ids: [...new Set([...current.ids, ...interrupted])],
-          interruptedIds: [...new Set(interrupted)],
-          originalNativeIds: nativeMap,
+          ...merged,
           detail: "正在中止未结束的回合，准备安全切换。",
         };
         draft.transaction = next;
-        for (const r of newResumes) {
-          const dedup = resumeDedupKey(r.agentId, r.turnId);
-          if (!draft.sentKeys.includes(dedup) && !draft.pendingResumes.some((x) => x.agentId === r.agentId && x.turnId === r.turnId)) {
-            draft.pendingResumes.push(structuredClone(r));
-          }
-        }
         return next;
       },
-    }, "progress", true, interruptCarry ? { interruptCarry } : {});
+    }, "progress");
     return result.tx ?? fallbackTx;
   }
 

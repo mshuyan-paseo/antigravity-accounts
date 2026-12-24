@@ -319,3 +319,180 @@ test("R84-修复引入-4 旧已提交 recovery 目标信任白名单 [s1]：新 
     await h.dispose();
   }
 });
+
+/**
+ * R84-r2 唯一阻断（首轮 FI-3 未闭环）用例 A：
+ * interrupt 首次写失败退避中取消 → canceled 提交自身也持续 ENOSPC 超过第二类 30 s → 转第三类 recovery。
+ * carry 的生命周期必须跟随真实 cancelAgent 副作用直到某个终局提交成功，而不是只在 canceled 成功时存在。
+ */
+test("R84-r2 修复引入-3A 退避中取消且 canceled 写持续 ENOSPC 超 30s：第三类 recovery 完整携带已中断会话与 confirmed 续跑登记，恢复后恰好续跑一次", async (t: TestContext) => {
+  const dir = await makeTempDir(t, "r84-r2-cancel-fail-");
+  let holding = false;
+  let releaseHold!: () => void;
+  const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+  const h = makeHarness({
+    dir,
+    startNow: BASE,
+    sleep: async (ms) => {
+      h.advance(ms);
+      if (h.cancelCalls.includes("s1") && h.engine.persistenceNotice?.kind === "retrying" && !holding) {
+        holding = true;
+        await hold;
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    },
+  });
+  try {
+    await h.engine.initialize();
+    const stateApi = h.state as unknown as {
+      commitTransaction: (req: { id: string | null; from: readonly string[]; apply: (draft: PluginState, current: SwitchTransaction | null) => unknown }) => Promise<{ ok: boolean; tx?: SwitchTransaction | null }>;
+    };
+    const original = stateApi.commitTransaction.bind(h.state);
+    let interruptAttempts = 0;
+    let canceledAttempts = 0;
+    let firstCanceledAt: number | null = null;
+    let canceledElapsedAtExhaustion: number | null = null;
+    let recoverySeen = false;
+    stateApi.commitTransaction = async (req) => {
+      const currentPhase = h.state.current.transaction?.phase;
+      const isInterruptProgress = req.id === "tx-r84-cancel-fail" && currentPhase === "draining" &&
+        req.from.length === 4 &&
+        req.from.includes("draining") && req.from.includes("switching") && req.from.includes("reloading") && req.from.includes("resuming");
+      const isCanceledCommit = req.id === "tx-r84-cancel-fail" && currentPhase === "draining" &&
+        req.from.length === 1 && req.from[0] === "draining";
+      const isRecoveryCommit = req.id === "tx-r84-cancel-fail" && currentPhase === "draining" &&
+        req.from.length > 1 && req.from.includes("draining") && req.from.includes("recovery") && canceledAttempts > 0;
+      if (isInterruptProgress) {
+        interruptAttempts += 1;
+        if (interruptAttempts === 1) h.disk.failWrites = true; // interrupt 首笔写开始即持续坏盘
+      }
+      if (isCanceledCommit && firstCanceledAt === null) firstCanceledAt = h.now();
+      if (isRecoveryCommit && !recoverySeen) {
+        recoverySeen = true;
+        canceledElapsedAtExhaustion = h.now() - (firstCanceledAt ?? h.now());
+        h.disk.failWrites = false; // canceled 第二类耗尽后磁盘恢复，放行第三类 recovery 提交
+      }
+      const result = await original(req as never) as { ok: boolean; tx?: SwitchTransaction | null };
+      if (isCanceledCommit) canceledAttempts += 1;
+      return result;
+    };
+
+    await h.engine.startSwitch({ id: "tx-r84-cancel-fail", accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false, allowInterrupt: true });
+    await waitFor(() => holding, "InterruptForDrain progress 首次 ENOSPC 后退避等待");
+    assert.deepEqual(h.cancelCalls, ["s1"]);
+    assert.equal(await h.engine.cancelWaiting("tx-r84-cancel-fail"), true, "退避中取消必须被接受");
+    releaseHold();
+    await waitFor(() => h.engine.transaction?.phase === "recovery" && !h.engine.inFlight, "canceled 持续 ENOSPC 耗尽后落入第三类 recovery", 60_000);
+
+    assert.ok(interruptAttempts >= 1);
+    assert.ok(canceledAttempts >= 5, `canceled 提交应经历多轮第二类重试，实际 ${canceledAttempts}`);
+    assert.notEqual(firstCanceledAt, null);
+    assert.ok((canceledElapsedAtExhaustion ?? 0) >= 30_000, `canceled 写预算应超过 30 s 才转第三类，实际 ${canceledElapsedAtExhaustion}`);
+    const rec = h.engine.transaction!;
+    assert.equal(rec.id, "tx-r84-cancel-fail");
+    assert.equal(rec.phase, "recovery");
+    assert.ok(rec.ids.includes("s1"), `recovery ids 必须包含已 cancelAgent 的 s1: ${JSON.stringify(rec.ids)}`);
+    assert.deepEqual(rec.interruptedIds, ["s1"], "recovery 必须携带 interruptedIds");
+    assert.deepEqual(rec.originalNativeIds["s1"], ["native-s1"], "recovery 必须携带 originalNativeIds");
+    const rows = h.state.current.pendingResumes.filter((r) => r.origin === "switch" && r.switchId === "tx-r84-cancel-fail");
+    assert.equal(rows.length, 1, "每个已中断回合在 recovery 中恰好一条 pendingResume");
+    assert.equal(rows[0]!.agentId, "s1");
+    assert.equal(rows[0]!.turnId, "turn-1");
+    assert.equal(rows[0]!.confirmed, true, "用户已取消路径在 recovery 中保留 confirmed=true，确保后续自动续跑");
+    assert.equal(rows[0]!.dispatchState, "pending");
+    assert.deepEqual(rows[0]!.nativeIds, ["native-s1"]);
+    assert.equal(rows[0]!.failedEmail, "acct-a@example.test");
+    assert.equal(h.engine.persistenceNotice, null, "recovery 提交成功后清除正在重试提示");
+
+    // 后续自动恢复：第三类 recovery → reset/draining → ready，被中断回合恰好续跑一次（不漏发、不重复）。
+    await h.engine.maybeAutoRecover();
+    const settled = await h.engine.waitSettled();
+    assert.equal(settled?.id, "tx-r84-cancel-fail");
+    assert.equal(settled?.phase, "ready");
+    assert.equal(settled?.interruptedIds.includes("s1"), true, "成功切号后的账本仍保留曾中断登记");
+    await waitFor(() => h.sent.length >= 1, "recovery 恢复完成后续跑已中断回合", 30_000);
+    await h.engine.processResumes();
+    assert.equal(h.sent.length, 1, "恰好续跑一次，不漏发不重复");
+    assert.equal(h.sent[0]!.agentId, "s1");
+    assert.equal(h.state.current.pendingResumes.filter((r) => r.origin === "switch").length, 0, "续跑确认后 pendingResume 收口");
+  } finally {
+    releaseHold();
+    await h.dispose();
+  }
+});
+
+/**
+ * R84-r2 唯一阻断用例 B：
+ * 无用户取消；InterruptForDrain 自身的 progress 提交持续 ENOSPC 超过第二类 30 s → 第三类 recovery。
+ * carry 必须跨 progress 失败保留到 recovery 原子落账，后续确认/恢复后恰好续跑一次。
+ */
+test("R84-r2 修复引入-3B 无用户取消但 InterruptForDrain progress 写持续 ENOSPC 超 30s：第三类 recovery 完整落账 interruptedIds/originalNativeIds/pendingResumes 并可恢复续跑一次", async (t: TestContext) => {
+  const dir = await makeTempDir(t, "r84-r2-progress-fail-");
+  const h = makeHarness({ dir, startNow: BASE });
+  try {
+    await h.engine.initialize();
+    const stateApi = h.state as unknown as {
+      commitTransaction: (req: { id: string | null; from: readonly string[]; apply: (draft: PluginState, current: SwitchTransaction | null) => unknown }) => Promise<{ ok: boolean; tx?: SwitchTransaction | null }>;
+    };
+    const original = stateApi.commitTransaction.bind(h.state);
+    let interruptAttempts = 0;
+    let firstInterruptAt: number | null = null;
+    let progressElapsedAtExhaustion: number | null = null;
+    let recoverySeen = false;
+    stateApi.commitTransaction = async (req) => {
+      const currentPhase = h.state.current.transaction?.phase;
+      const isInterruptProgress = req.id === "tx-r84-progress-fail" && currentPhase === "draining" &&
+        req.from.length === 4 &&
+        req.from.includes("draining") && req.from.includes("switching") && req.from.includes("reloading") && req.from.includes("resuming");
+      const isRecoveryCommit = req.id === "tx-r84-progress-fail" && currentPhase === "draining" &&
+        req.from.length > 1 && req.from.includes("draining") && req.from.includes("recovery") && interruptAttempts > 0;
+      if (isInterruptProgress) {
+        if (firstInterruptAt === null) {
+          firstInterruptAt = h.now();
+          h.disk.failWrites = true; // InterruptForDrain progress 首次尝试起持续 ENOSPC
+        }
+        interruptAttempts += 1;
+      }
+      if (isRecoveryCommit && !recoverySeen) {
+        recoverySeen = true;
+        progressElapsedAtExhaustion = h.now() - (firstInterruptAt ?? h.now());
+        h.disk.failWrites = false; // 第二类 progress 耗尽后磁盘恢复，放行第三类 recovery
+      }
+      return await original(req as never) as { ok: boolean; tx?: SwitchTransaction | null };
+    };
+
+    await h.engine.startSwitch({ id: "tx-r84-progress-fail", accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false, allowInterrupt: true });
+    await waitFor(() => h.engine.transaction?.phase === "recovery" && !h.engine.inFlight, "Interrupt progress 持续 ENOSPC 耗尽后进入 recovery", 60_000);
+    assert.deepEqual(h.cancelCalls, ["s1"], "无用户取消：drain 截止时真实 cancelAgent s1");
+    assert.ok(interruptAttempts >= 5, `InterruptForDrain 应经历多轮第二类重试，实际 ${interruptAttempts}`);
+    assert.notEqual(firstInterruptAt, null);
+    assert.ok((progressElapsedAtExhaustion ?? 0) >= 30_000, `progress 写预算应超过 30 s 才转第三类，实际 ${progressElapsedAtExhaustion}`);
+    const rec = h.engine.transaction!;
+    assert.equal(rec.id, "tx-r84-progress-fail");
+    assert.equal(rec.phase, "recovery");
+    assert.ok(rec.ids.includes("s1"), `recovery ids 必须包含 s1: ${JSON.stringify(rec.ids)}`);
+    assert.deepEqual(rec.interruptedIds, ["s1"], "progress 失败路径的 recovery 仍须携带 interruptedIds");
+    assert.deepEqual(rec.originalNativeIds["s1"], ["native-s1"], "progress 失败路径的 recovery 仍须携带 originalNativeIds");
+    const rows = h.state.current.pendingResumes.filter((r) => r.origin === "switch" && r.switchId === "tx-r84-progress-fail");
+    assert.equal(rows.length, 1, "已 cancelAgent 的回合恰好一条 pendingResume，不丢失不重复");
+    assert.equal(rows[0]!.agentId, "s1");
+    assert.equal(rows[0]!.turnId, "turn-1");
+    assert.equal(rows[0]!.confirmed, false, "无用户取消：recovery 先保留未确认，待后续权威确认链路核验");
+    assert.equal(rows[0]!.dispatchState, "pending");
+    assert.deepEqual(rows[0]!.nativeIds, ["native-s1"]);
+    assert.equal(h.engine.persistenceNotice, null);
+
+    // 后续自动恢复走既有确认链路：确认/移除未确认 switch resume，再完成切号并恰好续跑一次。
+    await h.engine.maybeAutoRecover();
+    const settled = await h.engine.waitSettled();
+    assert.equal(settled?.id, "tx-r84-progress-fail");
+    assert.equal(settled?.phase, "ready");
+    await waitFor(() => h.sent.length >= 1, "确认链路后调度被中断回合续跑", 30_000);
+    await h.engine.processResumes();
+    assert.equal(h.sent.length, 1, "续跑恰好一次");
+    assert.equal(h.sent[0]!.agentId, "s1");
+    assert.equal(h.state.current.pendingResumes.filter((r) => r.origin === "switch").length, 0);
+  } finally {
+    await h.dispose();
+  }
+});
