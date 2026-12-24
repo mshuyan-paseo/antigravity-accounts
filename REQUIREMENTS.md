@@ -1,7 +1,7 @@
 # Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-24`（派单 218-A / 阶段二终轮收敛根治：经 `sync-gates --apply --repos antigravity-accounts` 同步 217-M 共享母版 `shared/private-text-redaction.ts` 与 353 条向量，重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 且 `embed-runtime --check` PASS；新增连字符后缀/ASCII+IDN 域/RFC 5322 atext/引号本地部邮箱回归；根治 AG-Z2-01 切号首个事务写盘失败永久锁死闸门——写盘前记录原 gate/allowed，`#saveTx` 失败且未交接 job 时立即回滚 gate 并刷新 switch guard；版本保持 `0.8.3`）。历史更新：`2026-12-24`（派单 215-A / 阶段二收敛根治：同步 213-M 共享母版 `shared/private-text-redaction.ts` 与 292 条向量，重建 `runtime/private-text-redaction.mjs`、`runtime-assets.generated.ts` 并经 `embed-runtime --check`；`maskEmails`/`sanitizeLogText`/`sanitizeDisplayText`/SDK logger 200 字边界与 `runtime/agy-bridge.mjs` 的 `redactDiagnostic`/`sanitizeLogText` 对句末 `.`/`-`/省略点/Markdown/CJK 紧邻/长本地部/长域名标签邮箱整封遮蔽且资产倍率/版本号不误伤；版本保持 `0.8.3`。历史更新：`2026-12-24`（派单 207-C / AG-01..AG-07：SDK/锁/底线对齐 Paseo 0.22.4；PaseoLocalClient.dispose 重连退避即时释放 + 共享脱敏限流 SDK logger；额度按失败类别重试/Retry-After/有界 fetchFreshQuota/scheduled 可行预算；额度日志终态出口节流与恢复汇总；事务全入口同步单飞 token；refreshQuota 有界并发 5；成功/中性遥测 stdout info。**未发版，仅推 origin dev，不改 main/tag/版本号（版本保持 0.8.3）**。前次：154-C / v0.8.3）
+- 最后更新：`2026-12-24`（派单 220-A 阶段二：经 `sync-gates --apply --repos antigravity-accounts` 同步 220-M 共享脱敏母版（SHA-256 `f165b1e5…`，444 条向量），`embed-runtime.mjs` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 且 `--check` 通过；既有脱敏测试补 220-M 回归覆盖服务器三出口、生成 runtime 与真实 bridge（引号内含 @、域字面量、`alice@example.网站优化` 保留“优化”、`alice@example.mov` 整封、`clip@2x.mov` 原样），旧 217-M 副本先红后同步转绿；向量计数更新 444；全套门禁通过并推 `origin dev`；版本保持 `0.8.3`。前次 220-A 阶段一：AG-Z2-01-R1 回滚释放后刷新 guard；218-A：217-M 同步与 runtime 重建）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -426,9 +426,36 @@
 - 自动化验证：
   - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A (217-M master): AG every exit masks hyphen-suffix, ASCII+IDN, atext and quoted-string emails whole`
   - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A (217-M master): generated runtime module carries the same 217-M email coverage`
-  - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A: AG repo fixtures carry the 353-entry 217-M vector set`
-  - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01: first startSwitch ledger write failure rolls the broker gate open and refreshes the guard`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A: AG repo fixtures carry the 444-entry 220-M vector set`
+  - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01-R1: first startSwitch ledger write failure persists an idle released guard (real derive + writer) and can retry immediately`
   - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01: rollback restores a pre-existing closed gate and its allowedAgentIds snapshot`
+
+### REQ-20：派单 220-A 阶段一 事务回滚释放后刷新 switch guard 与同类出口收口
+- 状态：`active`
+- 来源：用户原始指令（2026-12-24 派单 220-A 阶段一，依据 `artifacts/self-check-204/final-zero-219-z2.md` AG-Z2-01-R1）。**未发版**：仅改 dev 工作树，不提交/不推送，不改版本号（保持 `0.8.3`）。
+- 原始需求：写盘失败回滚后 switch guard 必须反映“已释放”的最终状态：先恢复 broker，再释放 reservation，释放后触发一次 guard 刷新，保持单飞不变量；其他只释放 reservation 而不刷新的失败出口一并处理。真实 `deriveSwitchGuardState` 与 `SwitchGuardWriter` 落盘内容须为 `active:false`、`phase:"idle"`、`gateBlocked:false` 且可立即重试。
+- 验收场景与真实宿主契约：
+  1. `server/transaction.ts` `#releaseReservation(token)` 仅当 token 匹配时清空 reservation，并在清空后同步调用 `onChanged`，使生产 `index.server.ts` 的 `onChanged -> refreshSwitchGuard -> deriveSwitchGuardState/SwitchGuardWriter` 在 `inFlight=false` 的最终状态刷新；`startSwitch` 保持先 `#restoreGate(priorGate)` 恢复真实 broker 再于 `finally` 释放 reservation，成功交接 `#startJob` 的单飞不变量不变。
+  2. `server/switch-guard.ts` `SwitchGuardWriter.update` 修复回退到上次已写状态（rollback -> idle）时被相同内容/非活动态节流丢弃的问题：仅当没有更新状态排队/在途（`#queuedContent === null`）才按上次已写内容节流，确保释放后 idle 快照排在 active 快照之后最终落盘。
+  3. 回归 `tests/fix218a-ag-z2-01-gate-rollback.test.ts` 3 条使用真实 `RuntimeBroker` + 真实 `deriveSwitchGuardState` + 真实 `SwitchGuardWriter`：首个 `#saveTx` 拒绝后 flush 落盘断言 `active:false,phase:"idle",gateBlocked:false,allowedAgentIds:[],txId:null` 且与最终权威派生一致，并不经 tick 立即重试成功写入 draining；既有 blocked+allow-list 前态恢复后 guard 为 active/recovery/gateBlocked true 且保留 allow-list；仅释放 reservation 的 `retryRecovery` 校验失败与 `markSessionReloaded` 出口均落盘最终 idle。旧代码 2 条红（旧盘 active:true switching / 无刷新）→修后 3/3 绿。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01-R1: first startSwitch ledger write failure persists an idle released guard (real derive + writer) and can retry immediately`
+  - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01: rollback restores a pre-existing closed gate and its allowedAgentIds snapshot`
+  - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01-R1 sweep: every reservation-only exit refreshes the guard after release`
+
+### REQ-21：派单 220-A 阶段二 220-M 共享脱敏母版同步、runtime 重建、444 向量与真实出口回归
+- 状态：`active`
+- 来源：用户原始指令（2026-12-24 派单 220-A 阶段二；母版 `private-text-redaction.ts` SHA-256 `f165b1e5…`、`path-redaction-vectors.json` SHA-256 `a711ddcb…` 共 444 条）。**未发版**：仅推 `origin dev`，不改 main/tag/版本号（保持 `0.8.3`）。
+- 原始需求：同步 220-M 共享脱敏母版与 444 条向量，重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 并通过 `embed-runtime --check`；真实生产出口 `maskEmails`/`sanitizeLogText`/`sanitizeDisplayText`、生成 runtime 模块与 `agy-bridge.mjs` 的 `redactDiagnostic`/`sanitizeLogText` 对五类 220-M 输入给出精确且幂等输出；旧 217-M 副本先红后同步转绿。
+- 验收场景与真实宿主契约：
+  1. `shared/private-text-redaction.ts`、`tests/fixtures/path-redaction-vectors.json`（444 条）经 `sync-gates --apply --repos antigravity-accounts` 同步；`node scripts/embed-runtime.mjs` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`node scripts/embed-runtime.mjs --check` 通过；历史 218-A 的 353 向量记录保留。
+  2. 既有脱敏测试 `tests/fix218a-ag-email-redaction.test.ts` 补 220-M 组：服务器三出口（占位 `[email-redacted]`）、生成 runtime（`[邮箱已隐藏]`）与真实 bridge `redactDiagnostic`/`sanitizeLogText`（`<email>`）覆盖 `"alice@example.com"@example.org` → 占位、`user@[192.168.1.1]` → 占位、`alice@example.网站优化` → 占位+`优化`、`alice@example.mov` → 占位、`clip@2x.mov` 原样保留；逐出口精确输出与幂等、无地址片段泄漏。AG 既有公网 IPv4 打码（`server/error-log.ts` `maskPublicIps`，127.0.0.1 保留）在共享母版之后运行：对 6 条畸形/未闭合域字面量向量（`d220m-domain-literal-ipv4-octet-overflow`/`octet-256`/`five-octets`/`port`/`tag-unsupported`/`unclosed`）显示/日志出口按本仓更严策略把数字串遮为 `[ip-redacted]`；`tests/path-redaction-vectors.test.ts` 以与生产完全相同的表达式显式映射期望后仍逐条 mustContain/mustNotContain/幂等强断言（bridge 不经过 server IP 打码、保持母版 mustContain），444 向量 1776/1776 绿。
+  3. 向量夹具当前计数断言与用例标题更新为 444（含全部 220-M 新向量）；旧 217-M 三文件副本上 220-M 新用例红（`"[email-redacted]"@example.org`），恢复 220-M 副本与生成件后绿。证据 `artifacts/self-check-204/fix-220a/stage2/`（不入 Git）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `220-M (444 vectors): AG every exit masks quoted-@, domain-literal, Chinese-suffix and .mov exactly, keeps clip@2x.mov readable`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A: AG repo fixtures carry the 444-entry 220-M vector set`
 
 ## 非目标与显式取舍
 
@@ -438,6 +465,12 @@
 - 切号失败绝不回滚切回原账号（前向-only），非新账号问题自动重走切号流程。
 
 ## 需求变更记录
+
+- `2026-12-24`（派单 220-A 阶段二，基线 dev `c532134` / v0.8.3，仅推 `origin dev`、不发版、不改版本号）：经 `sync-gates --apply --repos antigravity-accounts` 同步 220-M 共享母版 `shared/private-text-redaction.ts`（SHA-256 `f165b1e5…`）与 `tests/fixtures/path-redaction-vectors.json`（SHA-256 `a711ddcb…`，444 条）；`node scripts/embed-runtime.mjs` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`embed-runtime --check` PASS。`tests/fix218a-ag-email-redaction.test.ts` 补 220-M 组覆盖服务器 `maskEmails`/`sanitizeLogText`/`sanitizeDisplayText`、生成 runtime 与 bridge `redactDiagnostic`/`sanitizeLogText` 对五类输入精确输出与幂等；旧 217-M 三文件副本上 220-M 用例红（引号本地部只遮内层），恢复 220-M 后绿（含更新 444 计数标题共 4/4）；历史 218-A 的 353 记录保留。新增 REQ-21 与绑定、`CHANGELOG.md` Unreleased 同步；同步更新 `tests/path-redaction-vectors.test.ts`：AG 既有公网 IPv4 打码对 6 条畸形/未闭合域字面量向量更严输出 `[ip-redacted]`，以生产同式显式映射期望后 444 向量 1776/1776 绿（首轮 npm test 此处 18 红已修，不删减/不放宽断言）。证据 `artifacts/self-check-204/fix-220a/stage2/`（不入 Git）。
+
+
+- `2026-12-24`（派单 220-A 阶段一，基线 dev `c532134` / v0.8.3，仅改工作树不提交/不推送、不发版、不改版本号）：**AG-Z2-01-R1** `server/transaction.ts` `#releaseReservation(token)` 在 token 匹配清空 reservation 后调用 `this.#deps.onChanged?.()`，生产 `onChanged -> refreshSwitchGuard` 于 `inFlight=false` 后重新派生并写入 switch guard；`startSwitch` 保持先 `#restoreGate(priorGate)` 恢复真实 broker、再于 finally 释放 reservation、释放后刷新 guard 的顺序，`#startJob` 原子交接单飞不变量不变；`retryRecovery`/`skipUnverifiedRecovery`/`maybeAutoRecover`/`markSessionReloaded` 等仅释放 reservation 的出口统一经此刷新。`server/switch-guard.ts` `SwitchGuardWriter.update` 仅在 `#queuedContent === null` 时按上次已写内容节流，防止 rollback -> idle 回退快照被丢弃而让在途 active 快照成为最终盘面。`tests/fix218a-ag-z2-01-gate-rollback.test.ts` 改用真实 `RuntimeBroker` + 真实 `deriveSwitchGuardState` + 真实 `SwitchGuardWriter` 落盘内容断言 3 条：旧代码 2 红（最终盘 active:true/phase switching、markSessionReloaded 后 active:true）→修后 3/3 绿；相关 `tests/transaction.test.ts`、`tests/r37-switch-guard.test.ts` 93/93 绿。REQ-20 与绑定、`CHANGELOG.md` Unreleased 同步；证据 `artifacts/self-check-204/fix-220a/antigravity-accounts/`（不入 Git）。
+
 
 - `2026-12-24`（派单 218-A / 阶段二终轮收敛根治，基线 dev `f2f9135` / v0.8.3，只推 dev、不发版、不改版本号、不打 tag、不安装/重载线上插件）：经 `sync-gates --apply --repos antigravity-accounts` 同步 217-M 共享母版 `shared/private-text-redaction.ts` 与 353 条向量；`node scripts/embed-runtime.mjs` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`embed-runtime --check` PASS。新增 `tests/fix218a-ag-email-redaction.test.ts` 覆盖连字符后缀（`alice@example.com-please`/`-oncall`/`-2fa`/`--retry`）、ASCII 二级域+IDN TLD（`alice@example.中国`、`alice@sub.例子.公司`）、CJK 紧邻、atext 标点（`alice&bob@example.com` 等）与引号本地部（`"alice ops"@example.com`）经服务器各出口、生成 runtime 与 bridge 整封遮蔽且保留外部标点/词缀、幂等、零残片；`icon@2x.webp`/`left-pad@1.3.0-rc` 不误伤。旧生成 runtime 基线该文件红（`fix-218a/red-218a-ag-redaction-and-gate.log`），重建后绿。**AG-Z2-01**：`server/transaction.ts` 新增 `getGate?` 依赖、`#setGate/#snapshotGate/#restoreGate` 与 `#gateState` 镜像；`startSwitch` 在 `setGate(true)` 前记录原 blocked/allowed，`#saveTx` 抛错且未交接 job 时立即回滚 gate 并刷新 switch guard；`index.server.ts` 注入 `getGate: () => ({ blocked: broker.isBlocked(), allowAgentIds: broker.allowedAgentIds() })`。唯一落定函数保留 154-C/READY-1 源码约束的直接 `this.#deps.setGate(false)` 并同步镜像。新增 `tests/fix218a-ag-z2-01-gate-rollback.test.ts` 2 条真实 `RuntimeBroker` 对抗回归：旧代码红（写盘拒绝后 `broker.isBlocked()` 实为 true、allowed 清空），修复后绿且重试可正常切号；REQ-19 与绑定入档，`CHANGELOG.md`/`OVERVIEW.md` Unreleased 同步。
 

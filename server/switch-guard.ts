@@ -191,7 +191,11 @@ export class SwitchGuardWriter {
     // AG-01：仅真实活动态（active / gateBlocked / quotaWaiting）允许 30s 心跳保鲜 updatedAt；
     // 非活动态相同内容绝不重写，使下游 90s resume-only TTL 真正生效。
     const needsHeartbeat = state.active || state.gateBlocked || state.quotaWaiting;
-    if (content === this.#lastWrittenContent && (!needsHeartbeat || now - this.#lastWriteAt < this.#throttleMs)) return;
+    // 220-A / AG-Z2-01-R1: a return to the last written state (e.g. rollback -> idle) must still
+    // be enqueued when a newer state was queued/in-flight after that write; otherwise dropping it
+    // as an identical/idle throttle would let the stale active snapshot win on disk.
+    if (content === this.#lastWrittenContent && this.#queuedContent === null &&
+        (!needsHeartbeat || now - this.#lastWriteAt < this.#throttleMs)) return;
     if (content === this.#queuedContent) return;
     this.#queuedContent = content;
     const file: SwitchGuardFile = {

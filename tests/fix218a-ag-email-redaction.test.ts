@@ -1,5 +1,6 @@
 /**
- * Dispatch 218-A (217-M master sync) — AG must carry the 353-vector 217-M email master in
+ * Dispatch 218-A (217-M master sync) — AG must carry the shared email master (353 vectors at
+ * 217-M; 444 vectors at 220-M) in
  * every production exit: server maskEmails/sanitizeLogText/sanitizeDisplayText, the generated
  * runtime/private-text-redaction.mjs module, and the real runtime/agy-bridge.mjs
  * redactDiagnostic/sanitizeLogText functions executed against that generated module.
@@ -105,12 +106,46 @@ test("218-A (217-M master): generated runtime module carries the same 217-M emai
   }
 });
 
-test("218-A: AG repo fixtures carry the 353-entry 217-M vector set", () => {
+test("218-A: AG repo fixtures carry the 444-entry 220-M vector set", () => {
   const fixture = JSON.parse(readFileSync(join(here, "fixtures", "path-redaction-vectors.json"), "utf8")) as { vectors: Array<{ id: string }> };
   const vectors = fixture.vectors;
-  assert.equal(vectors.length, 353, "synced shared vector fixture must hold 353 entries");
-  assert.equal(new Set(vectors.map((v) => v.id)).size, 353, "vector ids must be unique");
+  assert.equal(vectors.length, 444, "synced shared vector fixture must hold 444 entries");
+  assert.equal(new Set(vectors.map((v) => v.id)).size, 444, "vector ids must be unique");
   for (const id of ["d217-email-hyphen-suffix-please", "d217-email-idn-ascii-label-cn", "d217-email-atext-ampersand", "d217-email-quoted-local-ops"]) {
     assert.ok(vectors.some((v) => v.id === id), `missing 217-M vector ${id}`);
+  }
+});
+
+test("220-M (444 vectors): AG every exit masks quoted-@, domain-literal, Chinese-suffix and .mov exactly, keeps clip@2x.mov readable", () => {
+  const cases220M: Array<[string, string]> = [
+    ['"alice@example.com"@example.org', "[email-redacted]"],
+    ["user@[192.168.1.1]", "[email-redacted]"],
+    ["alice@example.网站优化", "[email-redacted]优化"],
+    ["alice@example.mov", "[email-redacted]"],
+    ["clip@2x.mov", "clip@2x.mov"],
+  ];
+  for (const [raw, expected] of cases220M) {
+    for (const [label, fn] of [["maskEmails", maskEmails], ["sanitizeLogText", sanitizeLogText], ["sanitizeDisplayText", sanitizeDisplayText]] as const) {
+      const out = fn(raw);
+      assert.equal(out, expected, `220-M ${label} exact output for ${raw}`);
+      assert.equal(fn(out), out, `220-M ${label} idempotent for ${raw}`);
+    }
+    const expectedBridge = expected.replaceAll("[email-redacted]", "<email>");
+    const display = bridgeDisplay(raw);
+    assert.equal(display, expectedBridge, `220-M bridge redactDiagnostic exact output for ${raw}`);
+    assert.equal(bridgeDisplay(display), display, `220-M bridge display idempotent for ${raw}`);
+    const logged = bridgeLog(raw);
+    assert.equal(logged, expectedBridge, `220-M bridge sanitizeLogText exact output for ${raw}`);
+    assert.equal(bridgeLog(logged), logged, `220-M bridge log idempotent for ${raw}`);
+    const runtimeOut = runtime.redactPrivateText(raw, { redactEmails: true });
+    assert.equal(runtimeOut, expected.replaceAll("[email-redacted]", "[邮箱已隐藏]"), `220-M generated runtime exact output for ${raw}`);
+    assert.equal(runtime.redactPrivateText(runtimeOut, { redactEmails: true }), runtimeOut, `220-M generated runtime idempotent for ${raw}`);
+  }
+  for (const raw of ['"alice@example.com"@example.org', "user@[192.168.1.1]", "alice@example.网站优化", "alice@example.mov"]) {
+    for (const out of [maskEmails(raw), sanitizeLogText(raw), sanitizeDisplayText(raw), bridgeDisplay(raw), bridgeLog(raw), runtime.redactPrivateText(raw, { redactEmails: true })]) {
+      for (const fragment of ["alice@", "example.com", "example.org", "192.168.1.1", "example.网站", "example.mov"]) {
+        assert.ok(!out.includes(fragment), `220-M AG leaked ${fragment} from ${raw}: ${out}`);
+      }
+    }
   }
 });

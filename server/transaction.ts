@@ -237,7 +237,15 @@ export class SwitchEngine {
   }
 
   #releaseReservation(token: symbol): void {
-    if (this.#reservation === token) this.#reservation = null;
+    if (this.#reservation !== token) return;
+    this.#reservation = null;
+    // 220-A / AG-Z2-01-R1: releasing a reservation flips inFlight to false. Refresh observers
+    // (production: notifySubscribers + refreshSwitchGuard -> deriveSwitchGuardState/SwitchGuardWriter)
+    // AFTER the release so the persisted switch guard reflects the final released state instead of
+    // the earlier rollback refresh that still observed inFlight=true. Every reservation-only exit
+    // (failed first write, retryRecovery validation/save failure, markSessionReloaded, skip, auto
+    // recover) converges here, so none can leave a stale active/switching guard behind.
+    this.#deps.onChanged?.();
   }
 
   /**

@@ -55,12 +55,20 @@ function assertNoForbidden(text: string, v: Vector, label: string): void {
     assert.ok(!text.includes(bad), `${label} ${v.id}: 不得残留「${bad}」 -> ${text}`);
   }
 }
-// 统一母版 292 条向量（213-M 母版，dispatch 215-A 同步）用默认占位符书写；各出口保留本仓既有占位文字（派单 144-A 要求），
+// AG 既有公网 IPv4 打码（server/error-log.ts maskPublicIps，127.0.0.1 保留）在共享母版之后运行。
+// 220-M 母版对畸形/未闭合域字面量按 RFC 边界选择保留（mustContain），而 AG 显示/日志出口会把这些
+// 数字串按本仓更严的 IP 隐私策略遮为 [ip-redacted]；这里用与生产完全相同的表达式映射期望，仍逐条
+// mustContain 强断言（不跳过、不删减），bridge 出口不经过 server maskPublicIps 保持母版期望。
+function applyAgPublicIpPolicy(text: string): string {
+  return text.replace(/\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b/g, "[ip-redacted]");
+}
+// 统一母版 444 条向量（220-M 母版，dispatch 220-A 阶段二同步）用默认占位符书写；各出口保留本仓既有占位文字（派单 144-A 要求），
 // 因此按出口把期望占位符映射为 AG 实际占位符后再做 mustContain，强度不变。
-function assertRequired(text: string, v: Vector, label: string, credential = "[redacted]", email = "[email-redacted]"): void {
+function assertRequired(text: string, v: Vector, label: string, credential = "[redacted]", email = "[email-redacted]", ipMasked = false): void {
   for (const good of v.mustContain) {
     // AG 日志/显示一直遮邮箱（比母版默认关邮箱更严）；默认保留样例的期望按本仓占位符适配。
-    const expected = good.replaceAll("[REDACTED]", credential).replaceAll("[邮箱已隐藏]", email).replaceAll("sentinel.person@example.invalid", email);
+    const mapped = good.replaceAll("[REDACTED]", credential).replaceAll("[邮箱已隐藏]", email).replaceAll("sentinel.person@example.invalid", email);
+    const expected = ipMasked ? applyAgPublicIpPolicy(mapped) : mapped;
     assert.ok(text.includes(expected), `${label} ${v.id}: 必须保留「${expected}」 -> ${text}`);
   }
 }
@@ -69,14 +77,14 @@ for (const v of vectors) {
   test(`140-A 样例 ${v.id}：显示级全路径遮罩 + mustContain + 幂等`, () => {
     const out = display(v.input);
     assertNoForbidden(out, v, "display");
-    assertRequired(out, v, "display");
+    assertRequired(out, v, "display", "[redacted]", "[email-redacted]", true);
     assert.equal(display(out), out, `display ${v.id}: 重复脱敏结果不变`);
   });
 
   test(`140-A 样例 ${v.id}：日志级主目录类达标 + mustContain + 幂等`, () => {
     const out = log(v.input);
     if (isHomeVector(v)) assertNoForbidden(out, v, "log(home-class)");
-    assertRequired(out, v, "log");
+    assertRequired(out, v, "log", "[redacted]", "[email-redacted]", true);
     assert.equal(log(out), out, `log ${v.id}: 重复脱敏结果不变`);
   });
 
@@ -84,7 +92,7 @@ for (const v of vectors) {
     for (const cap of CAPS) {
       const long = `${"x".repeat(cap - 20)} ${v.input}`;
       assertNoForbidden(display(long).slice(0, cap), v, `display cap=${cap}`);
-      assertRequired(display(long), v, `display full cap=${cap}`);
+      assertRequired(display(long), v, `display full cap=${cap}`, "[redacted]", "[email-redacted]", true);
       if (isHomeVector(v)) assertNoForbidden(log(long).slice(0, cap), v, `log cap=${cap}`);
     }
   });

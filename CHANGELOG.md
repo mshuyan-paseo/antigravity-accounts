@@ -2,6 +2,19 @@
 
 ### Unreleased
 
+#### 派单 220-A 阶段二（220-M 共享脱敏母版同步、runtime 重建与 444 向量回归；仅推 origin dev，版本保持 0.8.3）
+
+- 经 `sync-gates --apply --repos antigravity-accounts` 同步 `shared/private-text-redaction.ts`（SHA-256 `f165b1e5…`）与 `tests/fixtures/path-redaction-vectors.json`（SHA-256 `a711ddcb…`，444 条）；`node scripts/embed-runtime.mjs` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`embed-runtime --check` 通过。
+- `tests/fix218a-ag-email-redaction.test.ts` 既有脱敏测试补 220-M 组：服务器三出口、生成 runtime 与真实 bridge 对 `"alice@example.com"@example.org`、`user@[192.168.1.1]`、`alice@example.网站优化`（保留“优化”）、`alice@example.mov`、`clip@2x.mov`（原样）精确输出且幂等；旧 217-M 副本先红，同步后绿；向量计数更新 444（历史 218-A 的 353 记录不改）。`tests/path-redaction-vectors.test.ts` 适配 AG 既有公网 IPv4 打码对 6 条畸形/未闭合域字面量向量更严输出 `[ip-redacted]`（生产同式显式映射期望，仍逐条 mustContain/mustNotContain/幂等，1776/1776 绿）。证据 `artifacts/self-check-204/fix-220a/stage2/`（不入 Git）。
+
+
+#### 派单 220-A 阶段一（AG-Z2-01-R1：回滚释放后刷新 switch guard；未发版，仅改 dev 工作树不提交不推送）
+
+- `server/transaction.ts` `#releaseReservation(token)` 在 token 匹配清空后调用 `onChanged`，生产 `onChanged -> refreshSwitchGuard` 于 `inFlight=false` 后落盘最终状态；`startSwitch` 保持先恢复 broker 再在 finally 释放 reservation 的单飞顺序，其他仅释放 reservation 的出口（retryRecovery/skipUnverifiedRecovery/maybeAutoRecover/markSessionReloaded）统一经此刷新。
+- `server/switch-guard.ts` `SwitchGuardWriter.update` 仅在 `#queuedContent === null` 时按上次已写内容节流，防止 rollback -> idle 的回退快照被丢弃而让在途 active 快照成为最终盘面。
+- `tests/fix218a-ag-z2-01-gate-rollback.test.ts` 改为真实 `RuntimeBroker` + `deriveSwitchGuardState` + `SwitchGuardWriter` 落盘断言 3 条：旧代码 2 红（最终 guard active:true/switching、markSessionReloaded 后 active:true）→修后 3/3 绿；相关 `tests/transaction.test.ts`、`tests/r37-switch-guard.test.ts` 93/93 绿。证据 `artifacts/self-check-204/fix-220a/antigravity-accounts/`（不入 Git）。
+
+
 #### 派单 218-A（217-M 母版同步、runtime 重建、新邮箱形态回归与 AG-Z2-01 闸门回滚；未发版，仅推 origin dev）
 
 - 经 `sync-gates --apply --repos antigravity-accounts` 同步 217-M 共享脱敏母版 `shared/private-text-redaction.ts` 与 353 条向量（`tests/fixtures/path-redaction-vectors.json`）；`node scripts/embed-runtime.mjs` 重新生成 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`embed-runtime --check` PASS；版本保持 `0.8.3`。
