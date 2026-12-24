@@ -11,6 +11,7 @@ import type { BridgeSnapshot } from "../server/runtime-broker.ts";
 import { deterministicResumeMessageId, StateStore, type PendingResume } from "../server/state.ts";
 import { SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
 import { SwitchGuardWriter, deriveSwitchGuardState, type SwitchGuardFile } from "../server/switch-guard.ts";
+import { SwitchPublisher } from "../server/switch-publisher.ts";
 
 /**
  * R37（派单 107-C）：切号权威侧守卫文件与合成续跑消息过滤。
@@ -54,7 +55,6 @@ function stubDeps(state: StateStore, overrides?: Partial<TransactionDeps>): Tran
     listAgyPids: async () => [],
     isManagedLaunch: async () => true,
     bridges: () => [],
-    setGate: () => {},
     closeBridges: async () => [],
     listSessions: async () => [],
     fetchAgent: async () => null,
@@ -77,7 +77,6 @@ test("R37-G1: switch-guard.json 原子写入完整字段契约，零邮箱零令
     let now = BASE;
     const writer = new SwitchGuardWriter(dir, { epoch: "epoch-r37", pid: 4242, now: () => now });
     writer.update(deriveSwitchGuardState({
-      inFlight: true,
       txPhase: "draining",
       txId: "tx-1",
       gateBlocked: true,
@@ -126,8 +125,8 @@ test("R37-G2: 并发更新序列化保序；相同内容按心跳节流，状态
       epoch: "e", pid: 1, now: () => now, heartbeatThrottleMs: 1_000,
       renameFn: async (from, to) => { renames += 1; const { rename } = await import("node:fs/promises"); await rename(from, to); },
     });
-    const stateA = deriveSwitchGuardState({ inFlight: true, txPhase: "draining", txId: "t", gateBlocked: true, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] });
-    const stateB = deriveSwitchGuardState({ inFlight: true, txPhase: "switching", txId: "t", gateBlocked: true, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] });
+    const stateA = deriveSwitchGuardState({ txPhase: "draining", txId: "t", gateBlocked: true, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] });
+    const stateB = deriveSwitchGuardState({ txPhase: "switching", txId: "t", gateBlocked: true, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] });
     writer.update(stateA);
     writer.update(stateB);
     writer.update(stateB);
@@ -172,7 +171,7 @@ test("R37-G3: 写盘失败降级为脱敏 warn 且不抛出，后续写入恢复
         const { rename } = await import("node:fs/promises"); await rename(from, to);
       },
     });
-    const state = deriveSwitchGuardState({ inFlight: true, txPhase: "switching", txId: "t", gateBlocked: true, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] });
+    const state = deriveSwitchGuardState({ txPhase: "switching", txId: "t", gateBlocked: true, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] });
     writer.update(state);
     await writer.flush(); // 绝不抛出
     assert.ok(logs.length >= 1, "失败记一条警告");
@@ -196,7 +195,7 @@ test("R37-G4: dispose 写回 active:false/phase:idle 的释放态", async () => 
   try {
     let now = BASE;
     const writer = new SwitchGuardWriter(dir, { epoch: "e", pid: 7, now: () => now });
-    writer.update(deriveSwitchGuardState({ inFlight: true, txPhase: "recovery", txId: "t", gateBlocked: true, allowedAgentIds: ["s1"], isResuming: true, pendingResumeAgentIds: ["s1"] }));
+    writer.update(deriveSwitchGuardState({ txPhase: "recovery", txId: "t", gateBlocked: true, allowedAgentIds: ["s1"], isResuming: true, pendingResumeAgentIds: ["s1"] }));
     await writer.flush();
     now += 5_000;
     await writer.dispose();
@@ -209,7 +208,7 @@ test("R37-G4: dispose 写回 active:false/phase:idle 的释放态", async () => 
     });
     // dispose 后的更新被忽略（不再写盘）。
     const before = await readFile(join(dir, "switch-guard.json"), "utf8");
-    writer.update(deriveSwitchGuardState({ inFlight: true, txPhase: "draining", txId: "t2", gateBlocked: true, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] }));
+    writer.update(deriveSwitchGuardState({ txPhase: "draining", txId: "t2", gateBlocked: true, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] }));
     await writer.flush();
     assert.equal(await readFile(join(dir, "switch-guard.json"), "utf8"), before);
   } finally {
@@ -222,7 +221,6 @@ test("R37-G4: dispose 写回 active:false/phase:idle 的释放态", async () => 
 test("R37-S1: deriveSwitchGuardState 相位判定——真实切号/关闸/恢复/待续跑才约束，wait 全耗尽与未确认通知不卡死", () => {
   const derive = (patch: Partial<Parameters<typeof deriveSwitchGuardState>[0]> = {}) =>
     deriveSwitchGuardState({
-      inFlight: false, txPhase: null, txId: null, gateBlocked: false,
       allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [], ...patch,
     });
   // wait 全耗尽：无事务、闸门开、无在跑续跑 → active false（绝不卡死目标模式）。
@@ -246,8 +244,9 @@ test("R37-S1: deriveSwitchGuardState 相位判定——真实切号/关闸/恢�
   const resuming = derive({ txPhase: "ready", isResuming: true });
   assert.equal(resuming.active, true);
   assert.equal(resuming.phase, "resuming");
-  // job 在飞（事务已 ready 的收尾瞬间）→ active。
-  assert.equal(derive({ txPhase: "ready", inFlight: true }).active, true);
+  // 229-3：job/inFlight 不再参与忙碌判定；ready 无续跑轮必须 inactive/idle（S1）。
+  assert.equal(derive({ txPhase: "ready" }).active, false);
+  assert.equal(derive({ txPhase: "ready" }).phase, "idle");
   // 已确认待续跑（闸门开、无事务）→ active false 但 pendingResumeAgentIds 透传（条件 3 约束该会话）。
   const pending = derive({ pendingResumeAgentIds: ["s2", "s1", "s2"] });
   assert.equal(pending.active, false);
@@ -351,16 +350,30 @@ function makeSwitchHarness(dir: string): SwitchHarness {
     { id: "acct-a", email: "acct-a@example.test" },
     { id: "acct-b", email: "acct-b@example.test" },
   ];
-  h.createEngine = (hooks = {}) => new SwitchEngine({
+  h.createEngine = (hooks = {}) => {
+    let engine!: SwitchEngine;
+    const publisher = new SwitchPublisher({
+      readCommitted: () => h.state.current.transaction,
+      applyGate: (gate) => { h.gateBlocked = gate.blocked; h.allowedIds = gate.blocked ? [...gate.allowAgentIds] : []; },
+      writer: { update() {}, recordSuccessfulSwitch() {} },
+      readDisplay: () => ({
+        resuming: engine?.isResuming ?? false,
+        pendingResumeAgentIds: engine?.pendingResumeAgentIds ?? [],
+        quotaWaiting: false,
+        suppressIdlePendingResumes: false,
+      }),
+      resolveAccountIdByEmail: (email) => accounts.find((a) => a.email.toLowerCase() === email?.toLowerCase())?.id,
+      now: () => now,
+    });
+    engine = new SwitchEngine({
     state: h.state,
     now: () => now,
-    sleep: async (ms) => { now += ms; },
+    sleep: async (ms) => { now += ms; await new Promise<void>((resolve) => setImmediate(resolve)); },
     readCurrentEmail: async () => currentEmail,
     writeAccountCredential: async (accountId) => { currentEmail = accounts.find((a) => a.id === accountId)!.email; },
     listAgyPids: async () => [...h.bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null),
     isManagedLaunch: async () => true,
     bridges: () => [...h.bridges.values()],
-    setGate: (blocked, options) => { h.gateBlocked = blocked; h.allowedIds = blocked ? [...(options?.allowAgentIds ?? [])] : []; },
     closeBridges: async () => { hooks.onClose?.(); const ids = [...h.bridges.keys()]; h.bridges.clear(); return ids; },
     listSessions: async () => [...h.agents.values()].map((a): ManagedSessionSummary => ({ id: a.id, title: a.id, status: a.status, archived: false, modelId: a.model ?? undefined, waitingOn: null, backgroundWorkCount: null, attentionReason: null })),
     fetchAgent: async (id) => h.agents.get(id) ?? null,
@@ -385,7 +398,11 @@ function makeSwitchHarness(dir: string): SwitchHarness {
     getCachedQuota: (id) => quotas.get(id),
     isTargetFreshForSwitch: async () => true,
     electFallbackTarget: async () => null,
-  });
+    onChanged: () => { publisher.republish(); },
+    onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
+    });
+    return engine;
+  };
   return h;
 }
 
@@ -400,7 +417,8 @@ test("R37-S3: 全切号相位采样驱动守卫状态——draining/switching/re
     const sample = (label: string) => {
       const tx = engine.transaction;
       const s = deriveSwitchGuardState({
-        inFlight: engine.inFlight, txPhase: tx?.phase, txId: tx?.id ?? null,
+        txPhase: tx?.phase,
+        txId: tx?.id ?? null,
         gateBlocked: h.gateBlocked, allowedAgentIds: h.allowedIds,
         isResuming: engine.isResuming, pendingResumeAgentIds: engine.pendingResumeAgentIds,
       });
@@ -454,7 +472,6 @@ test("R37-S3b: recovery 相位守卫放行已核验健康会话（allowedAgentId
     assert.equal(tx?.phase, "recovery");
     assert.equal(tx?.outcomes["s1"]?.verified, true);
     const s = deriveSwitchGuardState({
-      inFlight: engine.inFlight, txPhase: tx?.phase, txId: tx?.id ?? null,
       gateBlocked: h.gateBlocked, allowedAgentIds: h.allowedIds,
       isResuming: engine.isResuming, pendingResumeAgentIds: engine.pendingResumeAgentIds,
     });
@@ -662,7 +679,7 @@ test("R37-B3d: 防误伤——originalMessageId undefined 时人工消息与五�
 // ---- 派单 109-B（F4）：全耗尽 wait 诚实展示 quotaWaiting（写侧契约） ----
 
 test("R37-S4: deriveSwitchGuardState quotaWaiting——仅全耗尽 wait + confirmed 待续跑为 true，真实切号/关闸/续跑自动 false", () => {
-  const base = { inFlight: false, txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
+  const base = { txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
   const waiting = deriveSwitchGuardState({ ...base, quotaWaiting: true });
   assert.equal(waiting.quotaWaiting, true);
   assert.equal(waiting.active, false);
@@ -671,7 +688,7 @@ test("R37-S4: deriveSwitchGuardState quotaWaiting——仅全耗尽 wait + confi
   assert.equal(deriveSwitchGuardState({ ...base, txPhase: "draining", quotaWaiting: true }).quotaWaiting, false);
   assert.equal(deriveSwitchGuardState({ ...base, gateBlocked: true, quotaWaiting: true }).quotaWaiting, false);
   assert.equal(deriveSwitchGuardState({ ...base, isResuming: true, quotaWaiting: true }).quotaWaiting, false);
-  assert.equal(deriveSwitchGuardState({ ...base, inFlight: true, quotaWaiting: true }).quotaWaiting, false);
+  assert.equal(deriveSwitchGuardState({ ...base, quotaWaiting: true }).quotaWaiting, true, "inFlight 已删除，不再影响 quotaWaiting");
   assert.equal(deriveSwitchGuardState({ ...base, pendingResumeAgentIds: [], quotaWaiting: true }).quotaWaiting, false);
   assert.equal(deriveSwitchGuardState({ ...base }).quotaWaiting, false);
   assert.equal(deriveSwitchGuardState({ ...base, quotaWaiting: false }).quotaWaiting, false);
@@ -681,7 +698,7 @@ test("R37-G5: quotaWaiting 纳入写入去重签名、dispose 写 false，文件
   const dir = await mkdtemp(join(tmpdir(), "r37-g5-"));
   try {
     const writer = new SwitchGuardWriter(dir, { now: () => BASE, epoch: "epoch-g5", pid: 4242 });
-    const input = { inFlight: false, txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
+    const input = { txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
     writer.update(deriveSwitchGuardState({ ...input, quotaWaiting: true }));
     await writer.flush();
     const path = join(dir, "switch-guard.json");
@@ -718,7 +735,6 @@ test("AG-01-W1: 非活动态（!active && !gateBlocked && !quotaWaiting）相同
       renameFn: async (from, to) => { renames += 1; const { rename } = await import("node:fs/promises"); await rename(from, to); },
     });
     const inactiveWithPending = deriveSwitchGuardState({
-      inFlight: false, txPhase: null, txId: null, gateBlocked: false,
       allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"], quotaWaiting: false,
     });
     writer.update(inactiveWithPending);
@@ -738,7 +754,6 @@ test("AG-01-W1: 非活动态（!active && !gateBlocked && !quotaWaiting）相同
     assert.equal(unchanged.updatedAt, BASE);
     // 进入 quotaWaiting 活动态 → 立即落盘，且超 30s 后允许心跳刷新。
     const quotaWait = deriveSwitchGuardState({
-      inFlight: false, txPhase: null, txId: null, gateBlocked: false,
       allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"], quotaWaiting: true,
     });
     writer.update(quotaWait);
@@ -755,24 +770,15 @@ test("AG-01-W1: 非活动态（!active && !gateBlocked && !quotaWaiting）相同
 });
 
 test("AG-01-S5: suppressIdlePendingResumes 在非活动态清空 pendingResumeAgentIds 与 quotaWaiting，真实活动态仍透传", () => {
-  const base = { inFlight: false, txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
+  const base = { txPhase: null, txId: null, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: ["a"] };
   const suppressed = deriveSwitchGuardState({ ...base, quotaWaiting: true, suppressIdlePendingResumes: true });
   assert.deepEqual(suppressed.pendingResumeAgentIds, [], "非活动态抑制后不输出误导性等待名单");
   assert.equal(suppressed.quotaWaiting, false);
   // 真实切号/关闸/续跑进行中即使传 suppressIdlePendingResumes 也仍透传。
-  for (const activePatch of [{ inFlight: true }, { txPhase: "switching" }, { gateBlocked: true }, { isResuming: true }]) {
+  for (const activePatch of [{ txPhase: "switching" }, { gateBlocked: true }, { isResuming: true }]) {
     const active = deriveSwitchGuardState({ ...base, ...activePatch, suppressIdlePendingResumes: true });
     assert.deepEqual(active.pendingResumeAgentIds, ["a"], `真实活动态 ${JSON.stringify(activePatch)} 仍透传名单`);
   }
 });
 
-test("AG-01-W2 wiring: refreshSwitchGuard 对 autoSwitchEnabled=false、current-state-unverified、退避期三条路径均传 suppressIdlePendingResumes", async () => {
-  const src = await readFile(fileURLToPath(new URL("../index.server.ts", import.meta.url)), "utf8");
-  const start = src.indexOf("const refreshSwitchGuard = () =>");
-  assert.ok(start >= 0);
-  const block = src.slice(start, src.indexOf("const notifier =", start));
-  assert.match(block, /suppressIdlePendingResumes/, "refreshSwitchGuard 必须计算并传入 suppressIdlePendingResumes");
-  assert.match(block, /!stateStore\.current\.autoSwitchEnabled/, "路径 A：关闭自动切号");
-  assert.match(block, /current-state-unverified/, "路径 B：当前账号持续不可验");
-  assert.match(block, /autoSwitchBackoffUntil/, "路径 C：自动切号失败退避期");
-});
+// AG-01-W2 旧源码正则已删除：三条 suppressIdlePendingResumes 输入路径由 fix229-ag-publisher P1/P4 行为断言覆盖。

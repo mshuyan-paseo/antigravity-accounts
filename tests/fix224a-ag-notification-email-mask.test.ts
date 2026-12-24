@@ -112,13 +112,13 @@ test("224-A/AG-01(1) AccountNotifier quota push: short and literal accounts keep
   assert.match(sent[2]!.body, /^"a\*\*\*"@example\.org 的额度已耗尽/);
 });
 
-test("224-A/AG-01(1) AccountNotifier failure push: explicit detail masks short ASCII accounts and the fallback detail masks the settled target; no account local part stays in clear", async () => {
+test("224-A/AG-01(1) AccountNotifier failure push: explicit detail whole-masks free text (229-1/U3) and the fallback detail masks the settled target; no account local part stays in clear", async () => {
   const { notifier, sent } = harness();
   const detail = "候选账号额度在切号前已变化或不可用。 已排除 bob@example.test，改为切换到 alice@example.org。";
   await notifier.notifyAutoSwitchResult({ txId: "tx-224a-fail-short", success: false, priorEmail: "alice@example.com", targetEmail: "bob@example.test", detail });
   const body = sent[0]!.body;
-  assert.match(body, /已排除 b\*\*\*@example\.test，改为切换到 a\*\*\*@example\.org。/);
-  assert.doesNotMatch(body, /bob@|alice@/);
+  assert.equal(body, "候选账号额度在切号前已变化或不可用。 已排除 [邮箱已隐藏]，改为切换到 [邮箱已隐藏]。");
+  assert.doesNotMatch(body, /bob@|alice@|example\.test|example\.org|b\*\*\*|a\*\*\*/);
 
   await notifier.notifyAutoSwitchResult({ txId: "tx-224a-fail-fallback", success: false, priorEmail: null, targetEmail: "alice@example.org" });
   assert.match(sent[1]!.body, /切换到 a\*\*\*@example\.org 未完成/);
@@ -130,11 +130,17 @@ test("224-A/AG-01(1) AccountNotifier failure push: explicit detail masks short A
   assert.match(sent[2]!.body, /^切换到 "ali\*\*\*ps"@example\.com 未完成/);
 });
 
-test("224-A/AG-01(1) maskEmails keeps existing long-local partial masking while short ASCII locals now use first char + ***", () => {
-  assert.equal(maskEmails("a@b.cc"), "a***@b.cc");
-  assert.equal(maskEmails("alice@example.com"), "a***@example.com");
-  assert.equal(maskEmails("first.last+tag@sub.example.co.uk"), "fir***ag@sub.example.co.uk");
-  assert.equal(maskEmails("见 alice@example.com 与 bob@example.org。"), "见 a***@example.com 与 b***@example.org。");
+test("224-A/AG-01(1) maskEmails free text whole-masks every address (229-1/U3) while structured maskEmail stays partial", () => {
+  assert.equal(maskEmails("a@b.cc"), "[邮箱已隐藏]");
+  assert.equal(maskEmails("alice@example.com"), "[邮箱已隐藏]");
+  assert.equal(maskEmails("first.last+tag@sub.example.co.uk"), "[邮箱已隐藏]");
+  assert.equal(maskEmails("见 alice@example.com 与 bob@example.org。"), "见 [邮箱已隐藏] 与 [邮箱已隐藏]。");
+  for (const fragment of ["a***", "fir***", "alice", "bob", "example.com", "example.org", "b.cc"]) {
+    assert.ok(!maskEmails("见 alice@example.com 与 bob@example.org。 first.last+tag@sub.example.co.uk a@b.cc").includes(fragment));
+  }
+  assert.equal(maskEmail("alice@example.com"), "a***@example.com", "结构化账号字段仍部分打码");
+  assert.equal(maskEmail("first.last+tag@sub.example.co.uk"), "fir***ag@sub.example.co.uk");
   // Paths/credentials handled by the shared master before the local partial pass stay redacted as before.
-  assert.ok(!maskEmails("token=not-for-view /home/alice/private.txt alice@example.com").includes("not-for-view"));
+  const mixed = maskEmails("token=not-for-view /home/alice/private.txt alice@example.com");
+  assert.ok(!mixed.includes("not-for-view") && !mixed.includes("/home/alice") && !mixed.includes("alice@example.com"), mixed);
 });

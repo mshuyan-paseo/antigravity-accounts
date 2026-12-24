@@ -230,7 +230,9 @@ test("readErrorLogTail: long lines are capped", async () => {
     await writeFile(join(dir, "logs", "error.log"), "long diagnostic detail ".repeat(300) + "\n");
     const tail = await readErrorLogTail(dir);
     assert.equal(tail.lines.length, 1);
-    assert.equal(tail.lines[0]!.length, ERROR_LOG_LINE_MAX_CHARS + 1); // + the ellipsis
+    // 229-1：截断迁入母版 maxLength，省略号计入上限（安全回退可更短，但绝不超过）。
+    assert.ok(tail.lines[0]!.length <= ERROR_LOG_LINE_MAX_CHARS);
+    assert.equal(tail.lines[0]!.length, ERROR_LOG_LINE_MAX_CHARS);
     assert.ok(tail.lines[0]!.endsWith("…"));
   } finally {
     await rm(dir, { recursive: true, force: true });

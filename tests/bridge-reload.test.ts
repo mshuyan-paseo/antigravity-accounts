@@ -28,6 +28,8 @@ test("agy-bridge survives RuntimeBroker restart (plugin reload), gates prompts, 
     onQuotaStop: (ev) => quotaStops.push(ev),
   });
   await broker1.start();
+  // 229-3：RuntimeBroker 构造即 fail-closed；生产由 SwitchPublisher 开闸，测试夹具显式模拟开闸。
+  broker1.setGate(false);
 
   const bridgeScript = await ensureStableBridgeFile(dir);
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
@@ -255,6 +257,7 @@ test("agy-bridge detects nested structured quota errors in error.data and error.
     onQuotaStop: (ev) => quotaStops.push(ev),
   });
   await broker.start();
+  broker.setGate(false);
 
   const bridgeScript = await ensureStableBridgeFile(dir);
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
@@ -349,6 +352,7 @@ test("agy-bridge tolerates notice wording/duration variants and Google generic e
   const quotaStops: BridgeQuotaStop[] = [];
   const broker = new RuntimeBroker(dir, { onQuotaStop: (ev) => quotaStops.push(ev) });
   await broker.start();
+  broker.setGate(false);
 
   const bridgeScript = await ensureStableBridgeFile(dir);
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {

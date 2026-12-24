@@ -12,9 +12,10 @@ import type { BridgeSnapshot } from "../server/runtime-broker.ts";
 import { StateStore } from "../server/state.ts";
 import { SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
 import { SwitchGuardWriter, deriveSwitchGuardState, type SwitchGuardFile } from "../server/switch-guard.ts";
+import { SwitchPublisher } from "../server/switch-publisher.ts";
 
 const BASE = Date.UTC(2026, 11, 23, 6, 0, 0);
-const DIRTY_STATE = deriveSwitchGuardState({ inFlight: true, txPhase: "reloading", txId: "busy-tx", gateBlocked: true, allowedAgentIds: ["s1"], isResuming: false, pendingResumeAgentIds: ["s1"] });
+const DIRTY_STATE = deriveSwitchGuardState({ txPhase: "reloading", txId: "busy-tx", gateBlocked: true, allowedAgentIds: ["s1"], isResuming: false, pendingResumeAgentIds: ["s1"] });
 
 interface HarnessOptions {
   failWrite?: boolean;
@@ -60,7 +61,6 @@ function makeHarness(dir: string, opts: HarnessOptions = {}) {
     listAgyPids: async () => [...bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null),
     isManagedLaunch: async () => true,
     bridges: () => [...bridges.values()],
-    setGate: (blocked, options) => { gate.blocked = blocked; gate.allowed = blocked ? [...(options?.allowAgentIds ?? [])] : []; },
     closeBridges: async () => { const ids = [...bridges.keys()]; bridges.clear(); return ids; },
     listSessions: async () => [...agents.values()].map((a): ManagedSessionSummary => ({ id: a.id, title: a.id, status: a.status, archived: false, modelId: a.model ?? undefined, waitingOn: null, backgroundWorkCount: null, attentionReason: null })),
     fetchAgent: async (id) => agents.get(id) ?? null,
@@ -86,6 +86,29 @@ function makeHarness(dir: string, opts: HarnessOptions = {}) {
     ...extra,
   });
   return { state, gate, agents, bridges, sent, deps, getEmail: () => currentEmail };
+}
+
+function wireEngine(dir: string, h: ReturnType<typeof makeHarness>, writer: SwitchGuardWriter, facts: { id: string; at: number }[]) {
+  let engine!: SwitchEngine;
+  const publisher = new SwitchPublisher({
+    readCommitted: () => h.state.current.transaction,
+    applyGate: (nextGate) => { h.gate.blocked = nextGate.blocked; h.gate.allowed = nextGate.blocked ? [...nextGate.allowAgentIds] : []; },
+    writer: {
+      update: (state) => { writer.update(state); },
+      recordSuccessfulSwitch: (id, at) => {
+        if (!facts.some((fact) => fact.id === id)) facts.push({ id, at: at ?? BASE });
+        writer.recordSuccessfulSwitch(id, at);
+      },
+    },
+    readDisplay: () => ({ resuming: engine?.isResuming ?? false, pendingResumeAgentIds: engine?.pendingResumeAgentIds ?? [], quotaWaiting: false, suppressIdlePendingResumes: false }),
+    resolveAccountIdByEmail: (email) => h.deps().getAccountByEmail(email ?? null)?.id,
+    now: () => BASE,
+  });
+  engine = new SwitchEngine(h.deps({
+    onChanged: () => { publisher.republish(); },
+    onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
+  }));
+  return engine;
 }
 
 async function readGuard(dir: string): Promise<SwitchGuardFile> {
@@ -121,7 +144,7 @@ test("145-A/W1: writer 持久保存 lastSwitch，原字段与 version:1 不变�
     assert.deepEqual((await readGuard(dir)).lastSwitch, { id: "tx-145-success", at: BASE + 1234 });
     // 后续普通更新（即使节流窗口内）也带持久字段。
     now += 100;
-    writer.update(deriveSwitchGuardState({ inFlight: false, txPhase: "ready", txId: "tx-145-success", gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] }));
+    writer.update(deriveSwitchGuardState({ txPhase: "ready", txId: "tx-145-success", gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] }));
     await writer.flush();
     assert.deepEqual((await readGuard(dir)).lastSwitch, { id: "tx-145-success", at: BASE + 1234 });
     assert.equal((await readGuard(dir)).active, false);
@@ -161,13 +184,7 @@ async function runSuccessCase(auto: boolean): Promise<void> {
       const h = makeHarness(dir);
       const writer = new SwitchGuardWriter(dir, { epoch: "ep", pid: 9, now: () => BASE });
       const facts: { id: string; at: number }[] = [];
-      const engine = new SwitchEngine(h.deps({
-        onChanged: () => {
-          const tx = engine.transaction;
-          writer.update(deriveSwitchGuardState({ inFlight: engine.inFlight, txPhase: tx?.phase, txId: tx?.id ?? null, gateBlocked: h.gate.blocked, allowedAgentIds: h.gate.allowed, isResuming: engine.isResuming, pendingResumeAgentIds: engine.pendingResumeAgentIds }));
-        },
-        onSwitchSucceeded: (fact) => { facts.push(fact); writer.recordSuccessfulSwitch(fact.id, fact.at); },
-      }));
+      const engine = wireEngine(dir, h, writer, facts);
       await engine.initialize();
       await engine.startSwitch({ id: `tx-${auto ? "auto" : "manual"}-145`, accountId: "acct-b", targetEmail: "acct-b@example.test", auto });
       const tx = await engine.waitSettled();
@@ -200,13 +217,7 @@ test("145-A/N1: 凭据写入失败不更新；重新登录/切到同一账号的
       const h = makeHarness(dir, { failWrite: mode === "write-fail" });
       const writer = new SwitchGuardWriter(dir, { epoch: "ep", pid: 9, now: () => BASE });
       const facts: { id: string; at: number }[] = [];
-      const engine = new SwitchEngine(h.deps({
-        onChanged: () => {
-          const tx = engine.transaction;
-          writer.update(deriveSwitchGuardState({ inFlight: engine.inFlight, txPhase: tx?.phase, txId: tx?.id ?? null, gateBlocked: h.gate.blocked, allowedAgentIds: h.gate.allowed, isResuming: engine.isResuming, pendingResumeAgentIds: engine.pendingResumeAgentIds }));
-        },
-        onSwitchSucceeded: (fact) => { facts.push(fact); writer.recordSuccessfulSwitch(fact.id, fact.at); },
-      }));
+      const engine = wireEngine(dir, h, writer, facts);
       await engine.initialize();
       const targetEmail = mode === "write-fail" ? "acct-b@example.test" : mode === "same-account-case" ? "ACCT-A@EXAMPLE.TEST" : "acct-a@example.test";
       await engine.startSwitch({ id: `tx-${mode}`, accountId: mode === "write-fail" ? "acct-b" : "acct-a", targetEmail, auto: false });
@@ -231,13 +242,7 @@ test("145-A/N2: 凭据已写但会话核验未完成进入 recovery（恢复关�
     const h = makeHarness(dir, { reloadFailIds: new Set(["s2"]) });
     const writer = new SwitchGuardWriter(dir, { epoch: "ep", pid: 9, now: () => BASE });
     const facts: { id: string; at: number }[] = [];
-    const engine = new SwitchEngine(h.deps({
-      onChanged: () => {
-        const tx = engine.transaction;
-        writer.update(deriveSwitchGuardState({ inFlight: engine.inFlight, txPhase: tx?.phase, txId: tx?.id ?? null, gateBlocked: h.gate.blocked, allowedAgentIds: h.gate.allowed, isResuming: engine.isResuming, pendingResumeAgentIds: engine.pendingResumeAgentIds }));
-      },
-      onSwitchSucceeded: (fact) => { facts.push(fact); writer.recordSuccessfulSwitch(fact.id, fact.at); },
-    }));
+    const engine = wireEngine(dir, h, writer, facts);
     await engine.initialize();
     await engine.startSwitch({ id: "tx-recovery-gated", accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
     const tx = await engine.waitSettled();
@@ -256,9 +261,4 @@ test("145-A/N2: 凭据已写但会话核验未完成进入 recovery（恢复关�
   }
 });
 
-test("145-A/W2 wiring: index 生产接线把成功事实写入同一 SwitchGuardWriter；writer 保留字段并拒绝非成功来源", async () => {
-  const src = await readFile(fileURLToPath(new URL("../index.server.ts", import.meta.url)), "utf8");
-  assert.match(src, /onSwitchSucceeded:\s*\(fact\)\s*=>\s*\{\s*switchGuard\.recordSuccessfulSwitch\(fact\.id,\s*fact\.at\);/);
-  const writerSrc = await readFile(fileURLToPath(new URL("../server/switch-guard.ts", import.meta.url)), "utf8");
-  assert.ok(!/lastSwitch\s*[:=][^\n]*email/i.test(writerSrc), "lastSwitch 结构不含账号信息字段");
-});
+// 145-A/W2 旧源码接线正则已删除：生产接线由 229-3 fix229-ag-publisher（C3/P1）与 E1/N1/N2 行为断言 + W1 守卫契约覆盖。

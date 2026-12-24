@@ -25,7 +25,8 @@ import { createQuotaReadLogger } from "./server/quota-read-log.ts";
 import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, type ElectionSampleSummary, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry, type SwitchTransaction } from "./server/state.ts";
-import { deriveSwitchGuardState, SwitchGuardWriter } from "./server/switch-guard.ts";
+import { SwitchGuardWriter } from "./server/switch-guard.ts";
+import { SwitchPublisher } from "./server/switch-publisher.ts";
 import { autoContinueLogChannel, electionLogChannel, hostHealthLogChannel, openRetryLogChannel, type PluginLogChannel } from "./server/telemetry-channel.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
 import { createAntigravityUsageSource, GENTLE_RECHECK_TIMEOUT_MS } from "./server/usage-source.ts";
@@ -89,7 +90,7 @@ export function createBoundedFreshQuotaFetcher(
 
 /** AG-07：单一分级出口——info 走 stdout，warn/error 才走 stderr。行格式由调用方原样提供。 */
 function emitPluginLog(channel: PluginLogChannel, line: string): void {
-  if (channel === "error") console.error(sanitizeLogText(line).slice(0, 300));
+    if (channel === "error") console.error(sanitizeLogText(line, { maxLength: 300, truncationMarker: "" }));
   else if (channel === "warn") console.warn(line);
   else console.info(line);
 }
@@ -137,7 +138,7 @@ export async function runBoundedActivePoll(
 function logAsyncFailure(where: string, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
   // AG-R1（派单 140-A）：漏斗升级 sanitizeLogText（邮箱+主目录+凭据+公网 IP），先脱敏后限长。
-  console.warn("[antigravity-accounts] " + where + ": " + sanitizeLogText(message).slice(0, 300));
+      console.warn("[antigravity-accounts] " + where + ": " + sanitizeLogText(message, { maxLength: 300, truncationMarker: "" }));
 }
 
 /**
@@ -188,7 +189,7 @@ export async function attemptAccountProviderStart(
     state.attempts += 1;
     state.nextRetryAt = now + launchInitRetryDelayMs(state.attempts);
     const message = error instanceof Error ? error.message : String(error);
-    warn(sanitizeLogText(message).slice(0, 300));
+    warn(sanitizeLogText(message, { maxLength: 300, truncationMarker: "" }));
   }
 }
 
@@ -214,7 +215,7 @@ export function createTickReadEmailReader(readEmail: (options: { force?: boolean
       if (err instanceof WinCredError && err.fromFailureCache) return currentEmail;
       consecutiveFailures += 1;
       if (consecutiveFailures === 1 || consecutiveFailures % 10 === 0) {
-        console.error("[antigravity-accounts] tick readEmail failed:", sanitizeLogText(err instanceof Error ? err.message : String(err)).slice(0, 300), "(consecutive failures: " + consecutiveFailures + ")");
+      console.error("[antigravity-accounts] tick readEmail failed:", sanitizeLogText(err instanceof Error ? err.message : String(err), { maxLength: 300, truncationMarker: "" }), "(consecutive failures: " + consecutiveFailures + ")");
       }
       return currentEmail;
     }
@@ -847,14 +848,6 @@ export default function contribute(server: PluginServerContext) {
     isManagedLaunch: async () => launchManaged(),
     bridges: () => broker.snapshot(),
     getRuntimeAuthEvidence: (agentId, notBefore) => broker.authEvidence(agentId, notBefore),
-    setGate: (blocked, options) => {
-      broker.setGate(blocked, options);
-      // R37: every gate transition (including allowAgentIds changes) refreshes the guard file.
-      refreshSwitchGuard();
-    },
-    // AG-Z2-01: expose the live gate so startSwitch can restore the exact pre-call state if
-    // its first ledger write rejects (the rollback goes through setGate and refreshes the guard).
-    getGate: () => ({ blocked: broker.isBlocked(), allowAgentIds: broker.allowedAgentIds() }),
     closeBridges: (timeoutMs) => broker.closeAll(timeoutMs),
     listSessions: (api) => paseoClient.listAntigravitySessions(api),
     fetchAgent: (id) => paseoClient.fetchAgent(id),
@@ -996,13 +989,10 @@ export default function contribute(server: PluginServerContext) {
     },
     onChanged: () => {
       notifySubscribers();
-      // R37: every ledger/transaction mutation refreshes the cross-plugin switch guard file.
-      refreshSwitchGuard();
+      // 229-3：唯一发布者从已提交账本投影闸门/守卫/lastSwitch。
+      publisher.republish();
     },
-    // 派单 145-A（§4.5 第 9 条）：唯一成功切号事实写入同一守卫 writer，由 update/dispose 原样持久化。
-    onSwitchSucceeded: (fact) => {
-      switchGuard.recordSuccessfulSwitch(fact.id, fact.at);
-    },
+    onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
   });
 
   // R37 (dispatch 107-C): cross-plugin switch guard file. session-workbench's goal engine reads
@@ -1010,26 +1000,28 @@ export default function contribute(server: PluginServerContext) {
   // after settlement. Only coordination state is written (never emails/tokens); atomic serialized
   // writes with heartbeat throttling; dispose writes the idle release state on reload/stop.
   const switchGuard = new SwitchGuardWriter(dataDir, { epoch });
-  const refreshSwitchGuard = () => {
-    if (disposed) return;
-    const tx = engine.transaction;
-    // AG-01：关闭自动切号、当前账号持续不可验或处于自动切号退避期时，非活动态不输出误导性等待名单。
-    const suppressIdlePendingResumes =
-      !stateStore.current.autoSwitchEnabled ||
-      lastDecision?.reasonCode === "current-state-unverified" ||
-      Date.now() < autoSwitchBackoffUntil;
-    switchGuard.update(deriveSwitchGuardState({
-      inFlight: engine.inFlight,
-      txPhase: tx?.phase,
-      txId: tx?.id ?? null,
-      gateBlocked: broker.isBlocked(),
-      allowedAgentIds: broker.allowedAgentIds(),
-      isResuming: engine.isResuming,
+  // 229-3：唯一发布者。只读已提交账本 + 明确显示输入；闸门仅在完整命令变化时应用，writer.update 永远执行。
+  const publisher = new SwitchPublisher({
+    readCommitted: () => stateStore.isAvailable ? stateStore.current.transaction : null,
+    applyGate: (gate) => { broker.setGate(gate.blocked, { allowAgentIds: gate.allowAgentIds }); },
+    writer: switchGuard,
+    readDisplay: () => ({
+      resuming: engine.isResuming,
       pendingResumeAgentIds: engine.pendingResumeAgentIds,
       // 派单 109-B（F4）：全账号耗尽进入选举 wait 时诚实标记，读侧展示等待额度恢复。
       quotaWaiting: lastDecision?.action === "wait" && lastDecision?.pressure === "exhausted",
-      suppressIdlePendingResumes,
-    }));
+      // AG-01：关闭自动切号、当前账号持续不可验或处于自动切号退避期时，非活动态不输出误导性等待名单。
+      suppressIdlePendingResumes:
+        !stateStore.current.autoSwitchEnabled ||
+        lastDecision?.reasonCode === "current-state-unverified" ||
+        Date.now() < autoSwitchBackoffUntil,
+    }),
+    resolveAccountIdByEmail: (email) => quotaStore.findAccountByEmail(email)?.id,
+    now: () => Date.now(),
+  });
+  const refreshSwitchGuard = () => {
+    if (disposed) return;
+    publisher.republish();
   };
 
   const notifier = new AccountNotifier({
@@ -1065,7 +1057,7 @@ export default function contribute(server: PluginServerContext) {
         console.warn("[antigravity-accounts] quota-suspect turn failure unmatched " + JSON.stringify({
           code: outcome.error.code?.slice(0, 64),
           // AG-R1：先脱敏（含主目录）后限长，修复原 slice 先于掩码的顺序缺陷。
-          message: sanitizeLogText(outcome.error.message).slice(0, 200),
+        message: sanitizeLogText(outcome.error.message, { maxLength: 200, truncationMarker: "" }),
         }));
       }
       // R34（派单 106-C）：桥接转译的软额度通知（-32042）优先登记为 quota-notice，交由
@@ -1187,7 +1179,7 @@ export default function contribute(server: PluginServerContext) {
           legacyOverrideActive = true;
           wrapEnabled = false;
           launchReconcileCache = null; // pending cleanup must keep its tick retry
-        if (cleanup.error) console.warn("[antigravity-accounts] legacy launch cleanup pending: " + sanitizeLogText(cleanup.error).slice(0, 300));
+        if (cleanup.error) console.warn("[antigravity-accounts] legacy launch cleanup pending: " + sanitizeLogText(cleanup.error, { maxLength: 300, truncationMarker: "" }));
           return;
         }
         legacyOverrideActive = false;
@@ -1262,11 +1254,11 @@ export default function contribute(server: PluginServerContext) {
   async function runAccountInit(): Promise<void> {
     activeEmail = await wincred.readEmail({ force: true }).catch((err) => {
       // C2: error text goes through the repo redaction funnel (maskEmails + 300-char cap).
-      console.error("[antigravity-accounts] startup readEmail failed:", sanitizeLogText(err instanceof Error ? err.message : String(err)).slice(0, 300));
+      console.error("[antigravity-accounts] startup readEmail failed:", sanitizeLogText(err instanceof Error ? err.message : String(err), { maxLength: 300, truncationMarker: "" }));
       return null;
     });
     await quotaStore.syncAccounts().catch((err) => {
-      console.error("[antigravity-accounts] startup syncAccounts failed:", sanitizeLogText(err instanceof Error ? err.message : String(err)).slice(0, 300));
+      console.error("[antigravity-accounts] startup syncAccounts failed:", sanitizeLogText(err instanceof Error ? err.message : String(err), { maxLength: 300, truncationMarker: "" }));
     });
     lastSyncedAccountsAt = Date.now();
     sessionsCache = await paseoClient.listAntigravitySessions().catch(() => []);
@@ -1278,7 +1270,7 @@ export default function contribute(server: PluginServerContext) {
     } catch (error) {
       // 派单 144-A AG02：hostProblem 会进入 accounts.snapshot/control 成功返回与状态推送直至 UI，
       // 必须先经显示级共享漏斗再限长（保留失败原因，隐藏路径/凭据/邮箱/公网 IP）。
-      hostProblem = sanitizeDisplayText(error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。").slice(0, 300);
+      hostProblem = sanitizeDisplayText(error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。", { maxLength: 300, truncationMarker: "" });
     } finally {
       resolveLaunchReady();
     }
@@ -1301,7 +1293,7 @@ export default function contribute(server: PluginServerContext) {
       nextInitRetryAt = 0;
       await runAccountInit();
     } catch (error) {
-      hostProblem = sanitizeDisplayText(error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。").slice(0, 300);
+      hostProblem = sanitizeDisplayText(error instanceof Error ? error.message : "无法初始化本机 AGY 会话保护。", { maxLength: 300, truncationMarker: "" });
       initRetryAttempts += 1;
       nextInitRetryAt = Date.now() + launchInitRetryDelayMs(initRetryAttempts);
       logAsyncFailure("launch init retry failed", error);
@@ -1983,6 +1975,8 @@ export default function contribute(server: PluginServerContext) {
       targetEmail: hideTxReceipt ? null : tx?.targetEmail ?? null,
       phase,
       message,
+      ...(engine.persistenceNotice ? { persistenceNotice: engine.persistenceNotice } : {}),
+      ...(engine.ledgerWarning ? { ledgerWarning: engine.ledgerWarning } : {}),
       accounts: quotaStore.toUiAccounts(),
       runtimeManaged,
       activeQuotaGroups,

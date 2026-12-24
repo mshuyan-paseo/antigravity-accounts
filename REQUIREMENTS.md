@@ -1,7 +1,7 @@
-# Antigravity 账号中心 — 原始需求档案
+﻿# Antigravity 账号中心 — 原始需求档案
 
 - 插件 ID：`antigravity-accounts`
-- 最后更新：`2026-12-24`（派单 228-A 阶段二，两仓基线 dev `709f0c1` / v0.8.3：阶段一 AG-1 `SwitchGuardWriter` 单调入队 ticket 修复已随本阶段提交推送 `origin dev`，不改版本号/不发版/不装插件。阶段二：仅按 `--repos agent-evolver,antigravity-accounts` 精准同步 228-M 共享母版 `shared/private-text-redaction.ts`（SHA-256 `13a1fb26…`，103810B）与 `tests/fixtures/path-redaction-vectors.json`（`a494b1f3…`，475→487 条，新增 `d228m-*` 12 条），`server/local-daemon-connection.ts` 与母版同 SHA-256 `c779a7e2…`；`npm run generate:runtime` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`embed-runtime --check` PASS；`createSanitizedSdkLogger` 默认 `pathMode:"all"` 已由新增真实端到端回归证实隐藏 `/etc`、`C:\ProgramData`、`D:\...`、`\\fileserver\...` 等非主目录绝对路径并整块遮蔽合成 PEM（含 12 字 `<32` 末行与未闭合截断态），显式 `pathMode:"home"` 与 `redactAndCapLog` 旧默认保持；`fix218a-ag-email-redaction` 计数/标题由 475 224-M 更新为 487 228-M（逐条见 REQ-25）。阶段一无 PEM/SDK 暂留项遗留。前次 224-A 阶段二，基线 dev `5eaac9c` / v0.8.3：经 `sync-gates --apply --repos agent-evolver,antigravity-accounts` 精准同步 224-M 母版（475 条向量）并 `npm run generate:runtime` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`（`embed-runtime --check` PASS）。AG-01 阶段二删除本地 `EMAIL_IN_TEXT`，`maskEmails` 唯一委托 `redactPrivateText(..., { redactEmails:true, emailPlaceholder:(address)=>maskEmail(address) })`，自由文本短/长/引号/转义/atext/EAI/IPv4/IPv6 字面量/混写 IDN/版本前缀域名均按回调部分打码，超长本地部 `aaa***aa@…` 与多标签总长 ≥32 域名完整保留，单标签连续 ≥32 字符按 224-M 安全契约由后续长密钥启发式输出 `[REDACTED]`（母版不改）。AG-02 同类根因收口：`#abortByUserCancel`/`#abortSoftSwitch` 统一经 `#settleCanceled` 先落盘 canceled 并复核成功/未销毁/仍为当前 canceled 事务，再 `#setGate(false)` 与续跑，补两条真实 broker 写失败回归。证据 `artifacts/self-check-204/fix-224a/stage2/`；仅提交推送 `origin dev`，版本保持 `0.8.3`。前次 224-A 阶段一：AG-02 `#settleSwitchSuccess` 改为“确认当前事务 → 持久化 ready 成功 → 再次确认账本仍是刚保存的 ready 事务 → 放开闸门 → 写成功事实 → 续跑”，保存抛错/返回 false 时闸门与已核验白名单保持原关闭态；READY-1 源码约束按新契约更新，新增真实 `RuntimeBroker`+`SwitchGuardWriter` 手动跳过与自动恢复 ENOSPC 两条写盘失败回归及既有 FAIL-1/STALE-1 闭闸断言。AG-01 仅阶段一第 1 点：`server/notifications.ts` `maskEmail` 对任意长度本地部打码（≤5 只留首字符+`***`，更长保持首 3+`***`+尾 2），引号/转义/atext/EAI 特殊本地部不再原样输出、域字面量不输出 IP、普通域名保留；结构化账号字段与自由文本分开避免部分掩码二次打码；自由文本改用共享母版唯一扫描器回调（删除本地 `EMAIL_IN_TEXT`）按派单留待母版定稿后的阶段二。仅改工作树不提交/不推送；前次 220-A 阶段二：经 `sync-gates --apply --repos antigravity-accounts` 同步 220-M 共享脱敏母版（SHA-256 `f165b1e5…`，444 条向量），`embed-runtime.mjs` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 且 `--check` 通过；既有脱敏测试补 220-M 回归覆盖服务器三出口、生成 runtime 与真实 bridge（引号内含 @、域字面量、`alice@example.网站优化` 保留“优化”、`alice@example.mov` 整封、`clip@2x.mov` 原样），旧 217-M 副本先红后同步转绿；向量计数更新 444；全套门禁通过并推 `origin dev`；版本保持 `0.8.3`。前次 220-A 阶段一：AG-Z2-01-R1 回滚释放后刷新 guard；218-A：217-M 同步与 runtime 重建）
+- 最后更新：`2026-12-24`（派单 229-1 AG 接入最终脱敏母版 70c3f6ab…/560 向量/声明式 IPv4 network 脱敏/自由文本整段 [邮箱已隐藏]/maxLength 安全截断，REQ-27 与四条已知边界已入档；229-3 单一提交入口/三类重试/启动账本策略接入随本轮提交推送；此前 228-A 阶段二，两仓基线 dev `709f0c1` / v0.8.3：阶段一 AG-1 `SwitchGuardWriter` 单调入队 ticket 修复已随本阶段提交推送 `origin dev`，不改版本号/不发版/不装插件。阶段二：仅按 `--repos agent-evolver,antigravity-accounts` 精准同步 228-M 共享母版 `shared/private-text-redaction.ts`（SHA-256 `13a1fb26…`，103810B）与 `tests/fixtures/path-redaction-vectors.json`（`a494b1f3…`，475→487 条，新增 `d228m-*` 12 条），`server/local-daemon-connection.ts` 与母版同 SHA-256 `c779a7e2…`；`npm run generate:runtime` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`embed-runtime --check` PASS；`createSanitizedSdkLogger` 默认 `pathMode:"all"` 已由新增真实端到端回归证实隐藏 `/etc`、`C:\ProgramData`、`D:\...`、`\\fileserver\...` 等非主目录绝对路径并整块遮蔽合成 PEM（含 12 字 `<32` 末行与未闭合截断态），显式 `pathMode:"home"` 与 `redactAndCapLog` 旧默认保持；`fix218a-ag-email-redaction` 计数/标题由 475 224-M 更新为 487 228-M（逐条见 REQ-25）。阶段一无 PEM/SDK 暂留项遗留。前次 224-A 阶段二，基线 dev `5eaac9c` / v0.8.3：经 `sync-gates --apply --repos agent-evolver,antigravity-accounts` 精准同步 224-M 母版（475 条向量）并 `npm run generate:runtime` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`（`embed-runtime --check` PASS）。AG-01 阶段二删除本地 `EMAIL_IN_TEXT`，`maskEmails` 唯一委托 `redactPrivateText(..., { redactEmails:true, emailPlaceholder:(address)=>maskEmail(address) })`，自由文本短/长/引号/转义/atext/EAI/IPv4/IPv6 字面量/混写 IDN/版本前缀域名均按回调部分打码，超长本地部 `aaa***aa@…` 与多标签总长 ≥32 域名完整保留，单标签连续 ≥32 字符按 224-M 安全契约由后续长密钥启发式输出 `[REDACTED]`（母版不改）。AG-02 同类根因收口：`#abortByUserCancel`/`#abortSoftSwitch` 统一经 `#settleCanceled` 先落盘 canceled 并复核成功/未销毁/仍为当前 canceled 事务，再 `#setGate(false)` 与续跑，补两条真实 broker 写失败回归。证据 `artifacts/self-check-204/fix-224a/stage2/`；仅提交推送 `origin dev`，版本保持 `0.8.3`。前次 224-A 阶段一：AG-02 `#settleSwitchSuccess` 改为“确认当前事务 → 持久化 ready 成功 → 再次确认账本仍是刚保存的 ready 事务 → 放开闸门 → 写成功事实 → 续跑”，保存抛错/返回 false 时闸门与已核验白名单保持原关闭态；READY-1 源码约束按新契约更新，新增真实 `RuntimeBroker`+`SwitchGuardWriter` 手动跳过与自动恢复 ENOSPC 两条写盘失败回归及既有 FAIL-1/STALE-1 闭闸断言。AG-01 仅阶段一第 1 点：`server/notifications.ts` `maskEmail` 对任意长度本地部打码（≤5 只留首字符+`***`，更长保持首 3+`***`+尾 2），引号/转义/atext/EAI 特殊本地部不再原样输出、域字面量不输出 IP、普通域名保留；结构化账号字段与自由文本分开避免部分掩码二次打码；自由文本改用共享母版唯一扫描器回调（删除本地 `EMAIL_IN_TEXT`）按派单留待母版定稿后的阶段二。仅改工作树不提交/不推送；前次 220-A 阶段二：经 `sync-gates --apply --repos antigravity-accounts` 同步 220-M 共享脱敏母版（SHA-256 `f165b1e5…`，444 条向量），`embed-runtime.mjs` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 且 `--check` 通过；既有脱敏测试补 220-M 回归覆盖服务器三出口、生成 runtime 与真实 bridge（引号内含 @、域字面量、`alice@example.网站优化` 保留“优化”、`alice@example.mov` 整封、`clip@2x.mov` 原样），旧 217-M 副本先红后同步转绿；向量计数更新 444；全套门禁通过并推 `origin dev`；版本保持 `0.8.3`。前次 220-A 阶段一：AG-Z2-01-R1 回滚释放后刷新 guard；218-A：217-M 同步与 runtime 重建）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -210,13 +210,13 @@
   - `tests/r37-switch-guard.test.ts` :: `R37-G5: quotaWaiting 纳入写入去重签名、dispose 写 false，文件零邮箱零凭据`
   - `tests/r37-switch-guard.test.ts` :: `AG-01-W1: 非活动态（!active && !gateBlocked && !quotaWaiting）相同内容超心跳周期绝不重写 updatedAt，活动态仍心跳保鲜`
   - `tests/r37-switch-guard.test.ts` :: `AG-01-S5: suppressIdlePendingResumes 在非活动态清空 pendingResumeAgentIds 与 quotaWaiting，真实活动态仍透传`
-  - `tests/r37-switch-guard.test.ts` :: `AG-01-W2 wiring: refreshSwitchGuard 对 autoSwitchEnabled=false、current-state-unverified、退避期三条路径均传 suppressIdlePendingResumes`
+  - `tests/fix229-ag-publisher.test.ts` :: `P1/P4 Publisher 基础：无事务开闸+idle；重复 republish 不重复广播 gate；pending/quotaWaiting/suppress/resuming 显示输入透传`
   - `tests/audit-145-last-switch.test.ts` :: `145-A/W1: writer 持久保存 lastSwitch，原字段与 version:1 不变，状态更新/心跳/dispose/重启写回均原样保留且零账号信息`
   - `tests/audit-145-last-switch.test.ts` :: `145-A/E1: 手动切号成功且 A→B 实际改变：ready 后写 lastSwitch{id=事务编号,at=completedAt}，续跑落定不重写`
   - `tests/audit-145-last-switch.test.ts` :: `145-A/E1: 自动切号成功且 A→B 实际改变：ready 后写 lastSwitch{id=事务编号,at=completedAt}，续跑落定不重写`
   - `tests/audit-145-last-switch.test.ts` :: `145-A/N1: 凭据写入失败不更新；重新登录/切到同一账号的事务即使 ready 也不更新`
   - `tests/audit-145-last-switch.test.ts` :: `145-A/N2: 凭据已写但会话核验未完成进入 recovery（恢复关闸/未成功）不更新；恢复续跑也不更新`
-  - `tests/audit-145-last-switch.test.ts` :: `145-A/W2 wiring: index 生产接线把成功事实写入同一 SwitchGuardWriter；writer 保留字段并拒绝非成功来源`
+  - `tests/fix229-ag-publisher.test.ts` :: `C3 lastSwitch 投影：仅 committed ready 且真实换号才记录，先 applyGate 再事实再 writer.update；同账号/重登不写`
   - `tests/audit-145-ready-settlement.test.ts` :: `154-C/OUT-1 账号健康自动隔离落定 ready：写 lastSwitch 且事实先于续跑`
   - `tests/audit-145-ready-settlement.test.ts` :: `154-C/OUT-2 部分恢复自动隔离落定 ready：写 lastSwitch 且原返回/细节不变`
   - `tests/audit-145-ready-settlement.test.ts` :: `154-C/OUT-3 手动跳过异常会话落定 ready：写 lastSwitch 且续跑仍正常触发`
@@ -225,7 +225,7 @@
   - `tests/audit-145-ready-settlement.test.ts` :: `154-C/STALE-1 事务已被替换：放弃 ready 写入，不覆盖新事务、不写事实、不触发续跑`
   - `tests/audit-145-ready-settlement.test.ts` :: `154-C/GUARD-1 onSwitchSucceeded 抛错或守卫写盘失败：已成功切号仍 ready 并续跑`
   - `tests/audit-145-ready-settlement.test.ts` :: `154-C/RESTART-1 重启 initialize 兜底补写按 id 幂等：at 不被刷新、续跑不重复触发`
-  - `tests/audit-145-ready-settlement.test.ts` :: `154-C/READY-1 源码约束：transaction.ts 只有唯一落定函数一处写 phase ready 对象属性`
+  - `tests/fix229-ag-commit-retry.test.ts` :: `R2-3 第二类耗尽→第三类持续重试：落定提交失败超过 30 s 后磁盘恢复，先提交 recovery 并重新核验当前账号，不直接宣布完成`
 
 ### REQ-11：凭据读取持续失败有界退避与日志节流（AG-01）
 - 状态：`active`
@@ -411,7 +411,7 @@
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG maskEmails/sanitizeLogText/sanitizeDisplayText mask sentence-final/dash/ellipsis/Markdown/CJK and long-label emails whole`
-  - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG funnels keep asset multipliers and semver package coordinates readable`
+  - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG funnels keep semver package coordinates readable; 229-1/U2 masks asset multipliers whole`
   - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG injected SDK logger redacts before its 200-char cap at every straddling boundary`
   - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG runtime bridge caps stay 180/200 and keep trailing punctuation outside the masked span`
 
@@ -426,7 +426,7 @@
 - 自动化验证：
   - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A (217-M master): AG every exit masks hyphen-suffix, ASCII+IDN, atext and quoted-string emails whole`
   - `tests/fix218a-ag-email-redaction.test.ts` :: `218-A (217-M master): generated runtime module carries the same 217-M email coverage`
-  - `tests/fix218a-ag-email-redaction.test.ts` :: `228-M master sync: AG repo fixtures carry all 487 vectors (217-M/220-M/224-M/228-M groups)`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `229-1 master sync: AG repo fixtures carry all 560 vectors (217-M/220-M/224-M/228-M/229-1 groups)`
   - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01-R1: first startSwitch ledger write failure persists an idle released guard (real derive + writer) and can retry immediately`
   - `tests/fix218a-ag-z2-01-gate-rollback.test.ts` :: `AG-Z2-01: rollback restores a pre-existing closed gate and its allowedAgentIds snapshot`
 
@@ -454,13 +454,13 @@
   3. 向量夹具当前计数断言与用例标题更新为 444（含全部 220-M 新向量）；旧 217-M 三文件副本上 220-M 新用例红（`"[email-redacted]"@example.org`），恢复 220-M 副本与生成件后绿。证据 `artifacts/self-check-204/fix-220a/stage2/`（不入 Git）。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/fix218a-ag-email-redaction.test.ts` :: `220-M regressions under the 487-vector 228-M master: AG every exit masks quoted-@, domain-literal, Chinese-suffix and .mov exactly, keeps clip@2x.mov readable`
-  - `tests/fix218a-ag-email-redaction.test.ts` :: `228-M master sync: AG repo fixtures carry all 487 vectors (217-M/220-M/224-M/228-M groups)`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `220-M regressions under the 560-vector 229-1 master: AG every exit masks quoted-@, domain-literal, Chinese-glued suffix and .mov/clip@2x.mov whole`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `229-1 master sync: AG repo fixtures carry all 560 vectors (217-M/220-M/224-M/228-M/229-1 groups)`
 
 ### REQ-22：派单 224-A 阶段一 AG-02 成功落定先落盘后放闸与 AG-01 通知部分打码（阶段二由 REQ-23 收口）
 - 状态：`active`
 - 来源：用户原始指令（2026-12-24 派单 224-A 阶段一，依据 `artifacts/self-check-204/final-zero-224-z2.md` AG-01、AG-02）。**未发版**：仅改 dev 工作树，不提交/不推送/不安装/不重载插件，不改版本号（保持 `0.8.3`）。154-C 历史依据核查：`f1b394f` 的唯一落定函数只是把四处既有出口统一抽出，`git show f1b394f^:server/transaction.ts` 可见 `settleSuccess`、两处自动隔离与 `skipUnverifiedRecovery` 在 154-C 之前即为“先 `#deps.setGate(false)` 再 `await saveRecovery/#saveTx`”；154-C 报告 §9.2 仅记录该固定顺序，无“必须先放闸”的运行时依据；`initialize()` 对已持久化 `phase:"ready"` 的事务走收尾分支 `#setGate(false)` 并按事务编号幂等补写 `lastSwitch`，故 ready 已落盘而放闸前崩溃重启可正确放开。
-- 原始需求：按派单 224-A 分两部分。**AG-02**：`#settleSwitchSuccess` 改为：确认当前事务 → 持久化 ready 成功 → 再次确认账本当前仍是这条 ready 事务 → 放开闸门 → 写成功事实 → 续跑。保存失败或返回 false 时闸门保持关闭（含已核验白名单原样保留），不得出现真实 broker 已放行而账本仍 recovery 的分裂态。READY-1 源码约束按新契约更新，并补手动跳过、自动恢复两条写盘失败用例。**AG-01 阶段一第 1 点**：通知保留可辨认的部分打码，不整封遮蔽。任何长度的本地部都要打码：长度 ≤5 只留首字符加 `***`；更长保持现有首 3 + `***` + 尾 2；域名保留。引号、EAI 等特殊本地部同样不得原样输出；域字面量不输出 IP。自由文本中的邮箱识别改用共享母版唯一扫描器并删除本地 `EMAIL_IN_TEXT` 属阶段二范围，已由 REQ-23 完成；阶段一仅完成第 1 点，当时未改共享母版及其副本/生成件/向量夹具。
+- 原始需求：按派单 224-A 分两部分。**AG-02**：`#settleSwitchSuccess` 改为：确认当前事务 → 持久化 ready 成功 → 再次确认账本当前仍是这条 ready 事务 → 放开闸门 → 写成功事实 → 续跑。保存失败或返回 false 时闸门保持关闭（含已核验白名单原样保留），不得出现真实 broker 已放行而账本仍 recovery 的分裂态。READY-1 源码约束按新契约更新，并补手动跳过、自动恢复两条写盘失败用例。**AG-01 阶段一第 1 点**：通知保留可辨认的部分打码，不整封遮蔽。任何长度的本地部都要打码：长度 ≤5 只留首字符加 `***`；更长保持现有首 3 + `***` + 尾 2；域名保留。引号、EAI 等特殊本地部同样不得原样输出；域字面量不输出 IP。自由文本中的邮箱识别改用共享母版唯一扫描器并删除本地 `EMAIL_IN_TEXT` 属阶段二范围，已由 REQ-23 完成；阶段一仅完成第 1 点，当时未改共享母版及其副本/生成件/向量夹具。**229-1/U3 修订（2026-12-24）**：结构化账号字段仍由 `maskEmail` 部分打码（≤5 首字符+`***`、更长首3+`***`+尾2、普通域名保留、域字面量 `[域名已隐藏]`）；值班通知的自由文本详情改走新母版默认整段 `[邮箱已隐藏]`，删除旧 `emailPlaceholder` 回调，不再部分打码或保留域名；旧正向期望已更新，隐私 mustNotContain 断言不弱化。
 - 验收场景与真实宿主契约：
   1. `server/transaction.ts` `#settleSwitchSuccess` 先构造唯一 `phase:"ready"` 的 `settled` 并 `await persist(settled)`（默认 `#saveTxIfCurrent`）；`if (!saved) return null;` 在任何放闸之前；保存成功后读取 `const current = this.transaction`，仅当 `!this.#disposed && current && current.id === settled.id && current.phase === "ready" && current.completedAt === settled.completedAt` 才直接 `this.#deps.setGate(false)`、同步 `#gateState` 镜像、`#notifySwitchSucceeded(settled)`、`#triggerResumes("all")`。保存抛错沿既有失败路径向上/由 `#handleJobFailure` 承接，闸门与白名单不变；保存返回 false（STALE 事务已替换）或放闸前复核失败直接放弃，不放闸、不写事实、不续跑。
   2. 新增 `tests/fix224a-ag-settle-gate-after-ready.test.ts` 两条使用真实 `SwitchEngine` + 真实 `StateStore` + 真实 `RuntimeBroker` + 真实 `SwitchGuardWriter`（与 `index.server.ts` 同型接线：`setGate -> broker.setGate + refreshSwitchGuard`、`onChanged -> refreshSwitchGuard`、`onSwitchSucceeded -> recordSuccessfulSwitch`），在 ready 落盘时注入 `ENOSPC` 异常：手动 `skipUnverifiedRecovery`（异常返回调用方）与 `maybeAutoRecover` 第二轮自动隔离（异常由 `#handleJobFailure` 转存 recovery）后，`broker.isBlocked()` 仍为 true、`allowedAgentIds()` 仍为恢复期已核验白名单 `["s1"]`、账本仍为原 id 的 recovery、无成功事实、零续跑发送，`writer.flush()` 后 `switch-guard.json` 为 `active:true, phase:"recovery", gateBlocked:true, allowedAgentIds:["s1"], txId=<原 id>` 且无 `lastSwitch`；手动跳过在磁盘恢复后重试成功才放闸、写事实并正常续跑。
@@ -474,14 +474,14 @@
   - `tests/fix224a-ag-settle-gate-after-ready.test.ts` :: `224-A/AG-02 automatic recovery: ENOSPC on the auto-isolation ready write keeps the real broker gate closed, ledger recovery and guard consistent`
   - `tests/audit-145-ready-settlement.test.ts` :: `154-C/FAIL-1 ready 持久化失败：不写切号事实、不触发续跑、事务留在恢复态`
   - `tests/audit-145-ready-settlement.test.ts` :: `154-C/STALE-1 事务已被替换：放弃 ready 写入，不覆盖新事务、不写事实、不触发续跑`
-  - `tests/audit-145-ready-settlement.test.ts` :: `154-C/READY-1 源码约束：transaction.ts 只有唯一落定函数一处写 phase ready 对象属性`
+  - `tests/fix229-ag-commit-retry.test.ts` :: `R2-3 第二类耗尽→第三类持续重试：落定提交失败超过 30 s 后磁盘恢复，先提交 recovery 并重新核验当前账号，不直接宣布完成`
   - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) maskEmail: local parts of every length are masked; ≤5 keeps first character + ***, longer keeps the existing 3+2 shape, domain preserved`
   - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) maskEmail: quoted, escaped, atext and EAI local parts never come back verbatim; domains stay readable`
   - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) maskEmail: domain literals never expose IPv4/IPv6 content`
   - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) AccountNotifier success push: short, quoted, EAI and domain-literal accounts stay partially recognizable with zero clear local part or IP`
   - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) AccountNotifier quota push: short and literal accounts keep a masked local part and never expose the raw address`
-  - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) AccountNotifier failure push: explicit detail masks short ASCII accounts and the fallback detail masks the settled target; no account local part stays in clear`
-  - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) maskEmails keeps existing long-local partial masking while short ASCII locals now use first char + ***`
+  - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) AccountNotifier failure push: explicit detail whole-masks free text (229-1/U3) and the fallback detail masks the settled target; no account local part stays in clear`
+  - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) maskEmails free text whole-masks every address (229-1/U3) while structured maskEmail stays partial`
   - `tests/notifications.test.ts` :: `v0.7.1: maskEmails masks every address in free text and leaves the rest alone`
   - `tests/notifications.test.ts` :: `v0.7.1: a failure detail naming accounts in clear never reaches the push body unmasked`
 
@@ -492,24 +492,24 @@
 - 验收场景与真实宿主契约：
   1. 母版同步：`sync-gates.mjs --apply --repos agent-evolver,antigravity-accounts` exit 0，只写入两仓；两仓 `shared/private-text-redaction.ts`（AE 为 `paseo-plugin/shared/`）与 `tests/fixtures/path-redaction-vectors.json` 更新为 224-M（475 条）；AG `npm run generate:runtime` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 且 `node scripts/embed-runtime.mjs --check` PASS；`node scripts/sync-gates.mjs --check --repos agent-evolver,antigravity-accounts` 0 violations。
   2. AG-01 阶段二实现：`server/notifications.ts` 不再含 `EMAIL_IN_TEXT` 或任何本地邮箱替换后处理；`maskEmails(text)` 为 `redactPrivateText(String(text ?? ""), { mode:"all", redactEmails:true, emailPlaceholder:(address) => maskEmail(address) })`。成功正文 prior/target、额度正文 email、失败无 detail 回退 target 仍只经 `maskEmail` 一次；仅显式失败 `detail` 走 `maskEmails` 母版回调，不出现二次打码。
-  3. AG-01 阶段二行为与先红后绿：新增 `tests/fix224a-ag-free-text-callback.test.ts` 8 条，覆盖短本地部/标点、引号含空格/内部 `@`/转义引号、atext `& !`、EAI 中文与 IDN、混写 `vermögensberater`、版本形态前缀真实域名 `v1.2.3-rc.example.com`（真实地址整封回调、裸版本串保留）、IPv4/IPv6 域字面量零 IP、超长本地部 32/40/64 与引号 40 均保留 `aaa***aa@…`/`"aaa***aa"@…`、多标签总长 ≥32 且各标签 <32 完整保留、单标签 31 保留而 32/40 与连字符长 run 按母版契约 `a***@[REDACTED].example.com`、长本地+长标签仅域名段 `[REDACTED]`、真实 `AccountNotifier` 显式失败 detail 混合形态端到端、源码接线无本地正则。旧阶段一实现上该文件 + 阶段一通知测试 + 既有通知测试共 24 条：**17 pass / 7 fail**（短 ASCII 以外自由文本漏遮、长本地/长标签先被旧管道长密钥误伤为 `[REDACTED]@…`/`alice@[REDACTED]…`、源码仍含本地正则）；切换母版回调后 **24/24 pass**，阶段一 `maskEmail` 与通知既有断言全部保留。
+  3. AG-01 阶段二行为与先红后绿：新增 `tests/fix224a-ag-free-text-callback.test.ts` 8 条，覆盖短本地部/标点、引号含空格/内部 `@`/转义引号、atext `& !`、EAI 中文与 IDN、混写 `vermögensberater`、版本形态前缀真实域名 `v1.2.3-rc.example.com`（真实地址整封回调、裸版本串保留）、IPv4/IPv6 域字面量零 IP、超长本地部 32/40/64 与引号 40 均保留 `aaa***aa@…`/`"aaa***aa"@…`、多标签总长 ≥32 且各标签 <32 完整保留、单标签 31 保留而 32/40 与连字符长 run 按母版契约 `a***@[REDACTED].example.com`、长本地+长标签仅域名段 `[REDACTED]`、真实 `AccountNotifier` 显式失败 detail 混合形态端到端、源码接线无本地正则。旧阶段一实现上该文件 + 阶段一通知测试 + 既有通知测试共 24 条：**17 pass / 7 fail**；切换 224-M 母版回调后曾 24/24 pass。**229-1/U3 再次修订（2026-12-24）**：新母版邮箱默认整段遮蔽并忽略回调；`maskEmails` 删除 `emailPlaceholder:(address)=>maskEmail(address)`，自由文本详情输出 `[邮箱已隐藏]`，旧“部分打码/长标签保留/资源倍率可读”正向期望按新母版实际输出更新，结构化 `maskEmail` 与全部隐私反断言保留。
   4. AG-02 取消落定收口：`server/transaction.ts` 新增 `#settleCanceled(tx, detail)`，构造 `{...tx, phase:"canceled", retryable:false, detail, completedAt:this.#now()}` 后 `await #saveTxIfCurrent(canceled, tx.id)`；仅返回 true 后再次读取 `this.transaction`，确认 `!this.#disposed && current && current.id === canceled.id && current.phase === "canceled" && current.completedAt === canceled.completedAt` 才 `this.#setGate(false)` 与 `this.#triggerResumes("all")`。`#abortByUserCancel` 与 `#abortSoftSwitch` 统一委托该函数，分别沿用 `"已取消切换。"` 与传入 detail。写盘抛错（ENOSPC 等）或返回 false/复核失败时均不提前放闸、不续跑，异常交既有路径（自动路径 `#handleJobFailure` 保存 recovery）。
   5. AG-02 取消先红后绿：`tests/fix224a-ag-settle-gate-after-ready.test.ts` 新增 `interceptPhaseWrites` 对 canceled 写入注入 ENOSPC 的两条真实 `SwitchEngine`+`StateStore`+`RuntimeBroker`+`SwitchGuardWriter` 回归：用户 `cancelWaiting()` 触发 `#abortByUserCancel`；运行中会话触发 softSwitch `#abortSoftSwitch`。旧代码两条均红（先 `#setGate(false)` 后写盘失败，真实 `broker.isBlocked()` 为 false）；修复后两条绿：写入各命中 1 次，账本落既有失败恢复 `phase:"recovery"` 同原 id，`broker.isBlocked()===true`、`allowedAgentIds()===[]`、无成功事实、零续跑发送，`writer.flush()` 后守卫 `active:true, phase:"recovery", gateBlocked:true, allowedAgentIds:[], txId=原 id, lastSwitch:undefined`。与既有阶段一 AG-02 两条、`audit-145-ready-settlement` 9 条、`fix218a-ag-z2-01-gate-rollback` 3 条、完整 `transaction.test.ts` 合并定向 **90/90 pass**（既有正常取消/软切放弃落 canceled 后闸门释放的断言全部保持）。
   6. 母版同步后的既有测试维护：`tests/fix218a-ag-email-redaction.test.ts` 向量夹具计数断言 444→475 并验证 217-M/220-M/224-M 组共存；`220-M` 出口回归在 224-M 母版下仍全部精确通过（标题注明 475 向量母版）；`tests/error-log-funnel-wiring.test.ts` 的接线断言更新为“通知走共享母版 `redactEmails:true` + 每地址回调、无 `EMAIL_IN_TEXT`”，不再要求旧 `redactEmails:false`。`tests/path-redaction-vectors.test.ts` 全量 475 条经显示/日志/bridge/runtime 各出口通过，AG runtime 重建后 `runtime-assets.test.ts` 绿。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/fix224a-ag-free-text-callback.test.ts` :: `224-A/AG-01(2) free text via master callback: short locals and sentence punctuation`
-  - `tests/fix224a-ag-free-text-callback.test.ts` :: `224-A/AG-01(2) free text via master callback: quoted local with space, internal @ and escaped quote; atext punctuation`
-  - `tests/fix224a-ag-free-text-callback.test.ts` :: `224-A/AG-01(2) free text via master callback: EAI, mixed-script IDN and version-prefixed real domains`
-  - `tests/fix224a-ag-free-text-callback.test.ts` :: `224-A/AG-01(2) free text via master callback: IPv4/IPv6 domain literals never expose an IP`
-  - `tests/fix224a-ag-free-text-callback.test.ts` :: `224-A/AG-01(2) free text via master callback: long local parts ≥32 and multi-label domains with each label <32 stay intact`
-  - `tests/fix224a-ag-free-text-callback.test.ts` :: `224-A/AG-01(2) free text via master callback: single contiguous domain-label run ≥32 follows the finalized long-secret contract → [REDACTED]`
-  - `tests/fix224a-ag-free-text-callback.test.ts` :: `224-A/AG-01(2) real AccountNotifier failure push: explicit detail free text with mixed special forms is masked by the master callback, structured fields stay single-masked`
-  - `tests/fix224a-ag-free-text-callback.test.ts` :: `224-A/AG-01(2) wiring: local EMAIL_IN_TEXT is deleted and maskEmails delegates wholly to redactPrivateText's master callback`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 free text via master whole-mask: short locals and sentence punctuation`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 free text via master whole-mask: quoted local with space, internal @ and escaped quote; atext punctuation`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 free text via master whole-mask: EAI, mixed-script IDN and version-prefixed real domains`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 free text via master whole-mask: IPv4/IPv6 domain literals never expose an IP`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 free text via master whole-mask: long locals and multi-label domains all masked whole (no local/domain fragments)`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 free text via master whole-mask: single contiguous long domain-label run is swallowed with the address`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 real AccountNotifier failure push: explicit detail free text is whole-masked; structured fields stay partial via maskEmail`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 wiring: local EMAIL_IN_TEXT deleted and maskEmails delegates wholly to redactPrivateText default whole-mask (no callback)`
   - `tests/fix224a-ag-settle-gate-after-ready.test.ts` :: `224-A/AG-02 cancellation: ENOSPC on the user-cancel canceled write keeps the real broker gate closed and never resumes`
   - `tests/fix224a-ag-settle-gate-after-ready.test.ts` :: `224-A/AG-02 cancellation: ENOSPC on the soft-switch abort canceled write keeps the real broker gate closed and never resumes`
-  - `tests/fix218a-ag-email-redaction.test.ts` :: `228-M master sync: AG repo fixtures carry all 487 vectors (217-M/220-M/224-M/228-M groups)`
-  - `tests/fix218a-ag-email-redaction.test.ts` :: `220-M regressions under the 487-vector 228-M master: AG every exit masks quoted-@, domain-literal, Chinese-suffix and .mov exactly, keeps clip@2x.mov readable`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `229-1 master sync: AG repo fixtures carry all 560 vectors (217-M/220-M/224-M/228-M/229-1 groups)`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `220-M regressions under the 560-vector 229-1 master: AG every exit masks quoted-@, domain-literal, Chinese-glued suffix and .mov/clip@2x.mov whole`
   - `tests/error-log-funnel-wiring.test.ts` :: `AG-R1 wiring: the funnel redacts home paths and the bridge carries the same rule`
 
 ### REQ-24：派单 228-A 阶段一 SwitchGuardWriter 入队 ticket 与回退 P 不被吞（AG-1）
@@ -523,7 +523,7 @@
   4. **边界**：真实生产环境“首写最终失败 + 队列尾部内容回 A + 引擎在队列排空前回退 P”同时出现的频率仍待线上日志观测（writer 层确定性合法调用序列已实测）；本轮未在真实故障磁盘上注入 ENOSPC，只以注入 `renameFn` 抛出合成 ENOSPC 并保留真实临时目录/tmp 文件流转验证。证据 `artifacts/self-check-204/fix-228a/`（不入 Git）。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/fix228a-ag-switch-guard-ticket.test.ts` :: `228-A AG-1: first write ENOSPC + queued A/B/A + rollback to last written P -> disk drains to P`
+  - `tests/fix228a-ag-switch-guard-ticket.test.ts` :: `228-A AG-1 → W2a: first write ENOSPC while B/A arrive, rollback P before release -> only latest P is ever written after failure`
   - `tests/r37-switch-guard.test.ts` :: `R37-G2: 并发更新序列化保序；相同内容按心跳节流，状态变更与超节流心跳立即落盘`
   - `tests/r37-switch-guard.test.ts` :: `R37-G3: 写盘失败降级为脱敏 warn 且不抛出，后续写入恢复`
 
@@ -534,7 +534,7 @@
 - 验收场景与真实宿主契约：
   1. **精准同步与重建**：在 `paseo-plugins-repos` 仅执行 `node scripts/sync-gates.mjs --apply --repos agent-evolver,antigravity-accounts`（exit 0，`apply complete: 2 repo(s)`，无全局 `--apply`）。AG `shared/private-text-redaction.ts` 与顶层 228-M 模板同 SHA-256 `13a1fb2628dffe8560e439c0331f41fac309b2d61801c3f612d5d7a80b76587e`（103810B）；`tests/fixtures/path-redaction-vectors.json` 与模板同 SHA-256 `a494b1f3b19b2a2e1f578bc606237b9482c13d98a497c1cb6b6255358661255a`（133830B，原 475 条保留+追加 12 条 `d228m-*` 共 487 条）；`server/local-daemon-connection.ts` 与模板同 SHA-256 `c779a7e20c00c7bd9b59f1c09259a84ff4f0a5e669f47e98c0c6619fff747cf8`（48854B）。`npm run generate:runtime` exit 0 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`，`node scripts/embed-runtime.mjs --check` exit 0。顶层 `scripts/` 与其他 8 仓未触碰。
   2. **SDK 诊断日志默认 `pathMode:"all"`（ASC-2 端到端）**：新增 `tests/fix228a-ag-sdk-logger-228m.test.ts` 3 条调用真实 `createSanitizedSdkLogger({homeDir:"C:\\Users\\alice",sink,now})` 并省略 `pathMode`：① Error.message 与顶层 msg 中的非主目录绝对路径全部隐藏——`open /etc/acme/ledger.db failed`→`open [路径已隐藏]`、`open C:\ProgramData\Paseo\secret failed`→`open [路径已隐藏]`、`project at D:\CorpSecrets\acme\keys\prod.json missing`→`project at [路径已隐藏]`、`share \\fileserver\finance\2026\budget.xlsx missing`→`share [路径已隐藏]`、顶层 `write /opt/corp/config.env failed`→`write [路径已隐藏]`；主目录 `home C:\Users\alice\notes.txt missing`→`home ~`；逐条断言输出无原路径/目录/文件片段、每行 ≤800、5+1 条均首条即发且零 suppressed；② 显式 `pathMode:"home"` 仍保留 `/etc/acme/ledger.db` 旧诊断可读性，直接导出 `redactAndCapLog("open /etc/acme/ledger.db failed")` 默认行为仍原样返回，证明旧 API 签名/行为未破；③ 默认 `"all"` 下四形态合成 PEM：Error.message 内闭合块（含 12 字 `<32` 末行 `LU07IE5PVCA=`，前后有 `key dump follow … tail`）→`key dump follow <REDACTED> tail`；非敏感对象值 `{detail: PEM}`→`{"detail":"<REDACTED>"}`；未闭合截断块错误→`upload interrupted: <REDACTED>`；顶层 msg 字符串内闭合块→`top-level <REDACTED> tail`。每行均仅 1 个 `<REDACTED>`、零 `-----BEGIN/END`/`PRIVATE KEY`/base64 体行/`LU07IE5PVCA=` 末行泄漏、≤800 字。全部夹具为合成 base64 文本；初始新测试因对路径后英文尾词保留范围预期过宽先红 1 条，按母版真实“路径段连同尾部英文词一并遮蔽”口径收紧为精确占位后 3/3 绿，未改任何产品代码或放宽隐私断言。
-  3. **既有硬编码 475 条维护（逐条说明、只改计数/标题/注释）**：`tests/fix218a-ag-email-redaction.test.ts` 顶部注释补 `487 at 228-M`；母版同步用例标题 `224-M master sync: AG repo fixtures carry all 475 vectors (217-M/220-M/224-M groups)` 更新为 `228-M master sync: AG repo fixtures carry all 487 vectors (217-M/220-M/224-M/228-M groups)`，`vectors.length` 断言 `475→487` 且消息改为 228-M、`new Set(ids).size` 唯一性断言 `475→487`；220-M 出口回归标题 `475-vector 224-M master→487-vector 228-M master`（跨六出口精确输出/幂等/零泄漏断言原样保留）。`REQUIREMENTS.md` 中全部 active 绑定字符串同步为 487/228-M，REQ-23 历史 475 记录保持历史。其余测试无硬编码 475；`tests/fix228a-ag-switch-guard-ticket.test.ts` 阶段一 AG-1 回归保持通过。
+  3. **既有硬编码 475 条维护（逐条说明、只改计数/标题/注释）**：`tests/fix218a-ag-email-redaction.test.ts` 顶部注释补 `487 at 228-M`；母版同步用例标题 `224-M master sync: AG repo fixtures carry all 475 vectors (217-M/220-M/224-M groups)` 更新为 `229-1 master sync: AG repo fixtures carry all 560 vectors (217-M/220-M/224-M/228-M/229-1 groups)`，`vectors.length` 断言 `475→487` 且消息改为 228-M、`new Set(ids).size` 唯一性断言 `475→487`；220-M 出口回归标题 `475-vector 224-M master→487-vector 228-M master`（跨六出口精确输出/幂等/零泄漏断言原样保留）。`REQUIREMENTS.md` 中全部 active 绑定字符串同步为 487/228-M，REQ-23 历史 475 记录保持历史。其余测试无硬编码 475；`tests/fix228a-ag-switch-guard-ticket.test.ts` 阶段一 AG-1 回归保持通过。
   4. **487 向量在 AG bridge 出口的既有折叠/截断契约适配**：全量实跑首轮 `tests/path-redaction-vectors.test.ts` 对 228-M 新增的 3 条多行负/正向量在 `bridge redactDiagnostic 显示级 + sanitizeLogText 日志级` 失败（2672 tests / 2667 pass / 3 fail）：`d228m-pem-rsa-private-key-crlf` 期望保留 CRLF、`d228m-pem-certificate-preserved` 与 `d228m-pem-public-keys-preserved` 期望保留多行证书/公钥原文；而 AG bridge 自 144-A 起的既有契约明确“先共享脱敏，再将折行/空白折叠为单行，`redactDiagnostic` 硬截 180 字无省略号、`sanitizeLogText` 超 200 字截 200 加 `…`”，故实际输出为单行（公钥负对照未截断全文 390 字，180 字上限只容纳第一块完整公钥与第二块前缀）。未改生产 bridge 契约、未改向量、未删除断言：`assertPreservedUnderBridgeCap` 以同一权威 `runtime/private-text-redaction.mjs` 按 bridge 完全相同选项（`redactDiagnostic`: mode all/<redacted>/~；`sanitizeLogText`: mode home/[REDACTED]/~）计算未截断折叠脱敏全文，断言实际 bridge 输出逐字等于该全文的文档化截断；每条 `mustContain` 必须在未截断全文命中，凡落在 180/200 字上限内的期望仍须原样出现在实际截断输出中；`mustNotContain` 禁用词与幂等断言原样保留。修正测试 oracle 后定向 `path-redaction-vectors.test.ts` **1948/1948 pass**（`stage2-green-ag-path-vectors-487.log`）；随后按主控调整撤销排队的最终全量 `228a-stage2-ag-full-r2`（只结束本单自建进程树），故 AG 全量未在最终内容上跑完，留待 229 重写/发版前必跑；最终定向门禁与受影响测试（含该向量全文件、SDK logger、AG-1、邮件脱敏、SDK client、local-daemon 等）全部 0 失败，见阶段二报告。
   5. **文档与边界**：同步本文件（新增 REQ-25、顶部现时态、绑定更新）、`OVERVIEW.md`（新增 228-A 阶段二段，说明 228-M 同步、SDK 日志默认全路径隐藏与 PEM 整块生效、AG-1 ticket 保持）、`CHANGELOG.md` Unreleased（新增阶段二条目）。未验证项：真实生产磁盘 ENOSPC 故障窗口频率仍待观测（AG-1 以注入 renameFn 合成验证）；真实 iOS/Android 物理软键盘等真机专属项由 AE-R4 记录；证据 `artifacts/self-check-204/fix-228a/`（不入 Git）。
 - 验证级别：`auto`
@@ -542,15 +542,54 @@
   - `tests/fix228a-ag-sdk-logger-228m.test.ts` :: `228-A stage2 AG/ASC-2: default SDK logger hides non-home absolute paths (POSIX /etc, Windows ProgramData, custom drive, UNC) and keeps home as ~`
   - `tests/fix228a-ag-sdk-logger-228m.test.ts` :: `228-A stage2 AG/ASC-2: explicit pathMode home and direct redactAndCapLog keep legacy diagnostics readable`
   - `tests/fix228a-ag-sdk-logger-228m.test.ts` :: `228-A stage2 AG/ASC-2: default SDK logger masks closed (short <32-char tail) and unclosed synthetic PEM blocks everywhere`
-  - `tests/fix218a-ag-email-redaction.test.ts` :: `228-M master sync: AG repo fixtures carry all 487 vectors (217-M/220-M/224-M/228-M groups)`
-  - `tests/fix218a-ag-email-redaction.test.ts` :: `220-M regressions under the 487-vector 228-M master: AG every exit masks quoted-@, domain-literal, Chinese-suffix and .mov exactly, keeps clip@2x.mov readable`
-  - `tests/fix228a-ag-switch-guard-ticket.test.ts` :: `228-A AG-1: first write ENOSPC + queued A/B/A + rollback to last written P -> disk drains to P`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `229-1 master sync: AG repo fixtures carry all 560 vectors (217-M/220-M/224-M/228-M/229-1 groups)`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `220-M regressions under the 560-vector 229-1 master: AG every exit masks quoted-@, domain-literal, Chinese-glued suffix and .mov/clip@2x.mov whole`
+  - `tests/fix228a-ag-switch-guard-ticket.test.ts` :: `228-A AG-1 → W2a: first write ENOSPC while B/A arrive, rollback P before release -> only latest P is ever written after failure`
 
+### REQ-26：229-3 接入单一提交入口、三类提交重试与启动账本策略（r3 审核收口）
+- 状态：`active`
+- 来源：用户 229-3 接入交接与 `redesign-229/review-229-3-r3.md`（工作树交付，不提交/不推送/不发版/不重载插件/不触真实凭据）。
+- 原始需求：按 `design-229-3.md` r2 接入 AG：`StateStore.commitTransaction` 单一提交入口与错误分类；`#commitTx` 三类重试（3s/30s/持续）、取消打断与易失 `persistenceNotice`；`gateOf/projectGuard` 纯投影 + `SwitchPublisher` 唯一发布者 + `SwitchGuardWriter` 最新期望对齐器（共享 `sanitizeLogText`）；启动 fail-closed 与缺失/损坏备份重置/暂不可读 30s 降级后台重读策略；快照易失提示字段与客户端横幅渲染、脱敏；旧源码顺序/双轨断言删除并由行为断言覆盖；共享脱敏母版同步留待主控另行通知。
+- 验收场景与真实宿主契约：
+    1. r2-1 第一类 3s 边界/无自动续跑；r2-2 `cancelWaiting` 打断第二类等待转 `SettledCanceled`；r2-3 第二类耗尽→第三类持续重试→恢复后重新核验不直接 ready；r2-4 程序/数据错误不重试；r2-5 重试 apply 重算不重复追加 pendingResumes。
+    2. r3-2 漏置 `startupCredential="target"` 时 recovery 白名单绝不放行；r3-3 `applyGate` 抛错仍更新守卫并重试闸门；启动损坏备份重置字节保留且告警脱敏。
+    3. 暂不可读降级重开闸后后台重读恢复未完成账本重新关闸：仅拦新消息，不调用 close/cancel/reload 打断在飞回合。
+- 验证级别：`auto`（定向测试/typecheck/build:check/ui-structure/log-sanitize/docs；全量 suite 与 verify:ui 留待发版前；真实插件/凭据/母版同步未执行）
+- 自动化验证：
+    - `tests/fix229-ag-guard-projection.test.ts` :: `229-3/P1 gateOf 相位全表：draining/switching 无白名单；reloading 保留；recovery 需信任务目标且未排除；终态/无事务开闸`
+    - `tests/fix229-ag-state-ledger.test.ts` :: `229-3/state U3 损坏：先原子备份原始字节（0600）再重置为空账本并告警；告警不含原文/邮箱`
+    - `tests/fix229-ag-guard-writer.test.ts` :: `W2/AG-1（U6 行为回归）首写 ENOSPC + 排队 B/A + 回退 P：只写最新期望，终态 P，无过期 active`
+    - `tests/fix229-ag-commit-retry.test.ts` :: `R2-4 账本数据校验失败/apply 抛错：立即 program-error 不重试、不发布、不进入退避；日志脱敏；释放锁`
+    - `tests/fix229-ag-publisher.test.ts` :: `229-3/r3-2 漏置 startupCredential：默认 unknown 时 recovery 即使有 verified outcomes 也绝不放行白名单；target 才放行`
+    - `tests/fix229-ag-startup-gate.test.ts` :: `229-3/S1 启动先关闸：RuntimeBroker 构造即 blocked；账本缺失按无事务处理后开闸并发布 idle 守卫`
+### REQ-27：派单 229-1 AG 接入最终脱敏母版（70c3f6ab… / 560 向量 / 声明式网络脱敏 / U3 整段邮箱 / maxLength 安全截断）
+- 状态：`active`
+- 来源：用户 2026-12-24 放行「同步最终 229-1 脱敏母版 + 接入 AG 声明式网络脱敏 + 推送 origin/dev」与 `redesign-229/impl-229-1/IMPLEMENTATION-229-1.md` §5/§6。
+- 原始需求：在 `paseo-plugins-repos` 仅执行 `node scripts/sync-gates.mjs --apply --repos antigravity-accounts` 精准同步最终母版 `70c3f6ab…`、共享 560 条向量与同步门禁副本（不动顶层 scripts/其他仓库）；AG `server/error-log.ts` 删除本地 `maskPublicIps` 及两处后处理，`sanitizeLogText`（显式 home 保留）与 `sanitizeDisplayText` 声明 `network:{ipv4:"all",preserveLoopback:true,ipv4Placeholder:"[ip-redacted]"}`，`maskEmails` 不声明；`server/notifications.ts` 结构化 `maskEmail` 部分打码保留，自由文本 `maskEmails` 删除回调改用新母版默认 `[邮箱已隐藏]` 整段；母版外手工 `.slice` 截断迁入母版 `maxLength`（bridge 180/200、error-log readErrorLogTail 400、switch-guard 200、通知 500 及日志安全摘要 200/300 等；marker 计入上限，安全回退不切占位/P2）；`npm run generate:runtime` 重建 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts` 且 `embed-runtime --check` PASS；更新受影响脱敏回归与 487→560 计数，严禁删减/弱化隐私 mustNotContain；版本保持 `0.8.3`，不发版、不改 main/tag、不安装重载插件；普通提交推送 `origin/dev` 并回读一致。
+- 验收场景与真实宿主契约：
+  1. 母版/向量同步：`shared/private-text-redaction.ts` 与 `tests/fixtures/path-redaction-vectors.json`（560 条唯一 ID，487 旧 + d229-* 新）由精准 sync-gates 写入；AG 仅本仓写入；runtime 生成件同源重建且 `--check` PASS。
+  2. AG 声明式网络与截断：日志级/显示级遮合法 0–255 IPv4 all、精确保留 127.0.0.1、不误遮 `v1.2.3.4`/非法 `999.1.1.1`；bridge 不声明网络且仅由母版 maxLength 安全截断；所有脱敏后不再手工 `.slice` 切脱敏结果；母版直接契约逐条核验 560 条 `expectedOutput`+mustNotContain+mustContain+幂等，AG 显示/日志/bridge 真实出口对适用向量按本仓占位映射与精确 oracle 验收。
+  3. 自由文本整段/结构化部分：`notifications.maskEmails` 对英文/引号含空格内部@/转义/atext/EAI/IDN/域字面量/超长本地部/多标签域名均输出 `[邮箱已隐藏]`，旧回调与部分打码正向期望更新；成功推送与额度耗尽中的 priorEmail/targetEmail/email 仍为 `maskEmail` 部分打码；所有原隐私 mustNotContain 断言保留并加强。
+  4. **四条已知边界（主控独立对抗确认旧新版均漏，本轮明确不扩改、仅记待办，不声称覆盖）**：① `alice%40example.com`（百分号编码本地部）；② 全角 `＠` 地址；③ RFC 5322 CFWS 注释地址 `alice(comment)@example.com`；④ `alice@10.0.0`（非点分四段/非标准版本域尾）。另保留 U8 空白分隔 `@`（`alice @example.com`/`alice@ example.com`）不覆盖、中文正文直接粘连随地址一起遮蔽、反引号仅右停止非对称等母版契约边界；不得把新母版当作覆盖以上四类的证明，若后续批准扩展应单开派单并同步测试/文档。
+- 验证级别：`auto`（定向脱敏/向量/229-3/UI结构+typecheck+build门禁；全量 suite 留待远端/发版前）
+- 自动化验证：
+  - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG funnels keep semver package coordinates readable; 229-1/U2 masks asset multipliers whole`
+  - `tests/fix215a-ag-email-redaction.test.ts` :: `EMAIL-01 (215-A): AG runtime bridge caps stay 180/200 and keep trailing punctuation outside the masked span`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `229-1 master sync: AG repo fixtures carry all 560 vectors (217-M/220-M/224-M/228-M/229-1 groups)`
+  - `tests/fix218a-ag-email-redaction.test.ts` :: `220-M regressions under the 560-vector 229-1 master: AG every exit masks quoted-@, domain-literal, Chinese-glued suffix and .mov/clip@2x.mov whole`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 free text via master whole-mask: short locals and sentence punctuation`
+  - `tests/fix224a-ag-free-text-callback.test.ts` :: `229-1/U3 wiring: local EMAIL_IN_TEXT deleted and maskEmails delegates wholly to redactPrivateText default whole-mask (no callback)`
+  - `tests/fix224a-ag-notification-email-mask.test.ts` :: `224-A/AG-01(1) AccountNotifier failure push: explicit detail whole-masks free text (229-1/U3) and the fallback detail masks the settled target; no account local part stays in clear`
+  - `tests/notifications.test.ts` :: `v0.7.1: maskEmails masks every address in free text and leaves the rest alone`
+  - `tests/error-log-funnel-wiring.test.ts` :: `AG-R1 wiring: the funnel redacts home paths and the bridge carries the same rule`
+  - `tests/error-log.test.ts` :: `readErrorLogTail: long lines are capped`
+  - `tests/path-redaction-vectors.test.ts` :: `229-1 AG 网络声明锚点：error-log display/log 按母版遮 IPv4 all、保留 127.0.0.1 与版本数，且不遮 IPv6/内网主机（本次未声明）`
+  - `tests/home-redaction-ag-r1.test.ts` :: `AG-R1 漏斗：先脱敏后截断——主目录跨 200/300/400 字截断边界不泄漏用户名残片`
 ## 非目标与显式取舍
 
 - 仅支持 Windows 与 Ubuntu Linux（x64/arm64）主机；其他平台为永久 hostProblem，插件加载但停止 tick 空转（用户已接受的平台边界）。
 - 自动续跑是对闭源 agy 生成重试耗尽缺陷的受控缓解而非根治（每回合上限/熔断/额度优先/可中断），非 agy 缺陷本身修复。
-- 插件不读取任何推送 token；通知经 Paseo 官方通知服务，保留可辨认的部分打码而非整封遮蔽：单个账号地址与自由文本中每个由共享母版唯一扫描器识别出的完整地址（普通短/长本地部、引号含内部 `@`/空格/转义、atext、EAI、混写 IDN、版本前缀真实域名）都恰好经 `maskEmail` 回调打码——本地部长度 ≤5 只留首字符+`***`、更长保持首 3+`***`+尾 2；普通域名保留，域字面量整体替换为 `[域名已隐藏]` 不输出 IP。通知不再保留本地邮箱正则或后处理。按 224-M 既定安全契约（母版不改）：回调返回值随后仍经过长密钥启发式，超长本地部被 `***` 打断故保留 `aaa***aa@…`；多标签总长 ≥32 但各标签 <32 的域名完整保留；单标签连续 ≥32 字符的保留域名由长密钥兜底输出 `[REDACTED]`。
+- 插件不读取任何推送 token；通知经 Paseo 官方通知服务。**229-1/U3 起**：结构化账号字段（priorEmail/targetEmail/quota.email）继续经独立 `maskEmail` 可辨认部分打码（本地部 ≤5 首字符+`***`、更长首 3+`***`+尾 2、普通域名保留、IPv4/IPv6 域字面量整体 `[域名已隐藏]`）；自由文本详情（失败 detail 等）改由共享母版默认 `[邮箱已隐藏]` 整段遮蔽，不保留本地部或域名，不再保留本地邮箱正则/回调/后处理。
 - 切号失败绝不回滚切回原账号（前向-only），非新账号问题自动重走切号流程。
 
 ## 需求变更记录

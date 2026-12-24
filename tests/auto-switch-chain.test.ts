@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -66,7 +66,6 @@ test("EMPTY_QUOTA never gates automation: notice confirms and switch elects with
       listAgyPids: async () => [],
       isManagedLaunch: async () => true,
       bridges: () => [],
-      setGate: () => {},
       closeBridges: async () => [],
       listSessions: async () => [{ id: "s1", title: "s1", status: "running", archived: false, modelId: agent.model }],
       fetchAgent: async () => agent,
@@ -179,7 +178,6 @@ test("EMPTY_QUOTA read failure keeps the notice unconfirmed in cycle 1, then con
       listAgyPids: async () => [],
       isManagedLaunch: async () => true,
       bridges: () => [],
-      setGate: () => {},
       closeBridges: async () => [],
       listSessions: async () => [{ id: "s1", title: "s1", status: "running", archived: false, modelId: agent.model }],
       fetchAgent: async () => agent,

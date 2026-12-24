@@ -9,6 +9,7 @@ import type { NormalizedAccountQuota } from "../server/quota-store.ts";
 import type { BridgeSnapshot, RuntimeAuthEvidence } from "../server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore } from "../server/state.ts";
 import { classifyReloadError, CONTINUATION_PROMPT, SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
+import { SwitchPublisher } from "../server/switch-publisher.ts";
 import { WinCredError } from "../server/wincred.ts";
 
 interface SimAgent extends AgentDetail {
@@ -130,8 +131,24 @@ function makeHarness(dir: string) {
   };
 
   const state = new StateStore(dir, { now: () => now });
-  const createEngine = (overrides?: Partial<TransactionDeps>) =>
-    new SwitchEngine({
+  let engineRef: SwitchEngine | null = null;
+  const publisher = new SwitchPublisher({
+    readCommitted: () => state.current.transaction,
+    applyGate: (gate) => {
+      gateBlocked = gate.blocked;
+      gateCalls.push({ blocked: gate.blocked, ...(gate.allowAgentIds.length ? { allowAgentIds: [...gate.allowAgentIds] } : {}) });
+    },
+    writer: { update() {}, recordSuccessfulSwitch() {} },
+    readDisplay: () => ({
+      resuming: engineRef?.isResuming ?? false,
+      pendingResumeAgentIds: engineRef?.pendingResumeAgentIds ?? [],
+      quotaWaiting: false,
+      suppressIdlePendingResumes: false,
+    }),
+    resolveAccountIdByEmail: (email) => accounts.find((a) => a.email.toLowerCase() === email?.toLowerCase())?.id,
+  });
+  const createEngine = (overrides?: Partial<TransactionDeps>) => {
+    const engine = new SwitchEngine({
       state,
       now: () => now,
       sleep: async (ms) => { now += ms; },
@@ -162,10 +179,6 @@ function makeHarness(dir: string) {
       listAgyPids: async () => [...[...bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null), ...externalAgyPids],
       isManagedLaunch: async () => true,
       bridges: () => [...bridges.values()],
-      setGate: (blocked, options) => {
-        gateBlocked = blocked;
-        gateCalls.push({ blocked, ...(options?.allowAgentIds ? { allowAgentIds: [...options.allowAgentIds] } : {}) });
-      },
       closeBridges: async () => {
         if (closeFailRemaining > 0) {
           closeFailRemaining--;
@@ -329,8 +342,13 @@ function makeHarness(dir: string) {
           spoolEntries = spoolEntries.filter((e) => !files.includes(e.file));
         },
       },
+      onChanged: () => { publisher.republish(); },
+      onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
       ...overrides,
     });
+    engineRef = engine;
+    return engine;
+  };
 
   return {
     get now() { return now; },
@@ -414,7 +432,7 @@ test("normal auto-switch interrupts running turn after 5s, persists cooldown, re
 
     await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
     const tx = await engine.waitSettled();
-    assert.equal(tx?.phase, "ready");
+    assert.equal(tx?.phase, "ready", JSON.stringify({ phase: tx?.phase, detail: tx?.detail, excluded: tx?.excludedAccountIds, outcomes: tx?.outcomes, calls: h.writeCalls }));
     assert.equal(h.currentEmail, "acct-b@example.test");
     assert.equal(h.gateBlocked, false);
     assert.deepEqual(h.cancelCalls, ["s1"]);
@@ -993,15 +1011,15 @@ test("AG-207C/AG-05: delayed manual retry save racing tick auto-recovery admits 
     await engine.initialize();
     await seedAgRecovery(h, "tx-ag-delayed-save");
 
-    const originalUpdate = h.state.update.bind(h.state);
+    const originalCommit = h.state.commitTransaction.bind(h.state);
     const saveGate = agDeferred<void>();
     let holdFirstSave = true;
-    h.state.update = async (fn) => {
+    h.state.commitTransaction = async (req) => {
       if (holdFirstSave) {
         holdFirstSave = false;
         await saveGate.promise;
       }
-      return originalUpdate(fn);
+      return originalCommit(req);
     };
 
     const manual = engine.retryRecovery();
@@ -1018,7 +1036,7 @@ test("AG-207C/AG-05: delayed manual retry save racing tick auto-recovery admits 
       // was started while the manual entry was still in its first await.
       reads[0]!.resolve("acct-b@example.test");
       await agSleep(15);
-      assert.equal(holdFirstSave, false, "manual retry reached #saveTx and is paused inside state.update");
+      assert.equal(holdFirstSave, false, "manual retry reached #commit and is paused inside state.commitTransaction");
       reads[1]!.resolve("acct-b@example.test");
       await agSleep(50);
       assert.equal(h.reloadCalls.length, 0, "no job or reload may run while the manual entry still owns the reservation and its save is pending");
@@ -1171,6 +1189,7 @@ test("startup crash during pre-write switch enters recovery without rolling back
 
     const engine = h.createEngine();
     await engine.initialize();
+    await engine.waitSettled();
     assert.equal(engine.transaction?.phase, "recovery");
     assert.equal(h.gateBlocked, true);
     assert.equal(h.currentEmail, "acct-a@example.test");
@@ -1914,6 +1933,7 @@ test("reconciles pre-commit softSwitch draining at startup as canceled instead o
 
     const engine = h.createEngine();
     await engine.initialize();
+    await engine.waitSettled();
     assert.equal(engine.transaction?.phase, "canceled");
     assert.equal(h.gateBlocked, false);
     assert.equal(h.currentEmail, "acct-a@example.test");
@@ -1941,7 +1961,6 @@ test("softSwitch upgrades allowInterrupt to true after entering switching so pos
       listAgyPids: async () => [...h.bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null),
       isManagedLaunch: async () => true,
       bridges: () => [...h.bridges.values()],
-      setGate: (b) => { gateBlocked = b; },
       closeBridges: async () => {
         closeCalls++;
         if (closeCalls === 1) {

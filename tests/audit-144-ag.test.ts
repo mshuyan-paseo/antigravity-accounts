@@ -76,7 +76,7 @@ test("AG02/AG04: 主日志/显示级/错误日志面板入口 output 零空格�
 
 test("AG02/AG03/AG04 wiring: hostProblem/legacy 告警均经共享漏斗，安全错误摘要不携带哨兵", () => {
   const source = readFileSync(join(here, "..", "index.server.ts"), "utf8");
-  assert.match(source, /hostProblem = sanitizeDisplayText\(error instanceof Error \? error\.message : "无法初始化本机 AGY 会话保护。"\)\.slice\(0, 300\)/);
+  assert.match(source, /hostProblem = sanitizeDisplayText\(error instanceof Error \? error\.message : "无法初始化本机 AGY 会话保护。",\s*\{\s*maxLength:\s*300,\s*truncationMarker:\s*""\s*\}\)/);
   assert.equal((source.match(/hostProblem = sanitizeDisplayText\(/g) ?? []).length, 2, "launchReady and retry catch both sanitized");
   assert.match(source, /console\.warn\(sanitizeLogText\(\s*`\[antigravity-accounts\] restored legacy launch override/);
   assert.ok(!/console\.warn\(\s*`\[antigravity-accounts\] restored legacy launch override/.test(source), "no raw backup warn");

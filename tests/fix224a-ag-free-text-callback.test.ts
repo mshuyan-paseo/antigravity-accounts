@@ -1,174 +1,145 @@
 /**
- * Dispatch 224-A / AG-01 stage 2 (after 224-M master callback):
- * `maskEmails` must delegate free-text email recognition to the shared master's unique scanner
- * with `emailPlaceholder: (address) => maskEmail(address)`; the local ASCII EMAIL_IN_TEXT regex
- * is deleted. Structured single-account fields keep using maskEmail exactly once (stage-1 boundary).
- *
- * Contract assertions below distinguish:
- *   - every recognized address is replaced by the partial mask returned by maskEmail, punctuation
- *     and surrounding prose preserved (short, quoted/escaped, atext, EAI, IDN/version-like domains,
- *     IPv4/IPv6 literals -> no IP);
- *   - long local parts stay intact as `aaa***aa@…` because `***` breaks the long-secret run;
- *   - a multi-label domain with total length ≥32 but every label <32 survives whole;
- *   - per the finalized 224-M contract, a single contiguous domain-label run ≥32 characters is
- *     deliberately still handled by the subsequent long-secret heuristic → `[REDACTED]` in that
- *     label only, while the masked local part and remaining labels are preserved. This is expected
- *     safety behavior, not a defect and not an exception for callback output.
+ * 229-1/U3 更新（原 224-A/AG-01 阶段二回调测试）：
+ * 新母版邮箱默认整段遮蔽且忽略回调；notifications.maskEmails 删除旧 emailPlaceholder 回调，
+ * 自由文本详情改用母版默认 `[邮箱已隐藏]`（整段、不可辨认本地部/域名/IP）；结构化账号字段
+ * priorEmail/targetEmail/quota.email 仍由独立 maskEmail 部分打码（见 notification-email-mask 测试）。
+ * 旧“部分打码/长标签保留”正向断言已按新母版实际输出更新；隐私 mustNotContain 断言全部保留并加强。
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath, URL } from "node:url";
 import type { PluginNotificationSendInput, PluginNotificationSendResult } from "@getpaseo/plugin/server";
-import { AccountNotifier, maskEmails } from "../server/notifications.ts";
+import { AccountNotifier, maskEmail, maskEmails } from "../server/notifications.ts";
 
-test("224-A/AG-01(2) free text via master callback: short locals and sentence punctuation", () => {
-  assert.equal(maskEmails("见 alice@example.com、bob@example.org。"), "见 a***@example.com、b***@example.org。");
-  assert.equal(
-    maskEmails("已排除 alice@example.com，改为切换到 bob@example.org。"),
-    "已排除 a***@example.com，改为切换到 b***@example.org。",
-  );
+const WHOLE = "[邮箱已隐藏]";
+
+test("229-1/U3 free text via master whole-mask: short locals and sentence punctuation", () => {
+  assert.equal(maskEmails("见 alice@example.com、bob@example.org。"), `见 ${WHOLE}、${WHOLE}。`);
+  assert.equal(maskEmails("已排除 alice@example.com，改为切换到 bob@example.org。"), `已排除 ${WHOLE}，改为切换到 ${WHOLE}。`);
   assert.equal(
     maskEmails("a@b.cc / x.y@example.test. / first.last+tag@sub.example.co.uk / other@example.test"),
-    "a***@b.cc / x***@example.test. / fir***ag@sub.example.co.uk / o***@example.test",
-    "short/long ASCII locals all masked; trailing sentence dot stays outside the address",
+    `${WHOLE} / ${WHOLE} / ${WHOLE} / ${WHOLE}`,
   );
   assert.equal(maskEmails("no address here"), "no address here");
+  for (const fragment of ["alice", "bob", "example.com", "example.org", "b.cc", "example.test", "example.co.uk"]) {
+    assert.ok(!maskEmails("a@b.cc / x.y@example.test. / first.last+tag@sub.example.co.uk / other@example.test").includes(fragment));
+  }
 });
 
-test("224-A/AG-01(2) free text via master callback: quoted local with space, internal @ and escaped quote; atext punctuation", () => {
+test("229-1/U3 free text via master whole-mask: quoted local with space, internal @ and escaped quote; atext punctuation", () => {
   assert.equal(
     maskEmails('引号一 "alice ops"@example.com 与 "a@b"@example.com 与 "al\\"ice"@example.org 结束。'),
-    '引号一 "ali***ps"@example.com 与 "a***"@example.com 与 "al\\***ce"@example.org 结束。',
-    "quoted local parts are one address each (internal @ never splits), masked inside balanced quotes, prose untouched",
+    `引号一 ${WHOLE} 与 ${WHOLE} 与 ${WHOLE} 结束。`,
   );
   assert.equal(
     maskEmails("atext: a&b@example.com / alice&bob@example.com / alice!@example.com"),
-    "atext: a***@example.com / ali***ob@example.com / ali***e!@example.com",
-    "RFC 5322 atext punctuation is recognized as part of the local part by the master scanner",
+    `atext: ${WHOLE} / ${WHOLE} / ${WHOLE}`,
   );
+  const out = maskEmails('引号一 "alice ops"@example.com 与 "a@b"@example.com 与 "al\\"ice"@example.org 结束。');
+  for (const fragment of ["alice ops", '"a@b"', "alIce", "al\\\"ice", "example.com", "example.org"]) assert.ok(!out.includes(fragment), out);
 });
 
-test("224-A/AG-01(2) free text via master callback: EAI, mixed-script IDN and version-prefixed real domains", () => {
+test("229-1/U3 free text via master whole-mask: EAI, mixed-script IDN and version-prefixed real domains", () => {
   assert.equal(
     maskEmails("EAI: 用户@example.com；张三丰测试账号@例子.公司；alice@example.中国。"),
-    "EAI: 用***@example.com；张三丰***账号@例子.公司；a***@example.中国。",
+    `EAI: ${WHOLE}；${WHOLE}；${WHOLE}。`,
   );
   assert.equal(
     maskEmails("IDN: alice@vermögensberater.example.com 与 alice@example.vermögensberater 与 alice@例子.公司。"),
-    "IDN: a***@vermögensberater.example.com 与 a***@example.vermögensberater 与 a***@例子.公司。",
-    "mixed-script IDN labels stay readable as the preserved domain",
+    `IDN: ${WHOLE} 与 ${WHOLE} 与 ${WHOLE}。`,
   );
   assert.equal(
     maskEmails("版本: 见 alice@v1.2.3-rc.example.com 与 v1.2.3-rc.example.com 与 bob@example.org。"),
-    "版本: 见 a***@v1.2.3-rc.example.com 与 v1.2.3-rc.example.com 与 b***@example.org。",
-    "a real address under a version-like prefix is recognized whole and masked; the bare version string is untouched",
+    `版本: 见 ${WHOLE} 与 v1.2.3-rc.example.com 与 ${WHOLE}。`,
+    "真实地址整段遮蔽；裸版本坐标不是邮箱仍原样可读",
   );
+  for (const fragment of ["用户", "张三丰", "alice", "bob", "vermögensberater", "例子.公司", "example.中国", "example.org"]) {
+    assert.ok(!maskEmails("EAI: 用户@example.com；张三丰测试账号@例子.公司；alice@example.中国。 IDN: alice@vermögensberater.example.com alice@example.vermögensberater alice@例子.公司。").includes(fragment));
+  }
 });
 
-test("224-A/AG-01(2) free text via master callback: IPv4/IPv6 domain literals never expose an IP", () => {
+test("229-1/U3 free text via master whole-mask: IPv4/IPv6 domain literals never expose an IP", () => {
   const out = maskEmails("IP: 已排除 alice@[192.168.1.1]，改用 bob@[IPv6:2001:db8::1]。");
-  assert.equal(out, "IP: 已排除 a***@[域名已隐藏]，改用 b***@[域名已隐藏]。");
-  for (const fragment of ["alice", "bob", "192.168", "168.1", "2001", "db8", "IPv6"]) {
+  assert.equal(out, `IP: 已排除 ${WHOLE}，改用 ${WHOLE}。`);
+  for (const fragment of ["alice", "bob", "192.168", "168.1", "2001", "db8", "IPv6", "bob@"]) {
     assert.ok(!out.includes(fragment), `leaked ${fragment}: ${out}`);
   }
   assert.ok(!/\d/.test(out), "no digits from either literal survive: " + out);
 });
 
-test("224-A/AG-01(2) free text via master callback: long local parts ≥32 and multi-label domains with each label <32 stay intact", () => {
+test("229-1/U3 free text via master whole-mask: long locals and multi-label domains all masked whole (no local/domain fragments)", () => {
   const local32 = "a".repeat(32);
   const local40 = "a".repeat(40);
   const local64 = "a".repeat(64);
-  const longLocals = maskEmails(
-    `长本地: ${local32}@example.com 与 ${local40}@example.com 与 ${local64}@example.com 与 "${local40}"@example.com`,
-  );
-  assert.equal(
-    longLocals,
-    '长本地: aaa***aa@example.com 与 aaa***aa@example.com 与 aaa***aa@example.com 与 "aaa***aa"@example.com',
-    "*** breaks the long-secret run so maskEmail's own partial mask is not mangled by the follow-up heuristic",
-  );
-  assert.ok(!longLocals.includes("[REDACTED]"));
-  for (const raw of [local32, local40, local64]) assert.ok(!longLocals.includes(raw));
+  const raw = `长本地: ${local32}@example.com 与 ${local40}@example.com 与 ${local64}@example.com 与 "${local40}"@example.com`;
+  const out = maskEmails(raw);
+  assert.equal(out, `长本地: ${WHOLE} 与 ${WHOLE} 与 ${WHOLE} 与 ${WHOLE}`);
+  assert.ok(!out.includes("[REDACTED]") && !out.includes("***"));
+  for (const fragment of [local32, local40, local64, "example.com", "aaa***"]) assert.ok(!out.includes(fragment), `leaked ${fragment}: ${out}`);
 
-  assert.equal(
-    maskEmails("多标签: alice@abcdefghij.klmnopqrst.uvwxyzabcd.example.com 完。"),
-    "多标签: a***@abcdefghij.klmnopqrst.uvwxyzabcd.example.com 完。",
-    "total domain length is ≥32 but each dot-separated label is <32: the preserved domain is complete",
-  );
+  assert.equal(maskEmails("多标签: alice@abcdefghij.klmnopqrst.uvwxyzabcd.example.com 完。"), `多标签: ${WHOLE} 完。`);
   const label31 = "b".repeat(31);
-  assert.equal(
-    maskEmails(`边界31: alice@${label31}.example.com 完。`),
-    `边界31: a***@${label31}.example.com 完。`,
-    "31-character label is below the long-secret threshold and stays complete",
-  );
-});
-
-test("224-A/AG-01(2) free text via master callback: single contiguous domain-label run ≥32 follows the finalized long-secret contract → [REDACTED]", () => {
-  const label32 = "b".repeat(32);
-  const label40 = "b".repeat(40);
-  const local40 = "a".repeat(40);
-  assert.equal(
-    maskEmails(`长标签32: alice@${label32}.example.com 完。`),
-    "长标签32: a***@[REDACTED].example.com 完。",
-    "32-char single label is a long-secret run per 224-M contract",
-  );
-  assert.equal(
-    maskEmails(`长标签40: alice@${label40}.example.com 完。`),
-    "长标签40: a***@[REDACTED].example.com 完。",
-  );
-  assert.equal(
-    maskEmails("连字符长标签: alice@long-hyphenated-domain-label-segment-xx.example.com 完。"),
-    "连字符长标签: a***@[REDACTED].example.com 完。",
-    "hyphen is inside the master long-secret character class, so the contiguous run is covered",
-  );
-  assert.equal(
-    maskEmails(`长本地+长标签: ${local40}@${label40}.example.com 完。`),
-    "长本地+长标签: aaa***aa@[REDACTED].example.com 完。",
-    "the callback-masked local part is preserved; only the ≥32 domain run is handled by the safety heuristic",
-  );
-  for (const [raw, out] of [
-    [label32, `长标签32: a***@[REDACTED].example.com 完。`],
-    [label40, `长标签40: a***@[REDACTED].example.com 完。`],
-    [local40, `长标签40: a***@[REDACTED].example.com 完。`],
-  ] as const) {
-    assert.ok(!out.includes(raw), "original long run must never appear in clear");
+  assert.equal(maskEmails(`边界31: alice@${label31}.example.com 完。`), `边界31: ${WHOLE} 完。`);
+  for (const fragment of ["abcdefghij", "klmnopqrst", "uvwxyzabcd", label31, "example.com"]) {
+    assert.ok(!maskEmails(`多标签: alice@abcdefghij.klmnopqrst.uvwxyzabcd.example.com 完。 边界31: alice@${label31}.example.com 完。`).includes(fragment));
   }
 });
 
-test("224-A/AG-01(2) real AccountNotifier failure push: explicit detail free text with mixed special forms is masked by the master callback, structured fields stay single-masked", async () => {
+test("229-1/U3 free text via master whole-mask: single contiguous long domain-label run is swallowed with the address", () => {
+  const label32 = "b".repeat(32);
+  const label40 = "b".repeat(40);
+  const local40 = "a".repeat(40);
+  assert.equal(maskEmails(`长标签32: alice@${label32}.example.com 完。`), `长标签32: ${WHOLE} 完。`);
+  assert.equal(maskEmails(`长标签40: alice@${label40}.example.com 完。`), `长标签40: ${WHOLE} 完。`);
+  assert.equal(maskEmails("连字符长标签: alice@long-hyphenated-domain-label-segment-xx.example.com 完。"), `连字符长标签: ${WHOLE} 完。`);
+  assert.equal(maskEmails(`长本地+长标签: ${local40}@${label40}.example.com 完。`), `长本地+长标签: ${WHOLE} 完。`);
+  for (const out of [
+    maskEmails(`长标签32: alice@${label32}.example.com 完。`),
+    maskEmails(`长标签40: alice@${label40}.example.com 完。`),
+    maskEmails(`长本地+长标签: ${local40}@${label40}.example.com 完。`),
+  ]) {
+    for (const raw of [label32, label40, local40, "example.com", "alice"]) assert.ok(!out.includes(raw), `leaked ${raw}: ${out}`);
+  }
+});
+
+test("229-1/U3 real AccountNotifier failure push: explicit detail free text is whole-masked; structured fields stay partial via maskEmail", async () => {
   const sent: PluginNotificationSendInput[] = [];
   const notifier = new AccountNotifier({
     send: async (input): Promise<PluginNotificationSendResult> => {
       sent.push(input);
-      return { status: "sent", notificationId: "n-ag01-callback" };
+      return { status: "sent", notificationId: "n-ag01-whole" };
     },
   });
   const detail = "复合失败: 已排除 \"alice ops\"@example.com、用户@example.org、a&b@example.test、alice@[192.168.1.1]、alice@v1.2.3-rc.example.com，改用 bob@example.net。";
   await notifier.notifyAutoSwitchResult({
-    txId: "tx-224a-ag01-callback",
+    txId: "tx-224a-ag01-whole",
     success: false,
     priorEmail: "alice@example.com",
     targetEmail: "bob@example.net",
     detail,
   });
   assert.equal(sent.length, 1);
-  assert.equal(
-    sent[0]!.body,
-    "复合失败: 已排除 \"ali***ps\"@example.com、用***@example.org、a***@example.test、a***@[域名已隐藏]、a***@v1.2.3-rc.example.com，改用 b***@example.net。",
-  );
-  for (const fragment of ["alice ops", "用户", "a&b", "192.168", "168.1", "alice@example.com", "bob@example.net"]) {
+  assert.equal(sent[0]!.body, `复合失败: 已排除 ${WHOLE}、${WHOLE}、${WHOLE}、${WHOLE}、${WHOLE}，改用 ${WHOLE}。`);
+  for (const fragment of ["alice ops", "用户", "a&b", "192.168", "168.1", "alice@example.com", "bob@example.net", "alice@v1.2.3", "a***@", "b***@"]) {
     assert.ok(!sent[0]!.body.includes(fragment), `leaked ${fragment}: ${sent[0]!.body}`);
   }
-  assert.ok(sent[0]!.body.includes("a***@v1.2.3-rc.example.com，"), "version-like real domain retains masked local + readable domain");
+
+  // 结构化账号字段仍走 maskEmail 部分打码，不经 maskEmails 二次整段遮蔽。
+  await notifier.notifyAutoSwitchResult({ txId: "tx-224a-ag01-structured", success: true, priorEmail: "alice@example.com", targetEmail: "bob@example.org" });
+  assert.equal(sent[1]!.body, "已从 a***@example.com 切换到 b***@example.org，相关会话已恢复并核对登录。");
+  assert.equal(maskEmail("first.last+tag@sub.example.co.uk"), "fir***ag@sub.example.co.uk");
 });
 
-test("224-A/AG-01(2) wiring: local EMAIL_IN_TEXT is deleted and maskEmails delegates wholly to redactPrivateText's master callback", () => {
+test("229-1/U3 wiring: local EMAIL_IN_TEXT deleted and maskEmails delegates wholly to redactPrivateText default whole-mask (no callback)", () => {
   const source = readFileSync(fileURLToPath(new URL("../server/notifications.ts", import.meta.url)), "utf8");
   assert.doesNotMatch(source, /EMAIL_IN_TEXT/, "the local ASCII email regex must be gone");
   assert.doesNotMatch(source, /\.replace\(\s*EMAIL_IN_TEXT/, "no local replacement pass may remain");
   const block = source.slice(source.indexOf("export function maskEmails"), source.indexOf("export interface AccountNotifierOptions"));
   assert.match(block, /redactPrivateText\(/, "maskEmails must call the shared master");
   assert.match(block, /redactEmails:\s*true/, "master email scanning must be enabled");
-  assert.match(block, /emailPlaceholder:\s*\(address\)\s*=>\s*maskEmail\(address\)/, "per-address partial mask must be produced by the master callback");
+  assert.ok(!block.includes("emailPlaceholder"), "legacy callback/placeholder override removed: master default whole-mask is authoritative");
+  assert.ok(!block.includes("maskEmail(address)"), "partial per-address callback removed");
+  assert.match(block, /maxLength:\s*limit\.maxLength/, "cap delegated to master maxLength");
   assert.doesNotMatch(block, /safe\.replace|\.replace\(/, "maskEmails performs no local post-processing after the master call");
 });

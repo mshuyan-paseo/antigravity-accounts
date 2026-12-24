@@ -37,6 +37,23 @@ function makeFakeState() {
   return {
     get current() { return data; },
     async load() { return data; },
+    get isAvailable() { return true; },
+    get loadNotice() { return null; },
+    setRecoveryHandler() {},
+    async commitTransaction<T>(req: { id: string | null; from: readonly string[]; apply: (draft: PluginState, current: PluginState["transaction"]) => T }) {
+      updates += 1;
+      if (failRemaining > 0) {
+        failRemaining -= 1;
+        return { ok: false as const, reason: "io" as const, error: new Error("无法写入插件状态账本 state.json") };
+      }
+      const cloned = structuredClone(data);
+      const current = cloned.transaction;
+      const source = current ? current.phase : "none";
+      if ((req.id !== null && current?.id !== req.id) || !req.from.includes(source)) return { ok: false as const, reason: "conflict" as const };
+      const value = req.apply(cloned, current);
+      data = cloned;
+      return { ok: true as const, tx: data.transaction, value };
+    },
     async update<T>(mutator: (draft: PluginState) => { next: PluginState; result: T } | void): Promise<T | undefined> {
       updates += 1;
       if (failRemaining > 0) {
@@ -71,13 +88,12 @@ function makeDeps(state: ReturnType<typeof makeFakeState>, overrides: Partial<Tr
   const base: TransactionDeps = {
     state: state as unknown as TransactionDeps["state"],
     now: () => NOW,
-    sleep: async () => {},
+    sleep: async () => { await new Promise<void>((resolve) => setImmediate(resolve)); },
     readCurrentEmail: async () => "acct-a@example.test",
     writeAccountCredential: async () => {},
     listAgyPids: async () => [],
     isManagedLaunch: async () => true,
     bridges: () => [] as BridgeSnapshot[],
-    setGate: () => {},
     closeBridges: async () => [],
     listSessions: async () => [] as ManagedSessionSummary[],
     fetchAgent: async () => null as AgentDetail | null,
@@ -117,7 +133,14 @@ test("G3-01: a state-write failure inside the switch job never escapes as unhand
   process.on("unhandledRejection", handler);
   try {
     await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false });
-    state.failNextUpdates(100);
+    state.failNextUpdates(1000);
+    // 229-3：磁盘持续失败时第三类 recovery 提交持续重试并保持“正在重试”提示，不丢事务/不崩溃。
+    const deadline = Date.now() + 3000;
+    while (engine.persistenceNotice?.kind !== "retrying" && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    assert.equal(engine.persistenceNotice?.kind, "retrying");
+    state.failNextUpdates(0);
     await waitForSettled(engine);
     assert.equal(unhandled.length, 0, `switch job must not leak an unhandledRejection: ${unhandled.map(String).join("; ")}`);
     assert.equal(engine.transaction?.phase, "recovery", "transaction must fall to a recoverable state");
@@ -137,8 +160,14 @@ test("G3-01: when the recovery persist succeeds the recoverable transaction is d
   process.on("unhandledRejection", handler);
   try {
     await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false });
-    // Only the job's own write fails; the recovery persist (a later update) succeeds.
-    state.failNextUpdates(1);
+    // 持续失败到第三类 recovery 重试，再恢复磁盘：同一 req 重试成功并持久化 recovery。
+    state.failNextUpdates(1000);
+    const deadline = Date.now() + 3000;
+    while (engine.persistenceNotice?.kind !== "retrying" && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    assert.equal(engine.persistenceNotice?.kind, "retrying");
+    state.failNextUpdates(0);
     await waitForSettled(engine);
     assert.equal(unhandled.length, 0);
     assert.equal(engine.transaction?.phase, "recovery");

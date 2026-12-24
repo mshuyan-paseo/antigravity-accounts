@@ -40,21 +40,23 @@ runInNewContext(`${bridgeFns}\nresult = { redactDiagnostic, sanitizeLogText };`,
 const bridgeDisplay = (text: string): string => sandbox.result!.redactDiagnostic(text);
 const bridgeLog = (text: string): string => sandbox.result!.sanitizeLogText(text);
 
+// 229-1/U1 闭集标点语义更新：句末句点/连字符/省略号与粘连中文尾部随地址整段吞并（旧正向期望按新母版精确输出更新，
+// 隐私 fragments 断言保持）。模板内 [email-redacted] 为 AG 服务端占位，bridge 出口映射为 <email>。
 const MASKED_CASES: Array<[string, string]> = [
-  [`SMTP rejected ${ALICE}.`, `SMTP rejected ${ALICE}.`],
-  [`SMTP rejected ${ALICE}-`, `SMTP rejected ${ALICE}-`],
-  [`SMTP rejected ${ALICE}...`, `SMTP rejected ${ALICE}...`],
-  [`**${ALICE}.**`, `**${ALICE}.**`],
-  ["`" + ALICE + ".`", "`" + ALICE + ".`"],
-  [`联系 ${ALICE}.谢谢`, `联系 ${ALICE}.谢谢`],
-  [`“${ALICE}.”`, `“${ALICE}.”`],
-  [`first ${ALICE}. second ${BOB}- done`, `first ${ALICE}. second ${BOB}- done`],
-  [`o'brien@example.com.`, `o'brien@example.com.`],
-  [`alice!@example.com.`, `alice!@example.com.`],
-  [`contact ${LONG_LOCAL}.`, `contact ${LONG_LOCAL}.`],
-  [`contact ${LONG_LOCAL64}.`, `contact ${LONG_LOCAL64}.`],
-  [`contact ${LONG_LABEL}.`, `contact ${LONG_LABEL}.`],
-  [`user@163.com.`, `user@163.com.`],
+  [`SMTP rejected ${ALICE}.`, "SMTP rejected [email-redacted]"],
+  [`SMTP rejected ${ALICE}-`, "SMTP rejected [email-redacted]"],
+  [`SMTP rejected ${ALICE}...`, "SMTP rejected [email-redacted]"],
+  [`**${ALICE}.**`, "[email-redacted]"],
+  ["`" + ALICE + ".`", "[email-redacted]`"],
+  [`联系 ${ALICE}.谢谢`, "联系 [email-redacted]"],
+  [`“${ALICE}.”`, "“[email-redacted]”"],
+  [`first ${ALICE}. second ${BOB}- done`, "first [email-redacted] second [email-redacted] done"],
+  [`o'brien@example.com.`, "[email-redacted]"],
+  [`alice!@example.com.`, "[email-redacted]"],
+  [`contact ${LONG_LOCAL}.`, "contact [email-redacted]"],
+  [`contact ${LONG_LOCAL64}.`, "contact [email-redacted]"],
+  [`contact ${LONG_LABEL}.`, "contact [email-redacted]"],
+  [`user@163.com.`, "[email-redacted]"],
 ];
 
 function assertMasked(out: string, label: string, placeholder: string): void {
@@ -66,8 +68,7 @@ function assertMasked(out: string, label: string, placeholder: string): void {
 }
 
 test("EMAIL-01 (215-A): AG maskEmails/sanitizeLogText/sanitizeDisplayText mask sentence-final/dash/ellipsis/Markdown/CJK and long-label emails whole", () => {
-  for (const [raw, expectedAddress] of MASKED_CASES) {
-    const expected = expectedAddress.replace(LONG_LOCAL64, "[email-redacted]").replace(LONG_LOCAL, "[email-redacted]").replace(ALICE, "[email-redacted]").replace(BOB, "[email-redacted]").replace("o'brien@example.com", "[email-redacted]").replace("alice!@example.com", "[email-redacted]").replace(LONG_LABEL, "[email-redacted]").replace("user@163.com", "[email-redacted]");
+  for (const [raw, expected] of MASKED_CASES) {
     for (const [label, fn] of [["maskEmails", maskEmails], ["sanitizeLogText", sanitizeLogText], ["sanitizeDisplayText", sanitizeDisplayText]] as const) {
       const out = fn(raw);
       assert.equal(out, expected, `${label} exact masked output for ${raw}`);
@@ -85,10 +86,26 @@ test("EMAIL-01 (215-A): AG maskEmails/sanitizeLogText/sanitizeDisplayText mask s
   }
 });
 
-test("EMAIL-01 (215-A): AG funnels keep asset multipliers and semver package coordinates readable", () => {
+test("EMAIL-01 (215-A): AG funnels keep semver package coordinates readable; 229-1/U2 masks asset multipliers whole", () => {
+  const maskedAssets: Array<[string, string]> = [
+    ["Cannot decode icon@2x.webp or sprite@3x.png", "Cannot decode [email-redacted] or [email-redacted]"],
+    ["Cannot decode assets/icon@2x.png", "Cannot decode [email-redacted]"],
+  ];
+  for (const [raw, expected] of maskedAssets) {
+    for (const [label, fn] of [["maskEmails", maskEmails], ["sanitizeLogText", sanitizeLogText], ["sanitizeDisplayText", sanitizeDisplayText]] as const) {
+      const out = fn(raw);
+      assert.equal(out, expected, `${label} masks asset email-shape per U2: ${raw}`);
+      assert.ok(!out.includes("icon") && !out.includes("sprite") && !out.includes("@2x") && !out.includes("@3x") && !out.includes(".webp") && !out.includes(".png"), `${label} no asset fragment: ${out}`);
+      assert.equal(fn(out), out, `${label} idempotent for asset case`);
+    }
+    for (const [label, fn] of [["bridge redactDiagnostic", bridgeDisplay], ["bridge sanitizeLogText", bridgeLog]] as const) {
+      const out = fn(raw);
+      assert.equal(out, expected.replaceAll("[email-redacted]", "<email>"), `${label} masks asset email-shape per U2: ${raw}`);
+      assert.ok(!out.includes("icon") && !out.includes("sprite") && !out.includes("@2x") && !out.includes("@3x"), `${label} no asset fragment: ${out}`);
+      assert.equal(fn(out), out, `${label} idempotent for asset case`);
+    }
+  }
   const readable = [
-    "Cannot decode icon@2x.webp or sprite@3x.png",
-    "Cannot decode assets/icon@2x.png",
     "Cannot resolve package left-pad@1.3.0-rc from registry",
     "mypkg@1.2.3-rc.1",
   ];
@@ -126,13 +143,13 @@ test("EMAIL-01 (215-A): AG runtime bridge caps stay 180/200 and keep trailing pu
     const display = bridgeDisplay(raw);
     assert.ok(display.length <= 180, `bridge display bounded at ${prefixLength}: ${display.length}`);
     const logged = bridgeLog(raw);
-    assert.ok(logged.length <= 201, `bridge log bounded at ${prefixLength}: ${logged.length}`);
+    assert.ok(logged.length <= 200, `bridge log bounded at ${prefixLength}: ${logged.length}`);
     for (const [label, out] of [["display", display], ["log", logged]] as const) {
       for (const fragment of ["alice", "example.com", "example.co", "@ex", "lice@", "e.com"]) {
         assert.ok(!out.includes(fragment), `bridge ${label} prefixLength=${prefixLength} leaked ${fragment}: ${out}`);
       }
     }
   }
-  assert.equal(bridgeDisplay(`SMTP rejected ${ALICE}.`), "SMTP rejected <email>.");
-  assert.equal(bridgeLog(`SMTP rejected ${ALICE}.`), "SMTP rejected <email>.");
+  assert.equal(bridgeDisplay(`SMTP rejected ${ALICE}.`), "SMTP rejected <email>");
+  assert.equal(bridgeLog(`SMTP rejected ${ALICE}.`), "SMTP rejected <email>");
 });

@@ -6,15 +6,15 @@ import { renameAtomic } from "./runtime-paths.ts";
 import { sanitizeLogText } from "./error-log.ts";
 
 /**
- * R37 (dispatch 107-C): cross-plugin switch guard file, the single authority the
- * session-workbench goal engine reads to defer its synthetic continuations while a real
- * account switch is in flight. The file carries ONLY coordination state (phase, gate,
- * agent id lists) — never emails, tokens, or credentials. Atomic tmp+rename writes reuse
- * renameAtomic (win32 transient-lock retry); a serialized lane keeps concurrent updates
- * ordered; identical content is throttled to the heartbeat interval while state changes
- * land immediately; write failures degrade to one sanitized warning and never crash the
- * switch flow. dispose() writes the idle release state so a plugin reload/stop can never
- * wedge the downstream goal engine (readers additionally fail open on stale/dead files).
+ * 229-3：跨插件守卫文件与写入器。
+ *
+ * - 文件仍是 `<dataDir>/switch-guard.json` 的 version:1 契约，零邮箱/零凭据；session-workbench 读取器不改。
+ * - 所有相位/闸门/白名单来自已提交账本投影：`gateOf` / `projectGuard` 为纯函数，`SwitchPublisher` 是唯一发布者。
+ * - `SwitchGuardWriter` 改为“最新期望 #desired / 磁盘已确认 #confirmed{key,writtenAt}”对齐器：
+ *   无队列、无 ticket、无内容相等占位；写期间新期望只覆盖 #desired，结束后只对齐最新；
+ *   失败保留待写并按 250 ms 起倍增上限 5 s 退避；dispose 清定时器且仅当仍拥有文件时写一次释放文档。
+ * - 日志继续走仓库共享 sanitizeLogText：首条 + 每 10 条 `switch-guard write failed (non-fatal) (xN): <≤200>`，
+ *   成功后记 `switch-guard write recovered after N consecutive failure(s)` 并清零。
  */
 
 export interface SwitchGuardFile {
@@ -29,17 +29,7 @@ export interface SwitchGuardFile {
   pendingResumeAgentIds: string[];
   txId: string | null;
   updatedAt: number;
-  /**
-   * 派单 109-B（F4）：全账号耗尽进入选举 wait（无切号事务、闸门开）且存在已确认待续跑时
-   * 为 true——读侧据此诚实展示「等待账号额度恢复」而非假黄「接力中」。可选字段，保持
-   * version 1 向后兼容（旧读侧忽略未知字段，旧文件缺省按 false）。零凭据零邮箱。
-   */
   quotaWaiting?: boolean;
-  /**
-   * 派单 145-A（design-goal-state-machine §4.5 第 9 条）：最近一次确实换到另一个账号且切号事务
-   * 成功的持久事实。id 只用事务编号、at 为事务成功时间；绝不含账号名/邮箱。可选字段，
-   * version 1 与既有字段不变；只在成功切号时更新，失败/恢复关闸/续跑/dispose/重启均原样保留。
-   */
   lastSwitch?: SwitchGuardLastSwitch;
 }
 
@@ -51,22 +41,51 @@ export interface SwitchGuardLastSwitch {
 }
 
 /** Transaction phases that constrain the goal engine while the switch is in flight. */
-const ACTIVE_TX_PHASES: readonly string[] = ["draining", "switching", "reloading", "resuming", "recovery"];
+export const ACTIVE_TX_PHASES: readonly string[] = ["draining", "switching", "reloading", "resuming", "recovery"];
 
-export interface SwitchGuardStateInput {
-  inFlight: boolean;
-  txPhase: string | null | undefined;
-  txId: string | null;
-  gateBlocked: boolean;
-  allowedAgentIds: readonly string[];
-  isResuming: boolean;
-  pendingResumeAgentIds: readonly string[];
-  /** 派单 109-B（F4）：选举 decision.action==="wait" 且 pressure==="exhausted"（全账号耗尽）。 */
+export type TxPhase = "draining" | "switching" | "reloading" | "resuming" | "recovery" | "canceled" | "ready";
+export type StartupCredential = "target" | "other" | "unknown";
+
+export interface TxOutcomeView {
+  email: string | null;
+  verified: boolean;
+  skipped?: boolean;
+  reason?: string;
+}
+
+/** 投影/发布只读取已提交事务的这些字段；仓库完整 SwitchTransaction 可直接结构化传入。 */
+export interface CommittedTxView {
+  id: string;
+  phase: TxPhase;
+  accountId?: string;
+  targetEmail?: string;
+  priorEmail?: string | null;
+  originPriorAccountId?: string;
+  originPriorEmail?: string | null;
+  excludedAccountIds?: readonly string[];
+  ids: readonly string[];
+  outcomes: Readonly<Record<string, TxOutcomeView>>;
+  completedAt?: number;
+  startedAt?: number;
+  detail?: string;
+}
+
+/** 投给闸门应用器的完整命令（生产：broker.setGate(blocked,{allowAgentIds})）。 */
+export interface GateCommand {
+  blocked: boolean;
+  allowAgentIds: string[];
+}
+
+export interface GateViewInput {
+  tx: CommittedTxView | null;
+  /** 仅 recovery 白名单判定；缺省 "unknown"（严格无白名单）。 */
+  startupCredential?: StartupCredential;
+}
+
+export interface ProjectionView extends GateViewInput {
+  resuming?: boolean;
+  pendingResumeAgentIds?: readonly string[];
   quotaWaiting?: boolean;
-  /**
-   * 派单 120-B（AG-01）：非活动态（关闭自动切号 / current-state-unverified / 自动切号退避期）下
-   * 抑制误导性的 pendingResumeAgentIds，避免下游目标引擎长期锁在等待态。真实活动态下忽略。
-   */
   suppressIdlePendingResumes?: boolean;
 }
 
@@ -77,37 +96,100 @@ export interface SwitchGuardState {
   allowedAgentIds: string[];
   pendingResumeAgentIds: string[];
   txId: string | null;
-  /** 派单 109-B（F4）：仅全耗尽 wait + 已确认待续跑且无任何真实切号/关闸/续跑进行中为 true。 */
   quotaWaiting: boolean;
 }
 
 /**
- * Pure derivation of the guard state from the switch engine/broker authority.
- * Anti-wedge boundary: an election `wait` (every account exhausted, no switch transaction,
- * gate open) and idle unconfirmed quota-notices keep active=false — only a real switch
- * transaction, a closed gate, an in-flight job, a running resume round, or confirmed
- * pending resumes constrain the goal engine.
+ * 修订后的派生输入：删除 inFlight（互斥锁/in-flight job 不参与忙碌判定）。
+ * 保留该导出供纯投影单测/兼容调用；生产发布走 projectGuard（只读已提交事务与显示输入）。
  */
-export function deriveSwitchGuardState(input: SwitchGuardStateInput): SwitchGuardState {
+export interface SwitchGuardStateInput {
+  txPhase?: string | null | undefined;
+  txId?: string | null;
+  gateBlocked?: boolean;
+  allowedAgentIds?: readonly string[];
+  isResuming?: boolean;
+  pendingResumeAgentIds?: readonly string[];
+  quotaWaiting?: boolean;
+  suppressIdlePendingResumes?: boolean;
+}
+
+/** 已提交事务中“已验证且非跳过”的会话 id：去重并按字典序排序。 */
+export function verifiedOf(tx: CommittedTxView | null): string[] {
+  if (!tx) return [];
+  const verified = new Set<string>();
+  for (const id of tx.ids) {
+    const outcome = tx.outcomes[id];
+    if (outcome && outcome.verified === true && outcome.skipped !== true) verified.add(id);
+  }
+  return [...verified].sort();
+}
+
+function isActiveTx(tx: CommittedTxView | null): tx is CommittedTxView {
+  return tx !== null && ACTIVE_TX_PHASES.includes(tx.phase);
+}
+
+function isRecoveryTrusted(tx: CommittedTxView, startupCredential: StartupCredential | undefined): boolean {
+  if ((startupCredential ?? "unknown") !== "target") return false;
+  const accountId = tx.accountId;
+  if (typeof accountId === "string" && accountId.length > 0) {
+    const excluded = tx.excludedAccountIds ?? [];
+    if (excluded.includes(accountId)) return false;
+  }
+  return true;
+}
+
+/** 闸门纯函数：只有已提交事务相位（及 recovery 的已提交 verified 证据/凭据信任/排除标记）决定 blocked 与白名单。 */
+export function gateOf(view: GateViewInput): GateCommand {
+  const tx = view.tx;
+  if (!tx) return { blocked: false, allowAgentIds: [] };
+  switch (tx.phase) {
+    case "ready":
+    case "canceled":
+      return { blocked: false, allowAgentIds: [] };
+    case "draining":
+    case "switching":
+      return { blocked: true, allowAgentIds: [] };
+    case "reloading":
+    case "resuming":
+      return { blocked: true, allowAgentIds: verifiedOf(tx) };
+    case "recovery":
+      return { blocked: true, allowAgentIds: isRecoveryTrusted(tx, view.startupCredential) ? verifiedOf(tx) : [] };
+    default: {
+      const unexpected: never = tx.phase;
+      throw new Error("unknown committed transaction phase: " + String(unexpected));
+    }
+  }
+}
+
+function composeGuardState(input: {
+  txPhase: string | null | undefined;
+  txId: string | null;
+  gateBlocked: boolean;
+  allowedAgentIds: readonly string[];
+  resuming: boolean;
+  pendingResumeAgentIds: readonly string[];
+  quotaWaiting?: boolean;
+  suppressIdlePendingResumes?: boolean;
+}): SwitchGuardState {
   const txPhaseActive = typeof input.txPhase === "string" && ACTIVE_TX_PHASES.includes(input.txPhase);
-  const active = input.inFlight || txPhaseActive || input.gateBlocked || input.isResuming;
+  const gateBlocked = Boolean(input.gateBlocked);
+  const resuming = Boolean(input.resuming);
+  const active = txPhaseActive || gateBlocked || resuming;
   let phase: SwitchGuardPhase = "idle";
   if (active) {
     if (txPhaseActive) phase = input.txPhase as SwitchGuardPhase;
-    else if (input.isResuming) phase = "resuming";
-    else if (input.gateBlocked) phase = "recovery";
+    else if (resuming) phase = "resuming";
+    else if (gateBlocked) phase = "recovery";
     else phase = "switching";
   }
   const rawPending = [...new Set(input.pendingResumeAgentIds)].sort();
-  // AG-01：仅非活动态且明确抑制时清空等待名单；真实切号/关闸/续跑进行中始终透传。
-  const pendingResumeAgentIds = !active && !input.gateBlocked && input.suppressIdlePendingResumes ? [] : rawPending;
-  // 派单 109-B（F4）：任何真实切号/关闸/恢复/续跑进行中（active 或 gateBlocked）自动 false，
-  // 仅「全耗尽 wait + 闸门开 + 已确认待续跑」诚实标记 quotaWaiting。
-  const quotaWaiting = !active && !input.gateBlocked && Boolean(input.quotaWaiting) && pendingResumeAgentIds.length > 0;
+  const pendingResumeAgentIds = !active && !gateBlocked && input.suppressIdlePendingResumes ? [] : rawPending;
+  const quotaWaiting = !active && !gateBlocked && Boolean(input.quotaWaiting) && pendingResumeAgentIds.length > 0;
   return {
     active,
     phase,
-    gateBlocked: input.gateBlocked,
+    gateBlocked,
     allowedAgentIds: [...input.allowedAgentIds].sort(),
     pendingResumeAgentIds,
     txId: input.txId,
@@ -115,20 +197,79 @@ export function deriveSwitchGuardState(input: SwitchGuardStateInput): SwitchGuar
   };
 }
 
+/** 修订后的通用派生（无 inFlight）：保留原导出名供纯投影测试；生产统一用 projectGuard。 */
+export function deriveSwitchGuardState(input: SwitchGuardStateInput): SwitchGuardState {
+  return composeGuardState({
+    txPhase: input.txPhase ?? null,
+    txId: input.txId ?? null,
+    gateBlocked: Boolean(input.gateBlocked),
+    allowedAgentIds: input.allowedAgentIds ?? [],
+    resuming: Boolean(input.isResuming),
+    pendingResumeAgentIds: input.pendingResumeAgentIds ?? [],
+    quotaWaiting: input.quotaWaiting,
+    suppressIdlePendingResumes: input.suppressIdlePendingResumes,
+  });
+}
+
+/** 守卫纯投影：active 只由已提交活动事务 / 已提交闸门关闭 / 续跑轮决定；ready/canceled 无续跑轮一律 inactive idle。 */
+export function projectGuard(view: ProjectionView): SwitchGuardState {
+  const tx = view.tx;
+  const gate = gateOf({ tx, startupCredential: view.startupCredential });
+  return composeGuardState({
+    txPhase: isActiveTx(tx) ? tx.phase : null,
+    txId: tx?.id ?? null,
+    gateBlocked: gate.blocked,
+    allowedAgentIds: gate.allowAgentIds,
+    resuming: Boolean(view.resuming),
+    pendingResumeAgentIds: view.pendingResumeAgentIds ?? [],
+    quotaWaiting: view.quotaWaiting,
+    suppressIdlePendingResumes: view.suppressIdlePendingResumes,
+  });
+}
+
 export interface SwitchGuardWriterOptions {
   epoch?: string;
   pid?: number;
   now?: () => number;
-  /** Identical-content heartbeat throttle (default 30s, aligned with the idle tick). */
+  /** 相同内容心跳节流间隔，默认 30 s（与 tick 对齐）。 */
   heartbeatThrottleMs?: number;
   log?: (message: string) => void;
   renameFn?: (from: string, to: string) => Promise<void>;
   sleepFn?: (ms: number) => Promise<void>;
   platform?: NodeJS.Platform;
+  /** 写失败后的后台退避：第 n 次连续失败后的等待（默认 min(5000, 250·2^(n-1))）。 */
+  retryBackoffMs?: (failureCount: number) => number;
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  /** 默认 true；纯单测可关（此时仅由 update/recordSuccessfulSwitch 驱动重试）。 */
+  autoRetry?: boolean;
 }
 
-/** Reads only the optional persisted fact from an existing guard file; missing/corrupt/invalid → absent. */
-function readPersistedLastSwitch(filePath: string): SwitchGuardLastSwitch | undefined {
+export interface SwitchGuardWriterStatus {
+  desiredKey: string | null;
+  confirmedKey: string | null;
+  pending: boolean;
+  inFlight: boolean;
+  waitingRetry: boolean;
+  failures: number;
+}
+
+interface DesiredGuard extends SwitchGuardState {}
+interface ConfirmedWrite {
+  key: string;
+  writtenAt: number;
+}
+
+const DEFAULT_HEARTBEAT_THROTTLE_MS = 30_000;
+const MAX_LOG_MESSAGE_CHARS = 200;
+const defaultSetTimer = (callback: () => void, ms: number): unknown => setTimeout(callback, ms);
+const defaultClearTimer = (handle: unknown): void => { clearTimeout(handle as ReturnType<typeof setTimeout>); };
+const defaultLog = (message: string): void => { console.warn("[antigravity-accounts] " + message); };
+const defaultRetryBackoffMs = (failureCount: number): number =>
+  Math.min(5_000, 250 * 2 ** Math.max(0, failureCount - 1));
+
+/** 读取既有守卫文件中可选的持久成功事实；缺失/损坏/非法一律 absent（与旧行为一致）。 */
+export function readPersistedLastSwitch(filePath: string): SwitchGuardLastSwitch | undefined {
   try {
     const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { lastSwitch?: unknown };
     const value = parsed?.lastSwitch;
@@ -144,6 +285,48 @@ function readPersistedLastSwitch(filePath: string): SwitchGuardLastSwitch | unde
   return undefined;
 }
 
+function contentKey(state: SwitchGuardState, lastSwitch: SwitchGuardLastSwitch | undefined): string {
+  return JSON.stringify([
+    state.active,
+    state.phase,
+    state.gateBlocked,
+    state.allowedAgentIds,
+    state.pendingResumeAgentIds,
+    state.txId,
+    state.quotaWaiting,
+    lastSwitch?.id ?? null,
+    lastSwitch?.at ?? null,
+  ]);
+}
+
+function needsHeartbeat(state: SwitchGuardState): boolean {
+  return state.active || state.gateBlocked || state.quotaWaiting;
+}
+
+function copyState(state: SwitchGuardState): DesiredGuard {
+  return {
+    active: Boolean(state.active),
+    phase: state.phase,
+    gateBlocked: Boolean(state.gateBlocked),
+    allowedAgentIds: [...state.allowedAgentIds],
+    pendingResumeAgentIds: [...state.pendingResumeAgentIds],
+    txId: state.txId ?? null,
+    quotaWaiting: Boolean(state.quotaWaiting),
+  };
+}
+
+function releaseState(): SwitchGuardState {
+  return {
+    active: false,
+    phase: "idle",
+    gateBlocked: false,
+    allowedAgentIds: [],
+    pendingResumeAgentIds: [],
+    txId: null,
+    quotaWaiting: false,
+  };
+}
+
 export class SwitchGuardWriter {
   readonly filePath: string;
   readonly #epoch: string;
@@ -151,23 +334,29 @@ export class SwitchGuardWriter {
   readonly #now: () => number;
   readonly #throttleMs: number;
   readonly #log: (message: string) => void;
-  readonly #renameOptions: { renameFn?: (from: string, to: string) => Promise<void>; sleepFn?: (ms: number) => Promise<void>; platform?: NodeJS.Platform };
-  #lane: Promise<void> = Promise.resolve();
-  #lastWrittenContent: string | null = null;
-  #lastWriteAt = 0;
-  #queuedContent: string | null = null;
-  /**
-   * AG-1（派单 228-A）：每次真正入队分配单调递增 ticket。`#queuedContent` 只代表“最新一次入队”
-   * 的内容；只有该次写入（ticket === #latestTicket）在 finally 收尾时才可清空，早先失败的
-   * A1（同内容但旧 ticket）绝不能把后来排队中的 A2 的占位误清，从而使回退 P 被节流吞掉。
-   */
-  #latestTicket = 0;
-  #disposed = false;
-  /** AG-01（派单 134-C）：连续写失败计数——首条+每第 10 条 warn，写入成功清零并记 1 条恢复提示。 */
-  #writeFailures = 0;
-  /** 145-A：唯一成功切号事实；从既有守卫文件读回，供所有后续状态/idle 写入原样带回。 */
+  readonly #autoRetry: boolean;
+  readonly #retryBackoffMs: (failureCount: number) => number;
+  readonly #setTimer: (callback: () => void, ms: number) => unknown;
+  readonly #clearTimer: (handle: unknown) => void;
+  readonly #renameOptions: {
+    renameFn?: (from: string, to: string) => Promise<void>;
+    sleepFn?: (ms: number) => Promise<void>;
+    platform?: NodeJS.Platform;
+  };
+
+  #desired: DesiredGuard | null = null;
+  #confirmed: ConfirmedWrite | null = null;
   #lastSwitch: SwitchGuardLastSwitch | undefined;
-  #lastState: SwitchGuardState | null = null;
+  #inFlight = false;
+  #retryTimer: unknown = null;
+  #heartbeatTimer: unknown = null;
+  #waitingRetry = false;
+  #failures = 0;
+  #disposed = false;
+  #releasing = false;
+  #releasePromise: Promise<void> | null = null;
+  #idleWaiters: Array<() => void> = [];
+  #inFlightDoneWaiters: Array<() => void> = [];
 
   constructor(dataDir: string, options: SwitchGuardWriterOptions = {}) {
     this.filePath = resolve(dataDir, "switch-guard.json");
@@ -175,8 +364,12 @@ export class SwitchGuardWriter {
     this.#epoch = options.epoch ?? randomUUID();
     this.#pid = options.pid ?? process.pid;
     this.#now = options.now ?? Date.now;
-    this.#throttleMs = options.heartbeatThrottleMs ?? 30_000;
-    this.#log = options.log ?? ((message) => console.warn("[antigravity-accounts] " + message));
+    this.#throttleMs = options.heartbeatThrottleMs ?? DEFAULT_HEARTBEAT_THROTTLE_MS;
+    this.#log = options.log ?? defaultLog;
+    this.#autoRetry = options.autoRetry ?? true;
+    this.#retryBackoffMs = options.retryBackoffMs ?? defaultRetryBackoffMs;
+    this.#setTimer = options.setTimer ?? defaultSetTimer;
+    this.#clearTimer = options.clearTimer ?? defaultClearTimer;
     this.#renameOptions = {
       ...(options.renameFn ? { renameFn: options.renameFn } : {}),
       ...(options.sleepFn ? { sleepFn: options.sleepFn } : {}),
@@ -184,28 +377,258 @@ export class SwitchGuardWriter {
     };
   }
 
-  /**
-   * Enqueues one guard refresh. Identical content within the heartbeat throttle is dropped;
-   * an identical request already queued/in flight is coalesced; state changes always land.
-   * Never throws and never blocks the caller (the serialized lane absorbs failures).
-   */
+  /** 覆盖最新期望并立即尝试对齐；disposed 后忽略。无入队物化、无内容相等丢弃。 */
   update(state: SwitchGuardState): void {
     if (this.#disposed) return;
-    this.#lastState = state;
-    const content = JSON.stringify([state.active, state.phase, state.gateBlocked, state.allowedAgentIds, state.pendingResumeAgentIds, state.txId, state.quotaWaiting, this.#lastSwitch?.id ?? null, this.#lastSwitch?.at ?? null]);
+    this.#desired = copyState(state);
+    this.#clearRetryTimer();
+    this.#clearHeartbeatTimer();
+    this.#pump();
+  }
+
+  /** 记录“事务成功且确实换到另一个账号”的持久事实；同 id 幂等不重置 at；事实变化立即对齐。 */
+  recordSuccessfulSwitch(id: string, at: number = this.#now()): void {
+    if (this.#disposed) return;
+    if (typeof id !== "string" || id.trim().length === 0 || !Number.isFinite(at)) return;
+    if (this.#lastSwitch?.id === id) return;
+    this.#lastSwitch = { id, at };
+    this.#clearRetryTimer();
+    this.#clearHeartbeatTimer();
+    if (this.#desired !== null) this.#pump();
+  }
+
+  /** 等待写入器静止（无在途写且已对齐 / 无期望 / 失败已进入退避 / 已释放）；从不 reject、不主动重试。 */
+  flush(): Promise<void> {
+    if (this.#isQuiescent()) return Promise.resolve();
+    return new Promise<void>((done) => { this.#idleWaiters.push(done); });
+  }
+
+  /** 释放：清全部定时器、期望设为 idle；等在途结束后仅当仍拥有文件（磁盘 epoch 属于自己）时写一次释放文档。 */
+  dispose(): Promise<void> {
+    if (this.#releasePromise) return this.#releasePromise;
+    this.#disposed = true;
+    this.#clearRetryTimer();
+    this.#clearHeartbeatTimer();
+    this.#waitingRetry = false;
+    this.#desired = copyState(releaseState());
+    this.#releasing = true;
+    const release = (async (): Promise<void> => {
+      try {
+        if (this.#inFlight) {
+          await new Promise<void>((done) => { this.#inFlightDoneWaiters.push(done); });
+        }
+        await this.#writeReleaseOnce();
+      } finally {
+        this.#releasing = false;
+        this.#settleWaitersIfIdle();
+      }
+    })();
+    this.#releasePromise = release;
+    return release;
+  }
+
+  /** 只读诊断（测试/遥测用）。 */
+  get status(): SwitchGuardWriterStatus {
+    const desiredKey = this.#desired === null ? null : contentKey(this.#desired, this.#lastSwitch);
+    const confirmedKey = this.#confirmed?.key ?? null;
+    return {
+      desiredKey,
+      confirmedKey,
+      pending: desiredKey !== null && confirmedKey !== desiredKey,
+      inFlight: this.#inFlight,
+      waitingRetry: this.#waitingRetry,
+      failures: this.#failures,
+    };
+  }
+
+  #currentKey(): string | null {
+    if (this.#desired === null) return null;
+    return contentKey(this.#desired, this.#lastSwitch);
+  }
+
+  #isQuiescent(): boolean {
+    if (this.#inFlight || this.#releasing) return false;
+    if (this.#disposed) return true;
+    if (this.#desired === null) return true;
+    if (this.#confirmed !== null && this.#confirmed.key === this.#currentKey()) return true;
+    if (this.#waitingRetry) return true;
+    return false;
+  }
+
+  #settleWaitersIfIdle(): void {
+    if (!this.#isQuiescent()) return;
+    if (this.#idleWaiters.length === 0) return;
+    const waiters = this.#idleWaiters;
+    this.#idleWaiters = [];
+    for (const done of waiters) done();
+  }
+
+  #notifyInFlightDone(): void {
+    if (this.#inFlightDoneWaiters.length === 0) return;
+    const waiters = this.#inFlightDoneWaiters;
+    this.#inFlightDoneWaiters = [];
+    for (const done of waiters) done();
+  }
+
+  #pump(): void {
+    if (this.#inFlight || this.#disposed) {
+      this.#settleWaitersIfIdle();
+      return;
+    }
+    const desired = this.#desired;
+    if (desired === null) {
+      this.#settleWaitersIfIdle();
+      return;
+    }
     const now = this.#now();
-    // AG-01：仅真实活动态（active / gateBlocked / quotaWaiting）允许 30s 心跳保鲜 updatedAt；
-    // 非活动态相同内容绝不重写，使下游 90s resume-only TTL 真正生效。
-    const needsHeartbeat = state.active || state.gateBlocked || state.quotaWaiting;
-    // 220-A / AG-Z2-01-R1: a return to the last written state (e.g. rollback -> idle) must still
-    // be enqueued when a newer state was queued/in-flight after that write; otherwise dropping it
-    // as an identical/idle throttle would let the stale active snapshot win on disk.
-    if (content === this.#lastWrittenContent && this.#queuedContent === null &&
-        (!needsHeartbeat || now - this.#lastWriteAt < this.#throttleMs)) return;
-    if (content === this.#queuedContent) return;
-    const ticket = ++this.#latestTicket;
-    this.#queuedContent = content;
-    const file: SwitchGuardFile = {
+    const key = contentKey(desired, this.#lastSwitch);
+    const heartbeat = needsHeartbeat(desired);
+    if (this.#confirmed !== null && this.#confirmed.key === key) {
+      if (!heartbeat) {
+        this.#clearRetryTimer();
+        this.#clearHeartbeatTimer();
+        this.#waitingRetry = false;
+        this.#settleWaitersIfIdle();
+        return;
+      }
+      const elapsed = now - this.#confirmed.writtenAt;
+      // elapsed<0（时钟回拨）按到期处理，不冻结心跳。
+      if (elapsed >= 0 && elapsed < this.#throttleMs) {
+        this.#clearRetryTimer();
+        this.#waitingRetry = false;
+        this.#armHeartbeat(this.#throttleMs - elapsed);
+        this.#settleWaitersIfIdle();
+        return;
+      }
+    }
+    this.#clearRetryTimer();
+    this.#clearHeartbeatTimer();
+    this.#inFlight = true;
+    this.#waitingRetry = false;
+    const doc = this.#materialize(desired, this.#now());
+    void this.#performAttempt(key, doc);
+  }
+
+  async #performAttempt(key: string, doc: SwitchGuardFile): Promise<void> {
+    let failed = false;
+    try {
+      await this.#writeAtomic(doc);
+      this.#confirmed = { key, writtenAt: this.#now() };
+      this.#noteWriteSuccess();
+    } catch (error) {
+      failed = true;
+      this.#warn(error);
+    }
+    this.#inFlight = false;
+    this.#notifyInFlightDone();
+    if (this.#disposed) {
+      this.#settleWaitersIfIdle();
+      return;
+    }
+    const desired = this.#desired;
+    if (desired === null) {
+      this.#settleWaitersIfIdle();
+      return;
+    }
+    if (this.#currentKey() !== key) {
+      // 写期间最新期望已变（含回退 P / 事实更新）：只对齐最新，不补写任何过期中间值。
+      this.#pump();
+      return;
+    }
+    if (failed) {
+      this.#waitingRetry = true;
+      if (this.#autoRetry) this.#armRetry(this.#retryBackoffMs(this.#failures));
+      this.#settleWaitersIfIdle();
+      return;
+    }
+    if (needsHeartbeat(desired) && this.#throttleMs > 0) this.#armHeartbeat(this.#throttleMs);
+    this.#settleWaitersIfIdle();
+  }
+
+  #armRetry(ms: number): void {
+    this.#clearRetryTimer();
+    if (this.#disposed || !this.#autoRetry) return;
+    const handle = this.#setTimer(() => {
+      this.#retryTimer = null;
+      if (this.#disposed) return;
+      this.#pump();
+    }, Math.max(0, ms));
+    this.#retryTimer = handle;
+    this.#unref(handle);
+  }
+
+  #armHeartbeat(ms: number): void {
+    this.#clearHeartbeatTimer();
+    if (this.#disposed) return;
+    if (!Number.isFinite(ms)) return;
+    const handle = this.#setTimer(() => {
+      this.#heartbeatTimer = null;
+      if (this.#disposed) return;
+      this.#pump();
+    }, Math.max(0, ms));
+    this.#heartbeatTimer = handle;
+    this.#unref(handle);
+  }
+
+  #clearRetryTimer(): void {
+    if (this.#retryTimer === null) return;
+    this.#clearTimer(this.#retryTimer);
+    this.#retryTimer = null;
+  }
+
+  #clearHeartbeatTimer(): void {
+    if (this.#heartbeatTimer === null) return;
+    this.#clearTimer(this.#heartbeatTimer);
+    this.#heartbeatTimer = null;
+  }
+
+  #unref(handle: unknown): void {
+    if (handle && typeof handle === "object" && "unref" in handle) {
+      const unref = (handle as { unref?: unknown }).unref;
+      if (typeof unref === "function") unref.call(handle);
+    }
+  }
+
+  async #writeReleaseOnce(): Promise<void> {
+    try {
+      if (!this.#ownedOnDisk()) return;
+      const state = releaseState();
+      const doc = this.#materialize(state, this.#now());
+      await this.#writeAtomic(doc);
+      this.#confirmed = { key: contentKey(state, this.#lastSwitch), writtenAt: this.#now() };
+      this.#noteWriteSuccess();
+    } catch (error) {
+      this.#warn(error);
+    }
+  }
+
+  /** 释放写所有权检查：磁盘上已是另一代 epoch 时放弃，绝不覆盖新实例。 */
+  #ownedOnDisk(): boolean {
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as { epoch?: unknown };
+      if (typeof parsed?.epoch === "string" && parsed.epoch !== this.#epoch) return false;
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
+  #warn(error: unknown): void {
+    this.#failures += 1;
+    if (this.#failures !== 1 && this.#failures % 10 !== 0) return;
+    const raw = error instanceof Error ? error.message : String(error);
+    const text = sanitizeLogText(raw, { maxLength: MAX_LOG_MESSAGE_CHARS, truncationMarker: "" });
+    this.#log("switch-guard write failed (non-fatal) (x" + this.#failures + "): " + text);
+  }
+
+  #noteWriteSuccess(): void {
+    if (this.#failures === 0) return;
+    this.#log("switch-guard write recovered after " + this.#failures + " consecutive failure(s)");
+    this.#failures = 0;
+  }
+
+  #materialize(state: SwitchGuardState, updatedAt: number): SwitchGuardFile {
+    return {
       version: 1,
       provider: "antigravity",
       pid: this.#pid,
@@ -216,88 +639,10 @@ export class SwitchGuardWriter {
       allowedAgentIds: [...state.allowedAgentIds],
       pendingResumeAgentIds: [...state.pendingResumeAgentIds],
       txId: state.txId,
-      updatedAt: now,
+      updatedAt,
       quotaWaiting: state.quotaWaiting,
       ...(this.#lastSwitch ? { lastSwitch: { ...this.#lastSwitch } } : {}),
     };
-    this.#lane = this.#lane.then(async () => {
-      try {
-        await this.#writeAtomic(file);
-        this.#lastWrittenContent = content;
-        this.#lastWriteAt = this.#now();
-        this.#noteWriteSuccess();
-      } catch (error) {
-        this.#warn(error);
-      } finally {
-        // Only the newest enqueued write owns the #queuedContent slot. A failed earlier write
-        // with identical content must leave it set while later writes are still pending, so the
-        // throttle above refuses to swallow a rollback to #lastWrittenContent (P).
-        if (ticket === this.#latestTicket) this.#queuedContent = null;
-      }
-    });
-  }
-
-  /**
-   * 145-A：记录一次“事务成功且确实换到另一个账号”的切号事实。只允许 transaction 引擎的成功
-   * 落定回调调用（index.server.ts 唯一接线）；普通 update/心跳/续跑/dispose 只负责原样保留。
-   * 同一事务编号幂等（不重置原 at）；新事务成功覆盖为新事实，内容签名变化立即落盘。
-   */
-  recordSuccessfulSwitch(id: string, at: number = this.#now()): void {
-    if (this.#disposed) return;
-    if (typeof id !== "string" || id.trim().length === 0 || !Number.isFinite(at)) return;
-    if (this.#lastSwitch?.id === id) return;
-    this.#lastSwitch = { id, at };
-    if (this.#lastState) this.update(this.#lastState);
-  }
-
-  /** Awaits the serialized write lane (test/diagnostic helper; never rejects). */
-  flush(): Promise<void> {
-    return this.#lane;
-  }
-
-  /**
-   * Writes the idle release state after the pending lane settles, so a plugin reload/stop
-   * never leaves the goal engine locked. Best-effort: a failing final write degrades to one
-   * sanitized warning (readers fail open on the dead pid / stale heartbeat anyway).
-   */
-  dispose(): Promise<void> {
-    if (this.#disposed) return this.#lane;
-    this.#disposed = true;
-    const idle: SwitchGuardFile = {
-      version: 1,
-      provider: "antigravity",
-      pid: this.#pid,
-      epoch: this.#epoch,
-      active: false,
-      phase: "idle",
-      gateBlocked: false,
-      allowedAgentIds: [],
-      pendingResumeAgentIds: [],
-      txId: null,
-      updatedAt: this.#now(),
-      quotaWaiting: false,
-      ...(this.#lastSwitch ? { lastSwitch: { ...this.#lastSwitch } } : {}),
-    };
-    this.#lane = this.#lane.then(async () => {
-      await this.#writeAtomic(idle);
-      this.#noteWriteSuccess();
-    }).catch((error) => { this.#warn(error); });
-    return this.#lane;
-  }
-
-  #warn(error: unknown): void {
-    // AG-01：与 tick readEmail / dsh createFailureThrottle 同型节流——持续写失败不再每次刷 warn。
-    this.#writeFailures += 1;
-    if (this.#writeFailures !== 1 && this.#writeFailures % 10 !== 0) return;
-    // AG-R1（派单 140-A）：漏斗升级 sanitizeLogText（含主目录归一），先脱敏后限长。
-    const text = sanitizeLogText(error instanceof Error ? error.message : String(error)).slice(0, 200);
-    this.#log("switch-guard write failed (non-fatal) (x" + this.#writeFailures + "): " + text);
-  }
-
-  #noteWriteSuccess(): void {
-    if (this.#writeFailures === 0) return;
-    this.#log("switch-guard write recovered after " + this.#writeFailures + " consecutive failure(s)");
-    this.#writeFailures = 0;
   }
 
   async #writeAtomic(file: SwitchGuardFile): Promise<void> {

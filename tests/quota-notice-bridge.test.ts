@@ -53,6 +53,8 @@ async function setup(t: TestContext, extraEnv: Record<string, string> = {}) {
   const quotaStops: BridgeQuotaStop[] = [];
   const broker = new RuntimeBroker(dir, { onQuotaStop: (ev) => quotaStops.push(ev) });
   await broker.start();
+  // 229-3：RuntimeBroker 构造即 fail-closed；生产由 SwitchPublisher 加载账本后开闸，夹具显式模拟开闸。
+  broker.setGate(false);
   const bridgeScript = await ensureStableBridgeFile(dir);
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
     env: {

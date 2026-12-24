@@ -358,7 +358,8 @@ function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: Plug
   const showBanner = Boolean(
     snapshot && (
       connectionError || actionError || unavailable || !snapshot.runtimeManaged ||
-      operationBusy || snapshot.phase === "recovery" || snapshot.phase === "external-login"
+      operationBusy || snapshot.phase === "recovery" || snapshot.phase === "external-login" ||
+      Boolean(snapshot.persistenceNotice) || Boolean(snapshot.ledgerWarning)
     ),
   );
 
@@ -418,6 +419,28 @@ function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: Plug
             <View style={styles.bannerBody}>
               <Icon name="AlertCircle" size={16} color={theme.colors.statusDanger} />
               <Text style={[styles.body, styles.dangerText, styles.bannerText]}>{actionError}</Text>
+            </View>
+          </View>
+        )}
+
+        {snapshot?.persistenceNotice && (
+          <View testID="persistence-notice" style={[styles.banner, snapshot.persistenceNotice.kind === "not-started" ? styles.bannerDanger : styles.bannerWarning]} accessibilityLiveRegion="polite">
+            <View style={styles.bannerBody}>
+              <Icon name="AlertCircle" size={16} color={snapshot.persistenceNotice.kind === "not-started" ? theme.colors.statusDanger : theme.colors.statusWarning} />
+              <View style={styles.bannerCopy}>
+                <Text style={[styles.body, styles.bannerText, snapshot.persistenceNotice.kind === "not-started" ? styles.dangerText : undefined]}>{snapshot.persistenceNotice.message}</Text>
+              </View>
+            </View>
+          </View>
+        )}
+
+        {snapshot?.ledgerWarning && (
+          <View testID="ledger-warning" style={[styles.banner, styles.bannerWarning]} accessibilityLiveRegion="polite">
+            <View style={styles.bannerBody}>
+              <Icon name="AlertCircle" size={16} color={theme.colors.statusWarning} />
+              <View style={styles.bannerCopy}>
+                <Text style={[styles.body, styles.bannerText]}>{snapshot.ledgerWarning}</Text>
+              </View>
             </View>
           </View>
         )}

@@ -111,10 +111,9 @@ test("v0.7.1: a failure detail naming accounts in clear never reaches the push b
   assert.equal(sent.length, 1);
   assert.match(sent[0]!.title, /待恢复/);
   assert.doesNotMatch(sent[0]!.body, /backupaccount|thirdaccount|originaccount/, "no local part in clear");
-  assert.match(sent[0]!.body, /bac\*\*\*nt@example\.test/, "the excluded account stays recognizable, masked");
-  assert.match(sent[0]!.body, /thi\*\*\*nt@example\.test/, "the newly elected account stays recognizable, masked");
-  // Several addresses in one text are all masked, and the sentence around them is untouched.
-  assert.match(sent[0]!.body, /已排除 bac\*\*\*nt@example\.test，改为切换到 thi\*\*\*nt@example\.test。/);
+  // 229-1/U3：自由文本详情整段遮蔽（不再部分打码/保留域名）；周围说明文字保持不变。
+  assert.ok(!sent[0]!.body.includes("bac***nt") && !sent[0]!.body.includes("thi***nt") && !sent[0]!.body.includes("example.test"));
+  assert.equal(sent[0]!.body, "候选账号额度在切号前已变化或不可用。 已排除 [邮箱已隐藏]，改为切换到 [邮箱已隐藏]。");
   // The fallback detail (no detail supplied) masks the target as before.
   await notifier.notifyAutoSwitchResult({ txId: "tx-nodetail", success: false, priorEmail: null, targetEmail: "backupaccount@example.test" });
   assert.match(sent[1]!.body, /切换到 bac\*\*\*nt@example\.test 未完成/);
@@ -122,18 +121,19 @@ test("v0.7.1: a failure detail naming accounts in clear never reaches the push b
 });
 
 test("v0.7.1: maskEmails masks every address in free text and leaves the rest alone", () => {
-  // fix 224-A / AG-01（契约变更，按派单更新既有期望）：任何长度的本地部都必须打码，
-  // 长度 ≤5 只留首字符 + ***，更长的保持首 3 + *** + 尾 2；域名保留。
-  assert.equal(maskEmails("a@b.cc"), "a***@b.cc"); // was "a@b.cc" while short local parts leaked in clear
-  assert.equal(maskEmails("first.last+tag@sub.example.co.uk"), "fir***ag@sub.example.co.uk");
+  // 229-1/U3（契约变更，按新母版更新既有正向期望）：自由文本整封遮蔽为 [邮箱已隐藏]，
+  // 不保留本地部/域名片段；结构化 maskEmail 的部分打码另行断言（见下方及 notification-email-mask 测试）。
+  assert.equal(maskEmails("a@b.cc"), "[邮箱已隐藏]");
+  assert.equal(maskEmails("first.last+tag@sub.example.co.uk"), "[邮箱已隐藏]");
   assert.equal(
     maskEmails("已排除 one@example.test，改为切换到 two.name@example.test。"),
-    "已排除 o***@example.test，改为切换到 two***me@example.test。",
+    "已排除 [邮箱已隐藏]，改为切换到 [邮箱已隐藏]。",
   );
-  // A trailing sentence dot, a comma or a Chinese full stop is not part of the address.
-  assert.equal(maskEmails("x.y@example.test."), "x***@example.test.");
-  assert.equal(maskEmails("see longname@example.test, then other@example.test;"), "see lon\*\*\*me@example.test, then o***@example.test;");
+  // 229-1/U1：句末 ASCII 句点随地址整段吞并；逗号/分号仍是闭集边界保留。
+  assert.equal(maskEmails("x.y@example.test."), "[邮箱已隐藏]");
+  assert.equal(maskEmails("see longname@example.test, then other@example.test;"), "see [邮箱已隐藏], then [邮箱已隐藏];");
   assert.equal(maskEmails("no address here"), "no address here");
+  assert.equal(maskEmail("one@example.test"), "o***@example.test", "structured account field keeps partial mask");
   assert.equal(maskEmail(""), "未知账号");
   assert.equal(maskEmail(null), "未知账号");
 });

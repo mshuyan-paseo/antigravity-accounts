@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -119,7 +119,6 @@ test("v0.7.3 scenario 2 (process-level): gate-rejected prompts/steers spool dura
         listAgyPids: async () => [],
         isManagedLaunch: async () => true,
         bridges: () => [{ agentId: "agent-1", bridgePid: 1, childPid: 2, email: "first@example.test", busy: false, ready: true, starting: false, sessionIds: ["native-1"] }],
-        setGate: () => {},
         closeBridges: async () => [],
         listSessions: async () => [{ id: "agent-1", title: "Agent 1", status: "idle", archived: false, modelId: "gemini-4-neon", waitingOn: null, backgroundWorkCount: null, attentionReason: null }],
         fetchAgent: async () => agent,

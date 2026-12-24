@@ -23,9 +23,11 @@ function toQuotaNoticeErrorFrame(id, req) {
   const redacted = redactDiagnostic(rawNotice);
   // 派单 144-A：共享路径扫描器对“无引号路径后直接跟散文”宁多遮不漏，可能连同 "quota limit"
   // 尾句一起隐藏；此时补回固定原因前缀，保证用户仍知道是额度上限而不是笼统错误。
-  const message = redacted
-    ? (/quota limit/i.test(rawNotice) && !/quota limit/i.test(redacted) ? `Account quota limit reached. ${redacted}` : redacted).slice(0, 180)
-    : 'Account quota limit reached.';
+  const prefix = redacted && /quota limit/i.test(rawNotice) && !/quota limit/i.test(redacted)
+    ? 'Account quota limit reached. '
+    : '';
+  const limited = prefix ? redactDiagnostic(rawNotice, Math.max(0, 180 - prefix.length)) : redacted;
+  const message = limited ? `${prefix}${limited}` : 'Account quota limit reached.';
   return {
     jsonrpc: '2.0',
     id,
@@ -293,7 +295,7 @@ async function scanRuntimeAuthFromLog(logPath) {
 // 派单 144-A AG04：bridge 不再自带路径/凭据/邮箱正则；唯一权威是生成的共享模块
 // runtime/private-text-redaction.mjs（由 shared/private-text-redaction.ts 生成并随 bridge staging）。
 // A2: strict redaction for any diagnostic text surfaced to Paseo or the plugin log.
-function redactDiagnostic(text) {
+function redactDiagnostic(text, maxLength = 180) {
   // 显示级：全部绝对路径整段遮罩（主目录 ~、其余 [路径已隐藏]）、凭据/Google/JWT 令牌、
   // 邮箱（占位 <email>/<redacted>）均交共享漏斗；保留折行折叠与严格 180 字上限。
   // 213-M 母版（dispatch 215-A 重新生成 runtime/private-text-redaction.mjs）：邮箱线性
@@ -307,15 +309,16 @@ function redactDiagnostic(text) {
     redactEmails: true,
     emailPlaceholder: '<email>',
     credentialPlaceholder: '<redacted>',
+    maxLength,
+    truncationMarker: '',
   })
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 180);
+    .trim();
 }
 
 // 派单 100-C AG-2 / AG-R1：bridge 顶层 catch stderr 日志级漏斗，委托同一共享模块：
 // mode='home' 仅主目录类整段归一 ~（非主目录保留排障）；凭据 [REDACTED]、邮箱 <email>；
-// 先脱敏后限长，保留既有 200 字+省略号的截断契约。
+// 先脱敏后限长，由母版 maxLength 在最后安全截断（省略号计入 cap，不劈开占位）。
 function sanitizeLogText(text, cap = 200) {
   // 与 redactDiagnostic 同一 213-M 生成模块；先完整脱敏（含句末标点邮箱、长本地部/
   // 长域名标签）再按既有 200 字+省略号契约截断，绝不先截断后补救。
@@ -326,10 +329,12 @@ function sanitizeLogText(text, cap = 200) {
     redactEmails: true,
     emailPlaceholder: '<email>',
     credentialPlaceholder: '[REDACTED]',
+    maxLength: cap,
+    truncationMarker: '…',
   })
     .replace(/\s+/g, ' ')
     .trim();
-  return clean.length > cap ? `${clean.slice(0, cap)}…` : clean;
+  return clean;
 }
 const MODEL_CONFIG_FAILURE_PATTERNS = [
   /failed to get model config:\s*(.+)/,

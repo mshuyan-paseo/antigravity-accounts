@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -95,7 +95,6 @@ test("P2-A: quota-notice reconciliation cannot amplify into per-tick retry burst
     listAgyPids: async () => [],
     isManagedLaunch: async () => true,
     bridges: () => [],
-    setGate: () => {},
     closeBridges: async () => [],
     listSessions: async () => [],
     fetchAgent: async () => null,

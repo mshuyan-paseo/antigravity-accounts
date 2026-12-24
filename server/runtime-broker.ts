@@ -150,7 +150,11 @@ export class RuntimeBroker {
   readonly #onAutoContinueEvent?: (event: AutoContinueEvent) => void;
   readonly #onOpenRetryEvent?: (event: OpenRetryEvent) => void;
   #server: Server | null = null;
-  #blocked = false;
+  /**
+   * 229-3/U3：构造即关闸（fail-closed），在 StateStore 完成加载分类前不向任何桥接放行；
+   * 加载为缺失/损坏重置/30s 降级后由 SwitchPublisher.applyGate 显式下发开闸。
+   */
+  #blocked = true;
   readonly #allowedAgentIds = new Set<string>();
   #autoContinueConfig: { enabled: boolean; maxPerTurn: number; breakerMax: number } | null = null;
   #disposed = false;

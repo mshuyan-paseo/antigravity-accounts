@@ -19,7 +19,8 @@ import type { NormalizedAccountQuota } from "../server/quota-store.ts";
 import { RuntimeBroker, type BridgeSnapshot } from "../server/runtime-broker.ts";
 import { StateStore, type PluginState, type SwitchTransaction } from "../server/state.ts";
 import { SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
-import { SwitchGuardWriter, deriveSwitchGuardState, type SwitchGuardFile } from "../server/switch-guard.ts";
+import { SwitchGuardWriter, type SwitchGuardFile } from "../server/switch-guard.ts";
+import { SwitchPublisher } from "../server/switch-publisher.ts";
 
 const BASE = Date.UTC(2026, 11, 24, 8, 0, 0);
 
@@ -68,18 +69,26 @@ function makeHarness(dir: string, options: { reloadFailIds?: Set<string> } = {})
     { id: "acct-a", email: "acct-a@example.test" },
     { id: "acct-b", email: "acct-b@example.test" },
   ];
-  const refreshGuard = (): void => {
-    const tx = engine.transaction;
-    writer.update(deriveSwitchGuardState({
-      inFlight: engine.inFlight,
-      txPhase: tx?.phase,
-      txId: tx?.id ?? null,
-      gateBlocked: broker.isBlocked(),
-      allowedAgentIds: broker.allowedAgentIds(),
-      isResuming: engine.isResuming,
-      pendingResumeAgentIds: engine.pendingResumeAgentIds,
-    }));
-  };
+  let engine!: SwitchEngine;
+  const publisher = new SwitchPublisher({
+    readCommitted: () => state.current.transaction,
+    applyGate: (gate) => { broker.setGate(gate.blocked, { allowAgentIds: gate.allowAgentIds }); },
+    writer: {
+      update: (state) => { writer.update(state); },
+      recordSuccessfulSwitch: (id, at) => {
+        if (!facts.some((fact) => fact.id === id)) facts.push({ id, at: at ?? now });
+        writer.recordSuccessfulSwitch(id, at);
+      },
+    },
+    readDisplay: () => ({
+      resuming: engine?.isResuming ?? false,
+      pendingResumeAgentIds: engine?.pendingResumeAgentIds ?? [],
+      quotaWaiting: false,
+      suppressIdlePendingResumes: false,
+    }),
+    resolveAccountIdByEmail: (email) => accounts.find((a) => a.email.toLowerCase() === email?.toLowerCase())?.id,
+    now: () => now,
+  });
   const deps: TransactionDeps = {
     state,
     now: () => now,
@@ -91,11 +100,6 @@ function makeHarness(dir: string, options: { reloadFailIds?: Set<string> } = {})
     listAgyPids: async () => [...bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null),
     isManagedLaunch: async () => true,
     bridges: () => [...bridges.values()],
-    setGate: (blocked, gateOptions) => {
-      broker.setGate(blocked, gateOptions);
-      refreshGuard();
-    },
-    getGate: () => ({ blocked: broker.isBlocked(), allowAgentIds: broker.allowedAgentIds() }),
     closeBridges: async () => { const ids = [...bridges.keys()]; bridges.clear(); return ids; },
     listSessions: async () => [...agents.values()].map((a): ManagedSessionSummary => ({ id: a.id, title: a.id, status: a.status, archived: false, modelId: a.model ?? undefined, waitingOn: null, backgroundWorkCount: null, attentionReason: null })),
     fetchAgent: async (id) => agents.get(id) ?? null,
@@ -118,14 +122,11 @@ function makeHarness(dir: string, options: { reloadFailIds?: Set<string> } = {})
     getCachedQuota: (id) => quotas.get(id),
     isTargetFreshForSwitch: async () => true,
     electFallbackTarget: async () => null,
-    onChanged: () => { refreshGuard(); },
-    onSwitchSucceeded: (fact) => {
-      facts.push(fact);
-      writer.recordSuccessfulSwitch(fact.id, fact.at);
-    },
+    onChanged: () => { publisher.republish(); },
+    onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
   };
-  const engine = new SwitchEngine(deps);
-  refreshGuard();
+  engine = new SwitchEngine(deps);
+  // 测试通过 onChanged 驱动的 publisher 观察事实；writer.recordSuccessfulSwitch 由 publisher 调用，测试另经 guard 文件断言。
   return { state, broker, writer, engine, facts, sent, advance: (ms: number) => { now += ms; } };
 }
 
@@ -133,18 +134,18 @@ type Harness = ReturnType<typeof makeHarness>;
 
 function interceptPhaseWrites(h: Harness, phase: SwitchTransaction["phase"], message: string) {
   const policy = { armed: false, hits: 0, error: message };
-  const stateAny = h.state as unknown as { update: (mutator: (draft: PluginState) => unknown) => Promise<unknown> };
-  const original = stateAny.update.bind(stateAny);
-  stateAny.update = async (mutator) => {
+  const stateAny = h.state as unknown as { commitTransaction: (req: { id: string | null; from: readonly string[]; apply: (draft: PluginState, current: SwitchTransaction | null) => unknown }) => Promise<unknown> };
+  const original = stateAny.commitTransaction.bind(h.state);
+  stateAny.commitTransaction = async (req) => {
     if (policy.armed) {
       const probe: PluginState = structuredClone(h.state.current);
-      mutator(probe);
+      try { req.apply(probe, probe.transaction); } catch { /* probe only */ }
       if (probe.transaction?.phase === phase) {
         policy.hits += 1;
-        throw Object.assign(new Error(policy.error), { code: "ENOSPC" });
+        return { ok: false, reason: "io", error: Object.assign(new Error(policy.error), { code: "ENOSPC" }) };
       }
     }
-    return await original(mutator);
+    return await original(req);
   };
   return policy;
 }
@@ -179,8 +180,9 @@ test("224-A/AG-02 manual skip: ENOSPC on the ready write keeps the real broker g
 
     const policy = interceptReadyWrites(h);
     policy.armed = true;
-    await assert.rejects(h.engine.skipUnverifiedRecovery(txId), /ENOSPC/);
-    assert.equal(policy.hits, 1, "the manual skip attempted the ready write exactly once and it failed");
+    // 229-3/r2-3：第二类落定重试 30s 耗尽后交任务失败流程进入 recovery（第三类持续重试成功即止），不再直接 reject。
+    await h.engine.skipUnverifiedRecovery(txId);
+    assert.ok(policy.hits >= 10, `the manual skip retried ready writes for the 30s budget before EnterRecovery, hits=${policy.hits}`);
     assertRecoveryAuthorities(h, txId, ["s1"]);
     await h.writer.flush();
     const blocked = await readGuard(h.writer);
@@ -237,7 +239,7 @@ test("224-A/AG-02 automatic recovery: ENOSPC on the auto-isolation ready write k
     // Attempt 2 auto-isolates the wedged session and tries to settle ready — the disk rejects it.
     h.advance(120_000);
     await h.engine.maybeAutoRecover();
-    assert.equal(policy.hits, 1, "the automatic recovery path attempted its ready write exactly once and it failed");
+    assert.ok(policy.hits >= 10, `automatic recovery retried ready writes for the 30s budget then entered recovery, hits=${policy.hits}`);
     assertRecoveryAuthorities(h, txId, ["s1"]);
     await h.writer.flush();
     const blocked = await readGuard(h.writer);
@@ -266,7 +268,7 @@ test("224-A/AG-02 cancellation: ENOSPC on the user-cancel canceled write keeps t
     await h.engine.startSwitch({ id: txId, accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
     assert.equal(await h.engine.cancelWaiting(), true, "precondition: the draining hard switch accepted the user cancel request");
     const settled = await h.engine.waitSettled();
-    assert.equal(policy.hits, 1, "the user-cancel path attempted the canceled write exactly once and it failed");
+    assert.ok(policy.hits >= 10, `user-cancel retried canceled writes for the 30s budget before recovery, hits=${policy.hits}`);
     assert.equal(settled?.id, txId);
     assert.equal(settled?.phase, "recovery", "a failed canceled write falls to the existing job-failure recovery instead of pretending canceled");
     // Old code called #setGate(false) before await #saveTx: broker became open while ledger stayed non-canceled.
@@ -299,7 +301,7 @@ test("224-A/AG-02 cancellation: ENOSPC on the soft-switch abort canceled write k
       id: txId, accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, softSwitch: true, requiredGroups: ["gemini"],
     });
     const settled = await h.engine.waitSettled();
-    assert.equal(policy.hits, 1, "the pre-commit soft-switch abort attempted the canceled write exactly once and it failed");
+    assert.ok(policy.hits >= 10, `soft-abort retried canceled writes for the 30s budget before recovery, hits=${policy.hits}`);
     assert.equal(settled?.id, txId);
     assert.equal(settled?.phase, "recovery", "the failed soft-switch abort is surfaced through the existing job-failure recovery");
     // Old code opened the gate before awaiting the canceled write; the busy-session abort must not unlock sending on ENOSPC.

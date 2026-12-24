@@ -62,8 +62,8 @@ test("AG-R1 漏斗：sanitizeLogText 主目录变体归一为 ~（maskEmails 语
   const safeMarker = maskEmails(WIN_MARKER_PATH);
   assert.ok(safeMarker === "~" || safeMarker === "[路径已隐藏]", `maskEmails 隐藏主目录/绝对路径: ${safeMarker}`);
   assert.ok(!maskEmails(`C:\\Users\\${PROBE_USER}\\secret.txt`).includes(PROBE_USER));
-  // notifications 的部分掩码 maskEmails 语义不变（用户通知可读性）。
-  assert.equal(notificationMaskEmails("first.last+tag@sub.example.co.uk"), "fir***ag@sub.example.co.uk");
+  // 229-1/U3：自由文本通知走新母版整段遮蔽；结构化账号字段仍由 notifications.maskEmail 部分打码。
+  assert.equal(notificationMaskEmails("first.last+tag@sub.example.co.uk"), "[邮箱已隐藏]");
 });
 
 test("AG-R1 漏斗：先脱敏后截断——主目录跨 200/300/400 字截断边界不泄漏用户名残片", () => {
@@ -71,12 +71,13 @@ test("AG-R1 漏斗：先脱敏后截断——主目录跨 200/300/400 字截断�
     // 前缀略短于帽，使主目录路径恰好跨截断边界（先截断会漏出用户名残片）。
     const longPrefix = "x".repeat(cap - 20);
     const text = `${longPrefix} open '${REAL_HOME_PATH}' failed`;
-    const capped = sanitizeLogText(text).slice(0, cap);
+    const capped = sanitizeLogText(text, { maxLength: cap, truncationMarker: "" });
     assertNoPrivatePath(capped, `cross-cap ${cap} home`);
     // 碎片级断言：先截断会漏出 home 前缀残片（如 C:\Users\leakpr），脱敏先行则只剩 ~。
+    assert.ok(capped.length <= cap, `cross-cap ${cap} capped length ${capped.length}`);
     assert.ok(!capped.includes("Users") && !capped.includes(PROBE_USER.slice(0, 6)), `cross-cap ${cap} home 残片泄漏 -> ${capped}`);
     const probeText = `${longPrefix} open '${WIN_MARKER_PATH}' failed`;
-    const probeCapped = sanitizeLogText(probeText).slice(0, cap);
+    const probeCapped = sanitizeLogText(probeText, { maxLength: cap, truncationMarker: "" });
     assertNoPrivatePath(probeCapped, `cross-cap ${cap} probe`);
     assert.ok(!probeCapped.includes("Users") && !probeCapped.includes(PROBE_USER.slice(0, 6)), `cross-cap ${cap} probe 残片泄漏 -> ${probeCapped}`);
   }
@@ -167,6 +168,8 @@ async function bridgeSetup(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "ag-140a-bridge-"));
   const broker = new RuntimeBroker(dir, { onQuotaStop: () => {} });
   await broker.start();
+  // 229-3：RuntimeBroker 构造即 fail-closed；真实生产由 SwitchPublisher 在账本加载后开闸，测试夹具显式模拟开闸。
+  broker.setGate(false);
   const bridgeScript = await ensureStableBridgeFile(dir);
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
     env: { ...process.env, AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-1", TEST_RUNTIME_EMAIL: "first@example.test", AGY_AUTO_CONTINUE_BACKOFF_MS: "20,30,40" },

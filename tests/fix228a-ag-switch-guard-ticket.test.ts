@@ -1,13 +1,8 @@
 /**
- * Dispatch 228-A (AG-1): real SwitchGuardWriter with a controlled rename lane.
- * P (idle) is already on disk. The engine rapidly queues A -> B -> A while the first
- * write of A fails with ENOSPC, then rolls back to P before B / the second A drain.
- * The rollback to the last written state P must NOT be swallowed by the idle throttle:
- * once the disk recovers the final file must be P, never the stale active A snapshot.
- *
- * RED on the 220-A code: finally clears #queuedContent because the second A has the
- * same content string as the failed first A, update(P) is throttled away, and the
- * final on-disk snapshot is the stale active draining state.
+ * 228-A AG-1 行为映射（229-3/U6 整体替换 ticket 队列实现）：
+ * 旧场景“首写 ENOSPC + 排队 B/A + 回退 P”在新对齐器下不再逐项物化 B/A；写期间新期望只覆盖 #desired，
+ * 首写在途失败后只对齐最新期望 P，磁盘逐字节回到 P 基线（W2a）。
+ * 旧 ticket/内容相等占位/finally 清队列断言随之删除；A 成功后在途窗口回退 P 且 P 写失败自动退避收敛见 fix229-ag-guard-writer W2b/W3。
  */
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
@@ -25,62 +20,43 @@ function deferred() {
 }
 
 function state(patch: Partial<Parameters<typeof deriveSwitchGuardState>[0]>): SwitchGuardState {
-  return deriveSwitchGuardState({
-    inFlight: false, txPhase: null, txId: null, gateBlocked: false,
-    allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [], ...patch,
-  });
+  return deriveSwitchGuardState({ allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [], ...patch });
 }
 
-test("228-A AG-1: first write ENOSPC + queued A/B/A + rollback to last written P -> disk drains to P", async (t) => {
+test("228-A AG-1 → W2a: first write ENOSPC while B/A arrive, rollback P before release -> only latest P is ever written after failure", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ag228a-switch-guard-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // P: idle release state already durable on disk (previous non-active write).
   const P = state({});
-  // A: active draining with one allowed agent; B: a different active snapshot.
-  const A = state({ inFlight: true, txPhase: "draining", txId: "tx-1", gateBlocked: true, allowedAgentIds: ["s1"] });
-  const B = state({ inFlight: true, txPhase: "draining", txId: "tx-1", gateBlocked: true, allowedAgentIds: ["s2"] });
+  const A = state({ txPhase: "draining", txId: "tx-1", gateBlocked: true, allowedAgentIds: ["s1"] });
+  const B = state({ txPhase: "draining", txId: "tx-1", gateBlocked: true, allowedAgentIds: ["s2"] });
   const labelOf = (file: SwitchGuardFile) => file.active ? `${file.phase}:${JSON.stringify(file.allowedAgentIds)}` : "idle";
   const labelA = `${A.phase}:${JSON.stringify(A.allowedAgentIds)}`;
-  const labelB = `${B.phase}:${JSON.stringify(B.allowedAgentIds)}`;
 
   const logs: string[] = [];
   const attempted: string[] = [];
   const a1Started = deferred();
-  const bStarted = deferred();
+  const releaseA1 = deferred();
   let a1Failed = false;
-  let holdB = false;
-  let releaseA1!: () => void;
-  let releaseB!: () => void;
-  const a1Gate = new Promise<void>((resolve) => { releaseA1 = resolve; });
-  const bGate = new Promise<void>((resolve) => { releaseB = resolve; });
-
   const writer = new SwitchGuardWriter(dir, {
-    epoch: "epoch-228a", pid: 4242, now: () => BASE, heartbeatThrottleMs: 30_000,
+    epoch: "epoch-228a", pid: 4242, now: () => BASE, heartbeatThrottleMs: 30_000, autoRetry: false,
     log: (message) => logs.push(message),
     renameFn: async (from, to) => {
       const file = JSON.parse(await readFile(from, "utf8")) as SwitchGuardFile;
       const label = labelOf(file);
       attempted.push(label);
       if (label === labelA && !a1Failed) {
-        // First write of A: fail with ENOSPC only after B and the second A are queued.
         a1Started.resolve();
-        await a1Gate;
+        await releaseA1.promise;
         a1Failed = true;
         const error = new Error("no space left on device (synthetic ENOSPC)") as NodeJS.ErrnoException;
         error.code = "ENOSPC";
         throw error;
       }
-      if (label === labelB && holdB) {
-        holdB = false;
-        bStarted.resolve();
-        await bGate;
-      }
       await rename(from, to);
     },
   });
 
-  // 1. Durable P baseline.
   writer.update(P);
   await writer.flush();
   const path = join(dir, "switch-guard.json");
@@ -88,33 +64,28 @@ test("228-A AG-1: first write ENOSPC + queued A/B/A + rollback to last written P
   assert.equal((JSON.parse(baseline) as SwitchGuardFile).phase, "idle");
   assert.deepEqual(attempted, ["idle"]);
 
-  // 2. Rapid A -> B -> A queue while the first A write is held in flight.
-  holdB = true;
+  // A 首写被阻塞；期间 B、再 A（内容相同）以及回退 P 只覆盖最新期望 #desired。
   writer.update(A);
   await a1Started.promise;
   writer.update(B);
   writer.update(A);
-
-  // 3. The first A write fails; the lane moves on to B (held so the rollback lands mid-drain).
-  releaseA1();
-  await bStarted.promise;
-
-  // 4. Engine rolls back / releases to P while B and the second A are still pending.
   writer.update(P);
-  releaseB();
+  releaseA1.resolve();
   await writer.flush();
 
-  // 5. Every queued state drained in order and the final durable snapshot is P again.
-  assert.deepEqual(attempted, ["idle", labelA, labelB, labelA, "idle"], "ENOSPC attempt, queued B/A, then rollback P");
+  // P 仍是被 confirmed 的磁盘基线；失败写未 rename，回退 P 无需再次写盘（无内容相等占位/无 ticket 补写）。
+  assert.deepEqual(attempted, ["idle", labelA], "B 与第二份 A 从未落盘/尝试；失败写之后不重写已确认的 P 基线，无过期 active 残留");
   const finalRaw = await readFile(path, "utf8");
+  assert.equal(finalRaw, baseline, "终态与之前持久 P 基线逐字节一致（无 ticket 占位/无过期中间态）");
   const final = JSON.parse(finalRaw) as SwitchGuardFile;
-  assert.equal(final.active, false, `stale active snapshot won on disk: ${finalRaw}`);
+  assert.equal(final.active, false);
   assert.equal(final.phase, "idle");
   assert.equal(final.gateBlocked, false);
   assert.deepEqual(final.allowedAgentIds, []);
   assert.deepEqual(final.pendingResumeAgentIds, []);
   assert.equal(final.txId, null);
   assert.equal(final.quotaWaiting, false);
-  assert.equal(finalRaw, baseline, "disk is byte-identical to the previously durable P");
   assert.equal(logs.filter((line) => line.includes("switch-guard write failed")).length, 1, "ENOSPC warned once (non-fatal)");
+  assert.equal(writer.status.failures, 1);
+  await writer.dispose();
 });

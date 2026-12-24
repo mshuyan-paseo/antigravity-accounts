@@ -94,7 +94,7 @@ test("AG-01-W3: switch-guard 连续 25 次写失败仅首条+每第 10 条 warn�
     const logs: string[] = [];
     let failRemaining = 25;
     const writer = new SwitchGuardWriter(dir, {
-      epoch: "e", pid: 1, now: () => BASE, log: (m) => logs.push(m),
+      epoch: "e", pid: 1, now: () => BASE, log: (m) => logs.push(m), autoRetry: false,
       renameFn: async (from, to) => {
         if (failRemaining > 0) {
           failRemaining -= 1;
@@ -107,8 +107,7 @@ test("AG-01-W3: switch-guard 连续 25 次写失败仅首条+每第 10 条 warn�
       },
     });
     const state = (txId: string) => deriveSwitchGuardState({
-      inFlight: true, txPhase: "switching", txId, gateBlocked: true,
-      allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [],
+      txId, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [],
     });
 
     // 25 次内容各异的真实写失败：旧代码每次一条 warn（25 条）→ 红。

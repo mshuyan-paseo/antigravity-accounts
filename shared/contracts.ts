@@ -112,6 +112,13 @@ export const snapshotSchema = z.object({
   targetEmail: z.string().nullable(),
   phase: z.string(),
   message: z.string(),
+  /** 229-3/r2-2：引擎易失保存提示（不写入账本/守卫）；仅重试或入口失败期间存在。 */
+  persistenceNotice: z.object({
+    kind: z.enum(["not-started", "retrying"]),
+    message: z.string(),
+  }).optional(),
+  /** 229-3/U3：账本损坏备份重置/暂不可读降级告警（恢复后清除）。 */
+  ledgerWarning: z.string().optional(),
   accounts: z.array(accountSchema),
   sessions: z.array(z.object({
     id: z.string(),

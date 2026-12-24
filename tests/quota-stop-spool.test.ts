@@ -4,7 +4,7 @@
 // path (corrupt state.json -> `无法读取插件状态账本 state.json`, state.ts #readOrMigrate), not a
 // bespoke rejection double; the spool is real files under mkdtemp.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -46,7 +46,6 @@ function makeEngine(state: StateStore, dir: string): SwitchEngine {
     listAgyPids: async () => [],
     isManagedLaunch: async () => true,
     bridges: () => [],
-    setGate: () => {},
     closeBridges: async () => [],
     listSessions: async () => [],
     fetchAgent: async () => null,
@@ -76,11 +75,26 @@ async function makeTempDir(t: { after: (fn: () => Promise<void>) => void }): Pro
   return dir;
 }
 
+// 229-3：真实 StateStore 写盘失败（rename IO=ENOSPC），读取仍然正常；用于验证配额登记写入失败进入 spool。
+function makeWriteFailingState(dir: string, control: { failWrites: boolean }): StateStore {
+  return new StateStore(dir, {
+    now: () => NOW,
+    maxUnavailableWaitMs: 0,
+    autoReload: false,
+    fs: {
+      rename: async (from, to) => {
+        if (control.failWrites) throw Object.assign(new Error("ENOSPC: no space left on device, write state.json"), { code: "ENOSPC" });
+        await rename(from, to);
+      },
+    },
+  });
+}
+
 test("R2-G3-01: a ledger write failure spools the quota-stop registration instead of losing it", async (t) => {
   const dir = await makeTempDir(t);
-  // Corrupt ledger: the REAL StateStore fail-closed read rejects every update.
-  await writeFile(join(dir, "state.json"), "{corrupt", "utf8");
-  const state = new StateStore(dir, { now: () => NOW });
+  // 真实 StateStore 写盘 IO 失败：update 抛 ENOSPC，登记必须进入 spool 而不是丢失。
+  const control = { failWrites: true };
+  const state = makeWriteFailingState(dir, control);
   const engine = makeEngine(state, dir);
 
   await engine.recordQuotaStop(quotaStopInput());
@@ -99,14 +113,14 @@ test("R2-G3-01: a ledger write failure spools the quota-stop registration instea
 
 test("R2-G3-01: after the ledger recovers the spooled registration replays exactly once and the file is acked", async (t) => {
   const dir = await makeTempDir(t);
-  await writeFile(join(dir, "state.json"), "{corrupt", "utf8");
-  const state = new StateStore(dir, { now: () => NOW });
+  const control = { failWrites: true };
+  const state = makeWriteFailingState(dir, control);
   const engine = makeEngine(state, dir);
   await engine.recordQuotaStop(quotaStopInput());
   assert.equal((await readQuotaStopSpool(dir)).length, 1);
 
   // Repair the ledger (the transient write-failure window ends).
-  await rm(join(dir, "state.json"), { force: true });
+  control.failWrites = false;
   await engine.ingestQuotaStopSpool();
 
   const resumes = state.current.pendingResumes;
@@ -127,8 +141,8 @@ test("R2-G3-01: after the ledger recovers the spooled registration replays exact
 
 test("R2-G3-01: a replay that still fails keeps the spool file for the next round (crash-safe, no loss)", async (t) => {
   const dir = await makeTempDir(t);
-  await writeFile(join(dir, "state.json"), "{corrupt", "utf8");
-  const state = new StateStore(dir, { now: () => NOW });
+  const control = { failWrites: true };
+  const state = makeWriteFailingState(dir, control);
   const engine = makeEngine(state, dir);
   await engine.recordQuotaStop(quotaStopInput());
 
@@ -138,7 +152,7 @@ test("R2-G3-01: a replay that still fails keeps the spool file for the next roun
   assert.equal(state.current.pendingResumes.length, 0);
 
   // Recovery later replays it exactly once.
-  await rm(join(dir, "state.json"), { force: true });
+  control.failWrites = false;
   await engine.ingestQuotaStopSpool();
   assert.equal(state.current.pendingResumes.length, 1);
   assert.equal((await readQuotaStopSpool(dir)).length, 0);
@@ -146,11 +160,11 @@ test("R2-G3-01: a replay that still fails keeps the spool file for the next roun
 
 test("R2-G3-01: a spooled quota-notice keeps its unconfirmed shape and upgrades to quota-error on replay", async (t) => {
   const dir = await makeTempDir(t);
-  await writeFile(join(dir, "state.json"), "{corrupt", "utf8");
-  const state = new StateStore(dir, { now: () => NOW });
+  const control = { failWrites: true };
+  const state = makeWriteFailingState(dir, control);
   const engine = makeEngine(state, dir);
   await engine.recordQuotaStop(quotaStopInput({ origin: "quota-notice" }));
-  await rm(join(dir, "state.json"), { force: true });
+  control.failWrites = false;
   await engine.ingestQuotaStopSpool();
   assert.equal(state.current.pendingResumes[0]!.origin, "quota-notice");
   assert.equal(state.current.pendingResumes[0]!.confirmed, false);
@@ -234,8 +248,8 @@ test("R2-G3-01: corrupt spool files are skipped, never thrown, and never acked",
 
 test("R2-G3-01: without a spool wired the engine keeps the historical reject behavior (standalone/test use)", async (t) => {
   const dir = await makeTempDir(t);
-  await writeFile(join(dir, "state.json"), "{corrupt", "utf8");
-  const state = new StateStore(dir, { now: () => NOW });
+  const control = { failWrites: true };
+  const state = makeWriteFailingState(dir, control);
   const deps: TransactionDeps = {
     state,
     now: () => NOW,
@@ -245,7 +259,6 @@ test("R2-G3-01: without a spool wired the engine keeps the historical reject beh
     listAgyPids: async () => [],
     isManagedLaunch: async () => true,
     bridges: () => [],
-    setGate: () => {},
     closeBridges: async () => [],
     listSessions: async () => [],
     fetchAgent: async () => null,
@@ -258,7 +271,7 @@ test("R2-G3-01: without a spool wired the engine keeps the historical reject beh
     getCachedQuota: () => undefined,
   };
   const engine = new SwitchEngine(deps);
-  await assert.rejects(engine.recordQuotaStop(quotaStopInput()), /state\.json/);
+  await assert.rejects(engine.recordQuotaStop(quotaStopInput()), /state\.json|ENOSPC/);
 });
 
 // The spool record must survive a plugin restart: it is a plain JSON file read back by schema.

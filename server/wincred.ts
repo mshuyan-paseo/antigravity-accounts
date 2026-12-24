@@ -336,7 +336,7 @@ export class WinCredService {
         this.#repairRequired = true;
         if (attempt !== 0 || operation === "write") throw error;
         // C2: error text goes through the repo redaction funnel (maskEmails + 300-char cap).
-        console.warn("[antigravity-accounts] WinCred helper will be rebuilt after start failure: " + sanitizeLogText(error.message).slice(0, 300));
+      console.warn("[antigravity-accounts] WinCred helper will be rebuilt after start failure: " + sanitizeLogText(error.message, { maxLength: 300, truncationMarker: "" }));
       }
     }
   }

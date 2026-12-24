@@ -39,7 +39,8 @@ test("C2 wiring: every console.error in index.server.ts redacts emails and caps 
   assert.ok(calls.length >= 3, "expected the startup/tick readEmail + syncAccounts error outputs");
   for (const call of calls) {
     assert.match(call, /sanitizeLogText\(/, `console.error must use the full redaction funnel: ${call.slice(0, 120)}`);
-    assert.match(call, /\.slice\(0,\s*300\)/, `console.error must cap length at 300: ${call.slice(0, 120)}`);
+    assert.match(call, /maxLength:\s*300/, `console.error must cap length at 300 via master maxLength: ${call.slice(0, 120)}`);
+    assert.ok(!/sanitizeLogText\([^\n]*\)\.slice\(/.test(call), `post-redaction manual slice is forbidden: ${call.slice(0, 120)}`);
   }
 });
 
@@ -54,21 +55,21 @@ test("C2 wiring: the startup/tick failure outputs no longer print raw err.messag
 test("C2 wiring: the legacy cleanup pending warning redacts and caps its error text", () => {
   const calls = consoleCalls(indexSource, "warn").filter((c) => c.includes("legacy launch cleanup pending"));
   assert.equal(calls.length, 1, "exactly one cleanup-pending warning");
-  assert.match(calls[0]!, /sanitizeLogText\(cleanup\.error\)\.slice\(0,\s*300\)/);
+  assert.match(calls[0]!, /sanitizeLogText\(cleanup\.error,\s*\{\s*maxLength:\s*300,\s*truncationMarker:\s*""\s*\}\)/);
 });
 
 test("C2 wiring: the wincred rebuild warning redacts and caps the helper error text", () => {
   const calls = consoleCalls(wincredSource, "warn").filter((c) => c.includes("WinCred helper will be rebuilt"));
   assert.equal(calls.length, 1, "exactly one rebuild warning");
-  assert.match(calls[0]!, /sanitizeLogText\(error\.message\)\.slice\(0,\s*300\)/);
+  assert.match(calls[0]!, /sanitizeLogText\(error\.message,\s*\{\s*maxLength:\s*300,\s*truncationMarker:\s*""\s*\}\)/);
   assert.match(wincredSource, /import \{ sanitizeLogText \} from "\.\/error-log\.ts"/);
 });
 
 test("C2 wiring: the async failure funnel and job-failure texts keep the redaction authority", () => {
   // logAsyncFailure (fire-and-forget entries) and safeJobErrorMessage (job/spool failures) are the
   // two existing funnels; every console.error in transaction.ts must route through the latter.
-  assert.match(indexSource, /function logAsyncFailure[\s\S]*?sanitizeLogText\(message\)\.slice\(0,\s*300\)/);
-  assert.match(transactionSource, /function safeJobErrorMessage[\s\S]*?sanitizeLogText\(message\)\.slice\(0,\s*300\)/);
+  assert.match(indexSource, /function logAsyncFailure[\s\S]*?sanitizeLogText\(message,\s*\{\s*maxLength:\s*300,\s*truncationMarker:\s*""\s*\}\)/);
+  assert.match(transactionSource, /function safeJobErrorMessage[\s\S]*?sanitizeLogText\(message,\s*\{\s*maxLength:\s*300,\s*truncationMarker:\s*""\s*\}\)/);
   const calls = consoleCalls(transactionSource, "error");
   assert.ok(calls.length >= 3, "expected job/recovery/spool failure outputs");
   for (const call of calls) {
@@ -80,21 +81,27 @@ test("AG-R1 wiring: the funnel redacts home paths and the bridge carries the sam
   const errorLogSource = readFileSync(fileURLToPath(new URL("../server/error-log.ts", import.meta.url)), "utf8");
   const funnelBody = errorLogSource.slice(errorLogSource.indexOf("export function sanitizeLogText"), errorLogSource.indexOf("export interface ErrorLogTail"));
   assert.match(funnelBody, /redactPrivateText\([\s\S]*mode: "home"/, "sanitizeLogText delegates shared home-mode redaction (144-A)");
+  assert.match(funnelBody, /network:\s*AG_NETWORK_REDACTION/, "sanitizeLogText opts into AG declarative ipv4:all network policy");
+  assert.ok(!errorLogSource.includes("maskPublicIps"), "local maskPublicIps post-pass deleted");
   assert.match(errorLogSource, /export function redactHomePath/, "redactHomePath is exported for deterministic tests");
   // 144-A：声明的公开 maskEmails 也走共享全路径/凭据/邮箱漏斗；notifications 的部分打码保留独立语义。
   const maskBody = errorLogSource.slice(errorLogSource.indexOf("export function maskEmails"), errorLogSource.indexOf("export function redactHomePath"));
   assert.ok(maskBody.includes("redactPrivateText") && maskBody.includes("[email-redacted]"), "public maskEmails is shared-redaction safe");
   const notificationsSource = readFileSync(fileURLToPath(new URL("../server/notifications.ts", import.meta.url)), "utf8");
-  // fix 224-A / AG-01 阶段二：通知自由文本改用共享母版唯一扫描器 + 每地址回调生成部分打码文本；
-  // 不再保留本地 ASCII 邮箱正则，也不再把整封地址交给 [email-redacted] 全遮蔽。
+  // 229-1/U3：通知自由文本改走新母版默认整段遮蔽 [邮箱已隐藏]，删除旧 emailPlaceholder 回调；
+  // 结构化账号字段仍由独立 maskEmail 部分打码。
   const notificationMailBody = notificationsSource.slice(notificationsSource.indexOf("export function maskEmails"), notificationsSource.indexOf("export interface AccountNotifierOptions"));
-  assert.match(notificationMailBody, /redactPrivateText\([\s\S]*?redactEmails:\s*true[\s\S]*?emailPlaceholder:\s*\(address\)\s*=>\s*maskEmail\(address\)/, "notifications delegates free-text email recognition to the shared master and keeps partial masking via its per-address callback");
+  assert.match(notificationMailBody, /redactPrivateText\([\s\S]*?redactEmails:\s*true/, "notifications delegates free-text email recognition to the shared master");
+  assert.ok(!notificationMailBody.includes("emailPlaceholder"), "free-text whole masking uses master default, no partial callback/placeholder override");
+  assert.ok(!notificationMailBody.includes("maskEmail(address)"), "partial callback removed from free text");
   assert.ok(!notificationsSource.includes("EMAIL_IN_TEXT"), "the local ASCII email regex copy is deleted");
+  assert.match(notificationMailBody, /maxLength:\s*limit\.maxLength/, "notification free-text cap moves into master maxLength");
+  assert.ok(!/maskEmails\(input\.detail\)\.slice\(0,\s*500\)/.test(notificationsSource), "no post-redaction manual slice in notifier");
   // 140-A 补充：显示级漏斗与面板出口接线。
   assert.match(errorLogSource, /export function redactAbsolutePaths/, "display-tier all-path redaction exported");
   assert.match(errorLogSource, /export function sanitizeDisplayText/, "display funnel exported");
   const tailBody = errorLogSource.slice(errorLogSource.indexOf("export async function readErrorLogTail"));
-  assert.match(tailBody, /sanitizeDisplayText\(line\)/, "error.log panel lines use the display funnel");
+  assert.match(tailBody, /sanitizeDisplayText\(line,\s*\{\s*maxLength:\s*lineMaxChars,\s*truncationMarker:\s*"…"\s*\}\)/, "error.log panel lines use display funnel with master maxLength");
   const rpcBoundary = readFileSync(fileURLToPath(new URL("../server/rpc-boundary.ts", import.meta.url)), "utf8");
   assert.match(rpcBoundary, /sanitizeDisplayText\(message\)/, "RPC boundary uses the display funnel");
   const bridgeSource = readFileSync(fileURLToPath(new URL("../runtime/agy-bridge.mjs", import.meta.url)), "utf8");
@@ -103,5 +110,7 @@ test("AG-R1 wiring: the funnel redacts home paths and the bridge carries the sam
   const generated = readFileSync(fileURLToPath(new URL("../server/runtime-assets.generated.ts", import.meta.url)), "utf8");
   assert.ok(generated.includes("redactPrivateText") && generated.includes("forward-unc"), "regenerated runtime assets embed the shared redaction module");
   const switchGuardSource = readFileSync(fileURLToPath(new URL("../server/switch-guard.ts", import.meta.url)), "utf8");
-  assert.match(switchGuardSource, /sanitizeLogText\(error instanceof Error \? error\.message : String\(error\)\)\.slice\(0,\s*200\)/);
+  assert.match(switchGuardSource, /sanitizeLogText\(raw,\s*\{\s*maxLength:\s*MAX_LOG_MESSAGE_CHARS,\s*truncationMarker:\s*""\s*\}\)/, "switch-guard diagnostics use master maxLength");
+  assert.match(bridgeSource, /maxLength,\s*\n\s*truncationMarker:\s*''/, "bridge redactDiagnostic delegates cap to master maxLength");
+  assert.match(bridgeSource, /maxLength:\s*cap,\s*\n\s*truncationMarker:\s*'…'/, "bridge log funnel delegates cap to master maxLength");
 });

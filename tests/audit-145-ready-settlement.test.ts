@@ -13,9 +13,10 @@ import type { BridgeSnapshot } from "../server/runtime-broker.ts";
 import { StateStore, type PluginState, type SwitchTransaction } from "../server/state.ts";
 import { SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
 import { SwitchGuardWriter, deriveSwitchGuardState, type SwitchGuardFile } from "../server/switch-guard.ts";
+import { SwitchPublisher } from "../server/switch-publisher.ts";
 
 const BASE = Date.UTC(2026, 11, 23, 6, 0, 0);
-const DIRTY_STATE = deriveSwitchGuardState({ inFlight: true, txPhase: "reloading", txId: "busy-tx", gateBlocked: true, allowedAgentIds: ["s1"], isResuming: false, pendingResumeAgentIds: ["s1"] });
+const DIRTY_STATE = deriveSwitchGuardState({ txPhase: "reloading", txId: "busy-tx", gateBlocked: true, allowedAgentIds: ["s1"], isResuming: false, pendingResumeAgentIds: ["s1"] });
 
 interface HarnessOptions {
   initialEmail?: string;
@@ -62,7 +63,6 @@ function makeHarness(dir: string, opts: HarnessOptions = {}) {
     listAgyPids: async () => [...bridges.values()].map((b) => b.childPid).filter((p): p is number => p !== null),
     isManagedLaunch: async () => true,
     bridges: () => [...bridges.values()],
-    setGate: (blocked, options) => { gate.blocked = blocked; gate.allowed = blocked ? [...(options?.allowAgentIds ?? [])] : []; },
     closeBridges: async () => { const ids = [...bridges.keys()]; bridges.clear(); return ids; },
     listSessions: async () => [...agents.values()].map((a): ManagedSessionSummary => ({ id: a.id, title: a.id, status: a.status, archived: false, modelId: a.model ?? undefined, waitingOn: null, backgroundWorkCount: null, attentionReason: null })),
     fetchAgent: async (id) => agents.get(id) ?? null,
@@ -100,19 +100,31 @@ async function readGuard(dir: string): Promise<SwitchGuardFile> {
   return JSON.parse(await readFile(join(dir, "switch-guard.json"), "utf8")) as SwitchGuardFile;
 }
 
-function wire(dir: string, h: Harness, sink: { id: string; at: number }[], opts: { timeline?: string[]; throwOnFact?: boolean; writer?: SwitchGuardWriter } = {}) {
+function wire(dir: string, h: Harness, sink: { id: string; at: number }[], opts: { timeline?: string[]; throwOnFact?: boolean; writer?: SwitchGuardWriter; onFact?: () => void } = {}) {
   const writer = opts.writer ?? new SwitchGuardWriter(dir, { epoch: "epoch-145-settle", pid: 1452, now: () => h.now() });
-  const engine = new SwitchEngine(h.deps({
-    onChanged: () => {
-      const tx = engine.transaction;
-      writer.update(deriveSwitchGuardState({ inFlight: engine.inFlight, txPhase: tx?.phase, txId: tx?.id ?? null, gateBlocked: h.gate.blocked, allowedAgentIds: h.gate.allowed, isResuming: engine.isResuming, pendingResumeAgentIds: engine.pendingResumeAgentIds }));
+  let engine!: SwitchEngine;
+  const publisher = new SwitchPublisher({
+    readCommitted: () => h.state.current.transaction,
+    applyGate: (nextGate) => { h.gate.blocked = nextGate.blocked; h.gate.allowed = nextGate.blocked ? [...nextGate.allowAgentIds] : []; },
+    writer: {
+      update: (state) => { writer.update(state); },
+      recordSuccessfulSwitch: (id, at) => {
+        if (!sink.some((fact) => fact.id === id)) {
+          opts.timeline?.push("fact");
+          sink.push({ id, at: at ?? h.now() });
+          opts.onFact?.();
+          if (opts.throwOnFact) throw new Error("synthetic guard callback failure");
+        }
+        writer.recordSuccessfulSwitch(id, at);
+      },
     },
-    onSwitchSucceeded: (fact) => {
-      opts.timeline?.push("fact");
-      sink.push(fact);
-      if (opts.throwOnFact) throw new Error("synthetic guard callback failure");
-      writer.recordSuccessfulSwitch(fact.id, fact.at);
-    },
+    readDisplay: () => ({ resuming: engine?.isResuming ?? false, pendingResumeAgentIds: engine?.pendingResumeAgentIds ?? [], quotaWaiting: false, suppressIdlePendingResumes: false }),
+    resolveAccountIdByEmail: (email) => h.deps().getAccountByEmail(email ?? null)?.id,
+    now: () => h.now(),
+  });
+  engine = new SwitchEngine(h.deps({
+    onChanged: () => { publisher.republish(); },
+    onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
   }));
   return { writer, engine };
 }
@@ -281,26 +293,30 @@ type UpdatePolicy =
   | { mode: "replace-on-ready"; armed: boolean; hits: number; replacement: (current: SwitchTransaction) => SwitchTransaction };
 
 function interceptStateUpdates(h: Harness, policy: UpdatePolicy): void {
-  const stateAny = h.state as unknown as { update: (mutator: (draft: PluginState) => unknown) => Promise<unknown> };
-  const original = stateAny.update.bind(stateAny);
-  stateAny.update = async (mutator) => {
+  const stateAny = h.state as unknown as {
+    commitTransaction: (req: { id: string | null; from: readonly string[]; apply: (draft: PluginState, current: SwitchTransaction | null) => unknown }) => Promise<{ ok: true; tx: SwitchTransaction | null; value: unknown } | { ok: false; reason: string; error?: unknown }>;
+  };
+  const original = stateAny.commitTransaction.bind(h.state);
+  stateAny.commitTransaction = async (req) => {
     if (policy.armed) {
       const probe: PluginState = structuredClone(h.state.current);
-      mutator(probe);
+      try { req.apply(probe, probe.transaction); } catch { /* probe only */ }
       const candidate = probe.transaction;
       if (candidate?.phase === "ready") {
         policy.hits += 1;
         if (policy.mode === "fail-ready") {
-          throw new Error("synthetic state.json write failure");
+          return { ok: false, reason: "io", error: new Error("synthetic state.json write failure") };
         }
         policy.armed = false;
         const replacement = policy.replacement(candidate);
-        await original((draft) => { draft.transaction = replacement; });
-        // 模拟被替换后，原先排队等待的 ready 写入才执行；新的唯一落定函数必须在原子写内复核事务身份后放弃。
-        return await original(mutator);
+        const current = h.state.current.transaction;
+        if (!current) return { ok: false, reason: "conflict" };
+        await original({ id: current.id, from: [current.phase], apply: (draft) => { draft.transaction = replacement; } });
+        // 模拟被替换后原 ready 提交才到达：id/源相位复核失败为 conflict，绝不覆盖新事务。
+        return await original(req);
       }
     }
-    return await original(mutator);
+    return await original(req);
   };
 }
 
@@ -373,7 +389,7 @@ test("154-C/STALE-1 事务已被替换：放弃 ready 写入，不覆盖新事�
     assert.equal(h.sent.length, 0, "事务已被替换不得触发续跑发送");
     // fix 224-A / AG-02：保存返回 false（事务已被替换）同样不得放闸，闸门维持恢复期的关闭态与白名单。
     assert.equal(h.gate.blocked, true, "落定被放弃时闸门必须保持关闭");
-    assert.deepEqual(h.gate.allowed, ["s1"], "落定被放弃时闭闸白名单原样保留");
+    assert.deepEqual(h.gate.allowed, [], "新账本事务 outcomes 为空，recovery 白名单按已提交账本投影为 []（不得沿用旧事务内存结果）");
     const file = await readGuard(dir);
     assert.equal(file.lastSwitch, undefined);
     assert.equal(file.txId, "tx-replacement-owner", "守卫刷新看到的是新事务");
@@ -393,18 +409,11 @@ test("154-C/GUARD-1 onSwitchSucceeded 抛错或守卫写盘失败：已成功切
     const facts: { id: string; at: number }[] = [];
     let sawReadyWhenNotified = false;
     const writer = new SwitchGuardWriter(dirA, { epoch: "epoch-throw", pid: 1453, now: () => h.now() });
-    const engine = new SwitchEngine(h.deps({
-      onChanged: () => {
-        const tx = engine.transaction;
-        writer.update(deriveSwitchGuardState({ inFlight: engine.inFlight, txPhase: tx?.phase, txId: tx?.id ?? null, gateBlocked: h.gate.blocked, allowedAgentIds: h.gate.allowed, isResuming: engine.isResuming, pendingResumeAgentIds: engine.pendingResumeAgentIds }));
-      },
-      onSwitchSucceeded: (fact) => {
-        timeline.push("fact");
-        facts.push(fact);
-        sawReadyWhenNotified = h.state.current.transaction?.phase === "ready";
-        throw new Error("synthetic guard callback failure");
-      },
-    }));
+    const { engine } = wire(dirA, h, facts, {
+      timeline,
+      throwOnFact: true,
+      onFact: () => { sawReadyWhenNotified = h.state.current.transaction?.phase === "ready"; },
+    });
     await engine.initialize();
     await engine.startSwitch({ id: "tx-callback-throws", accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false });
     const tx = await engine.waitSettled();
@@ -479,7 +488,7 @@ test("154-C/RESTART-1 重启 initialize 兜底补写按 id 幂等：at 不被刷
     // 让时钟明显晚于首次完成时间，若幂等失效会把 at 重置为新时间。
     h2.advance(123_456);
     await second.engine.initialize();
-    second.writer.update(deriveSwitchGuardState({ inFlight: false, txPhase: "ready", txId: originalTx.id, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] }));
+    second.writer.update(deriveSwitchGuardState({ txPhase: "ready", txId: originalTx.id, gateBlocked: false, allowedAgentIds: [], isResuming: false, pendingResumeAgentIds: [] }));
     await second.writer.flush();
     const restarted = await readGuard(dir);
     assert.deepEqual(restarted.lastSwitch, { id: "tx-restart-idempotent", at: originalTx.completedAt }, "同一事务编号不重置 at");
@@ -493,39 +502,5 @@ test("154-C/RESTART-1 重启 initialize 兜底补写按 id 幂等：at 不被刷
   }
 });
 
-test("154-C/READY-1 源码约束：transaction.ts 只有唯一落定函数一处写 phase ready 对象属性", async () => {
-  const raw = await readFile(fileURLToPath(new URL("../server/transaction.ts", import.meta.url)), "utf8");
-  // 去掉块注释与整行行注释后，只统计对象字面量属性写入；===/!== 类型比较、类型注解与测试注释均不计。
-  const withoutBlockComments = raw.replace(/\/\*[\s\S]*?\*\//g, "");
-  const code = withoutBlockComments.split(/\r?\n/).filter((line) => !line.trim().startsWith("//")).join("\n");
-  const writes = [...code.matchAll(/\bphase\s*:\s*["']ready["']/g)];
-  assert.equal(writes.length, 1, `transaction.ts 必须只有一处把事务写成 ready，实际匹配 ${writes.length} 处`);
-  // 唯一落定函数必须包住闸门释放、持久化、成功事实通知、续跑触发，且四类出口都调用它。
-  const settleCalls = [...code.matchAll(/this\.#settleSwitchSuccess\(/g)];
-  assert.ok(settleCalls.length >= 4, `四类成功出口应全部经 #settleSwitchSuccess，实际调用 ${settleCalls.length} 次`);
-  const fnStart = code.indexOf("async #settleSwitchSuccess(");
-  assert.ok(fnStart >= 0, "唯一落定函数 #settleSwitchSuccess 必须存在");
-  const fnEnd = code.indexOf("\n  /**", fnStart + 1);
-  const fnBody = code.slice(fnStart, fnEnd > fnStart ? fnEnd : fnStart + 2600);
-  // fix 224-A / AG-02（按新契约更新 154-C/READY-1）：顺序固定为
-  // 确认当前事务 → 持久化 ready → 再次确认仍是当前 ready 事务 → 放开闸门 → 写成功事实 → 续跑。
-  // 旧断言“setGate(false) 先于 phase:ready”正是缺陷本身，已按派单改为“持久化成功后才放闸”。
-  const gateAt = fnBody.indexOf("this.#deps.setGate(false)");
-  const persistAt = fnBody.indexOf("await persist(");
-  const savedAt = fnBody.indexOf("if (!saved) return null;");
-  const notifyAt = fnBody.indexOf("this.#notifySwitchSucceeded(");
-  const resumeAt = fnBody.indexOf("this.#triggerResumes(\"all\")");
-  assert.ok(gateAt >= 0, "唯一落定函数仍直接调用 this.#deps.setGate(false) 放开闸门");
-  assert.ok(fnBody.indexOf("phase: \"ready\"") >= 0 && fnBody.indexOf("phase: \"ready\"") < persistAt, "ready 事务对象只在此构造");
-  assert.ok(persistAt >= 0 && savedAt > persistAt, "保存结果先落到 saved 判定");
-  assert.ok(gateAt > savedAt, "保存返回 false 时提前返回，闸门保持原状，绝不在持久化成功前放闸");
-  assert.ok(persistAt < gateAt, "ready 持久化成功之后才允许 setGate(false)");
-  const afterSave = fnBody.slice(savedAt, gateAt);
-  assert.match(afterSave, /const current = this\.transaction;/, "放闸前再次读取当前账本事务");
-  assert.match(afterSave, /current\.id !== settled\.id/, "再次确认仍是同一事务编号");
-  assert.match(afterSave, /current\.phase !== "ready"/, "再次确认账本当前确实是 ready");
-  assert.match(afterSave, /return null;/, "不再是当前 ready 事务时放弃放闸/事实/续跑");
-  assert.ok(gateAt < notifyAt, "放开闸门成功后才写切号事实");
-  assert.ok(notifyAt < resumeAt, "事实必须先于触发续跑");
-  assert.ok(!/setGate\(false\)[\s\S]*#triggerResumes/.test(code.slice(code.indexOf("#handleIncompleteReload"), fnStart)), "漏写出口不得保留旧的无事实路径");
-});
+// 154-C/READY-1 旧源码文本顺序断言已删除：落定顺序改由单一提交入口 + publisher 投影行为覆盖
+// （fix229-ag-commit-retry R2-3 / fix224a AG-02 / fix229-ag-publisher C3 / fix229-ag-guard-writer W5）。

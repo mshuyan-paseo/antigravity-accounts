@@ -66,19 +66,17 @@ export function maskEmail(email: string | null | undefined): string {
 /**
  * Masks every email address embedded in free text (v0.7.1). Switch failure details carry the
  * excluded and the newly elected account ("… 已排除 a@x.test，改为切换到 b@x.test。"), and a
- * system push must never show an address in clear; the masked form keeps the text readable.
- * fix 224-A / AG-01：自由文本的邮箱识别完全委托共享母版唯一扫描器；每个识别出的完整地址
- * （含引号本地部/转义、atext 标点、EAI、域字面量）恰好回调 maskEmail 一次生成可辨认的部分
- * 打码文本，本地不再保留第二套邮箱正则或后处理。母版在此之后仍照常执行长密钥启发式与截断：
- * 本地部的 `***` 会打断长 run（超长本地部安全），而保留的普通域名中单标签连续 ≥32 字符按
- * 224-M 安全契约回落 `[REDACTED]`，多标签且各标签 <32 的域名完整保留。
+ * system push must never show an address in clear；229-1/U3 起自由文本整段遮蔽：邮箱识别与
+ * 占位完全委托新母版默认 `[邮箱已隐藏]`，不再传回调做部分打码。结构化 priorEmail/targetEmail
+ * 等仍由 maskEmail 做可辨认部分打码（见 notifyAutoSwitchResult）。
  */
-export function maskEmails(text: string): string {
-  // 144-A：推送正文也先经共享模块隐藏绝对路径/凭据；邮箱按回调返回值部分打码。
+export function maskEmails(text: string, limit: { maxLength?: number; truncationMarker?: string } = {}): string {
+  // 144-A：推送正文也先经共享模块隐藏绝对路径/凭据；229-1 自由文本邮箱整段默认占位。
   return redactPrivateText(String(text ?? ""), {
     mode: "all",
     redactEmails: true,
-    emailPlaceholder: (address) => maskEmail(address),
+    ...(limit.maxLength !== undefined ? { maxLength: limit.maxLength } : {}),
+    ...(limit.truncationMarker !== undefined ? { truncationMarker: limit.truncationMarker } : {}),
   });
 }
 
@@ -135,12 +133,11 @@ export class AccountNotifier {
     const body = input.success
       ? `已从 ${maskEmail(input.priorEmail)} 切换到 ${maskEmail(input.targetEmail)}，相关会话已恢复并核对登录。`
       // v0.7.1: the detail is free text from the switch engine and names accounts in clear; a push never may.
-      // fix 224-A / AG-01: a structured account field goes through maskEmail exactly once; only genuine
-      // free text goes through maskEmails. Re-scanning the already partial token (`bac***nt@…`) would treat
-      // its visible suffix (`nt@…`, length ≤5) as a fresh address and mask it a second time.
+      // 229-1/U3: structured account fields keep partial maskEmail; genuine free text is whole-masked
+      // by the master default `[邮箱已隐藏]`, with maxLength applied inside the master (no post slice).
       : (input.detail
-        ? maskEmails(input.detail)
-        : `切换到 ${maskEmail(input.targetEmail)} 未完成，正在自动重试或重新选号。`).slice(0, 500);
+        ? maskEmails(input.detail, { maxLength: 500, truncationMarker: "" })
+        : `切换到 ${maskEmail(input.targetEmail)} 未完成，正在自动重试或重新选号。`);
     await this.#dispatch("auto-switch", {
       title,
       body,

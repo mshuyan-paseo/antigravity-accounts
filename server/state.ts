@@ -1,8 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, unlink, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename as fsRename, stat as fsStat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { renameAtomic } from "./runtime-paths.ts";
+import { sanitizeLogText } from "./error-log.ts";
 
 export const QUOTA_NOTICE_TTL_MS = 30 * 60_000;
 const MAX_NOTICES = 64;
@@ -218,56 +220,200 @@ function pruneState(state: PluginState, now: number): { state: PluginState; chan
   };
 }
 
+export type TxSource = SwitchTransaction["phase"] | "none";
+
+export interface TxCommitRequest<T = void> {
+  /** 既有事务写：当前账本事务 id；Begin 型新事务写 null（仅按 from 校验，由 apply 写入新事务）。 */
+  id: string | null;
+  /** 允许的当前源状态："none" = draft.transaction === null；其余为现有 phase。 */
+  from: readonly TxSource[];
+  /** 在 StateStore 串行区内、最新账本克隆上执行；重试会重复调用，必须基于 current/draft 重新计算且幂等。 */
+  apply(draft: PluginState, current: SwitchTransaction | null): T;
+}
+
+export type TxCommitResult<T = void> =
+  | { ok: true; tx: SwitchTransaction | null; value: T }
+  | { ok: false; reason: "conflict" | "unavailable" | "io" | "program-error"; error?: unknown };
+
+export interface StateLoadNotice {
+  kind: "corrupt-reset" | "unavailable-degraded";
+  message: string;
+  backupPath?: string;
+}
+
+export interface StateStoreOptions {
+  now?: () => number;
+  log?: (message: string) => void;
+  sleep?: (ms: number) => Promise<void>;
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  /** 暂不可读累计等待上限，默认 30_000 ms；到达后开闸降级并后台继续重读。 */
+  maxUnavailableWaitMs?: number;
+  autoReload?: boolean;
+  platform?: NodeJS.Platform;
+  /** 仅测试/受控环境注入；生产使用 Node fs。 */
+  fs?: {
+    readText?: (path: string) => Promise<string>;
+    stat?: (path: string) => Promise<{ isFile(): boolean; size: number }>;
+    rename?: (from: string, to: string) => Promise<void>;
+  };
+}
+
+type LedgerRead =
+  | { kind: "ok"; state: PluginState }
+  | { kind: "missing" }
+  | { kind: "corrupt"; reason: string }
+  | { kind: "unavailable"; error: unknown };
+
+const DEFAULT_MAX_UNAVAILABLE_WAIT_MS = 30_000;
+const READ_RETRY_BASE_MS = 250;
+const READ_RETRY_CAP_MS = 5_000;
+const defaultSleep = (ms: number): Promise<void> => delay(ms);
+const defaultSetTimer = (callback: () => void, ms: number): unknown => setTimeout(callback, ms);
+const defaultClearTimer = (handle: unknown): void => { clearTimeout(handle as ReturnType<typeof setTimeout>); };
+const defaultLog = (message: string): void => { console.warn("[antigravity-accounts] " + sanitizeLogText(message, { maxLength: 300, truncationMarker: "" })); };
+const errorCode = (error: unknown): string => {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" && code.length > 0 ? code : "UNKNOWN";
+};
+
 /**
- * Single atomic, crash-safe JSON state store replacing the 5 fragmented v1 journal files.
+ * Single atomic, crash-safe JSON state store replaced the 5 fragmented v1 journal files.
+ * 229-3：唯一事务提交入口 + U3 启动账本策略（缺失→无事务；损坏→备份后重置；暂不可读→30s 退避后降级并后台重读）。
  */
 export class StateStore {
   readonly filePath: string;
   readonly #legacyDir: string;
   readonly #now: () => number;
+  readonly #log: (message: string) => void;
+  readonly #sleep: (ms: number) => Promise<void>;
+  readonly #setTimer: (callback: () => void, ms: number) => unknown;
+  readonly #clearTimer: (handle: unknown) => void;
+  readonly #maxUnavailableWaitMs: number;
+  readonly #autoReload: boolean;
+  readonly #platform?: NodeJS.Platform;
+  readonly #readText: (path: string) => Promise<string>;
+  readonly #stat: (path: string) => Promise<{ isFile(): boolean; size: number }>;
+  readonly #rename: (from: string, to: string) => Promise<void>;
+
   #state: PluginState = emptyState();
   #loaded = false;
+  #available = false;
+  #loadAttempted = false;
+  #disposed = false;
+  #degraded = false;
+  #loadNotice: StateLoadNotice | null = null;
+  #recoveryHandler: ((state: PluginState) => void) | null = null;
+  #reloadTimer: unknown = null;
+  #reloadFailures = 0;
+  #pendingResetBackup: string | null = null;
   #lane: Promise<unknown> = Promise.resolve();
 
-  constructor(dataDir: string, options: { now?: () => number } = {}) {
+  constructor(dataDir: string, options: StateStoreOptions = {}) {
     this.#legacyDir = resolve(dataDir);
     this.filePath = resolve(dataDir, "state.json");
     this.#now = options.now ?? Date.now;
+    this.#log = options.log ?? defaultLog;
+    this.#sleep = options.sleep ?? defaultSleep;
+    this.#setTimer = options.setTimer ?? defaultSetTimer;
+    this.#clearTimer = options.clearTimer ?? defaultClearTimer;
+    this.#maxUnavailableWaitMs = Math.max(0, options.maxUnavailableWaitMs ?? DEFAULT_MAX_UNAVAILABLE_WAIT_MS);
+    this.#autoReload = options.autoReload ?? true;
+    this.#platform = options.platform;
+    this.#readText = options.fs?.readText ?? ((path) => readFile(path, "utf8"));
+    this.#stat = options.fs?.stat ?? ((path) => fsStat(path));
+    this.#rename = options.fs?.rename ?? fsRename;
   }
 
   get current(): PluginState {
     return this.#state;
   }
 
+  get isAvailable(): boolean {
+    return this.#loaded && this.#available;
+  }
+
+  get loadNotice(): StateLoadNotice | null {
+    return this.#loadNotice;
+  }
+
+  /** 账本在降级开闸期间后台重读成功时回调（参数为刚加载并提交后的内存状态）。 */
+  setRecoveryHandler(handler: (state: PluginState) => void): void {
+    this.#recoveryHandler = handler;
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    this.#clearReloadTimer();
+  }
+
   async load(): Promise<PluginState> {
     return this.#serialize(async () => {
-      const { state: raw, migrated } = await this.#readOrMigrate();
-      const { state, changed } = pruneState(raw, this.#now());
-      this.#state = state;
-      this.#loaded = true;
-      if (migrated || changed) await this.#writeAtomic(state);
-      return state;
+      if (this.#disposed) return this.#state;
+      if (this.#loaded && this.#available) return this.#state;
+      if (this.#degraded) return this.#state;
+      this.#loadAttempted = true;
+      await this.#loadWithRetryInLane();
+      return this.#state;
     });
   }
 
   async update<T>(mutator: (draft: PluginState) => { next: PluginState; result: T } | void): Promise<T | undefined> {
+    if (!this.#loadAttempted) await this.load();
     return this.#serialize(async () => {
-      let migrated = false;
-      if (!this.#loaded) {
-        const res = await this.#readOrMigrate();
-        migrated = res.migrated;
-        this.#state = pruneState(res.state, this.#now()).state;
-        this.#loaded = true;
+      if (this.#disposed || !this.#loaded || !this.#available) {
+        throw Object.assign(new Error("状态账本暂时无法读取，请稍后重试。"), { code: "STATE_UNAVAILABLE" });
       }
       const cloned = structuredClone(this.#state);
       const outcome = mutator(cloned);
       const candidate = outcome ? outcome.next : cloned;
       const { state } = pruneState(pluginStateSchema.parse(candidate), this.#now());
-      if (migrated || JSON.stringify(state) !== JSON.stringify(this.#state)) {
+      if (JSON.stringify(state) !== JSON.stringify(this.#state)) {
         await this.#writeAtomic(state);
         this.#state = state;
       }
       return outcome ? outcome.result : undefined;
+    });
+  }
+
+  /**
+   * 229-3 单一事务提交入口：在 #serialize 串行区内对最新账本校验 id + 源相位，仅文件 IO 错误返回 "io"。
+   * apply 抛错/最终 schema 校验失败 → program-error（不写盘、不重试）；状态从不先于磁盘替换内存。
+   */
+  async commitTransaction<T>(req: TxCommitRequest<T>): Promise<TxCommitResult<T>> {
+    if (!this.#loadAttempted) await this.load();
+    return this.#serialize(async (): Promise<TxCommitResult<T>> => {
+      if (this.#disposed || !this.#loaded || !this.#available) return { ok: false, reason: "unavailable" };
+      const cloned = structuredClone(this.#state);
+      const current = cloned.transaction ?? null;
+      if (req.id !== null && current?.id !== req.id) return { ok: false, reason: "conflict" };
+      const source: TxSource = current ? current.phase : "none";
+      if (!req.from.includes(source)) return { ok: false, reason: "conflict" };
+      let value: T;
+      let nextState: PluginState;
+      try {
+        value = req.apply(cloned, current);
+        nextState = pruneState(pluginStateSchema.parse(cloned), this.#now()).state;
+      } catch (error) {
+        return { ok: false, reason: "program-error", error };
+      }
+      try {
+        if (JSON.stringify(nextState) !== JSON.stringify(this.#state)) {
+          await this.#writeAtomic(nextState);
+          this.#state = nextState;
+        }
+      } catch (error) {
+        return { ok: false, reason: "io", error };
+      }
+      return { ok: true, tx: this.#state.transaction, value };
+    });
+  }
+
+  /** 降级开闸后的后台重读入口（生产由 250→5s 定时器调用；测试可直接确定性地触发一次）。 */
+  async retryLoadNow(): Promise<void> {
+    return this.#serialize(async () => {
+      if (this.#disposed || (this.#loaded && this.#available)) return;
+      await this.#attemptReloadInLane();
     });
   }
 
@@ -277,23 +423,215 @@ export class StateStore {
     return next;
   }
 
-  async #readOrMigrate(): Promise<{ state: PluginState; migrated: boolean }> {
-    try {
-      const handle = await open(this.filePath, "r");
-      try {
-        const info = await handle.stat();
-        if (!info.isFile() || info.size > MAX_BYTES) throw new Error("Invalid state.json size");
-        const parsed = JSON.parse(await handle.readFile("utf8"));
-        return { state: pluginStateSchema.parse(parsed), migrated: false };
-      } finally {
-        await handle.close();
+  async #loadWithRetryInLane(): Promise<void> {
+    let firstFailureAt: number | null = null;
+    let waitedTotal = 0;
+    let attempts = 0;
+    for (;;) {
+      const result = await this.#tryLoadVariant();
+      if (result === "loaded") {
+        this.#clearReloadTimer();
+        this.#degraded = false;
+        return;
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw new Error("无法读取插件状态账本 state.json");
+      if (this.#disposed) return;
+      const now = this.#now();
+      if (firstFailureAt === null) firstFailureAt = now;
+      const elapsed = Math.max(now - firstFailureAt, waitedTotal);
+      if (elapsed >= this.#maxUnavailableWaitMs) {
+        this.#enterDegraded(result.error);
+        return;
       }
-      return { state: await this.#migrateLegacyFiles(), migrated: true };
+      attempts += 1;
+      let waitMs = Math.min(READ_RETRY_CAP_MS, READ_RETRY_BASE_MS * 2 ** (attempts - 1));
+      const remaining = this.#maxUnavailableWaitMs - elapsed;
+      if (waitMs > remaining) waitMs = remaining;
+      await this.#sleep(waitMs);
+      waitedTotal += waitMs;
+      if (this.#disposed) return;
     }
+  }
+
+  async #attemptReloadInLane(): Promise<void> {
+    const wasDegraded = this.#degraded;
+    const result = await this.#tryLoadVariant();
+    if (result === "loaded") {
+      this.#clearReloadTimer();
+      this.#reloadFailures = 0;
+      const recovered = wasDegraded || this.#degraded;
+      this.#degraded = false;
+      if (recovered) {
+        if (this.#loadNotice?.kind === "unavailable-degraded") this.#loadNotice = null;
+        try { this.#recoveryHandler?.(this.#state); } catch { /* handler must not break store */ }
+      }
+      return;
+    }
+    if (this.#disposed) return;
+    this.#scheduleBackgroundReload();
+  }
+
+  async #tryLoadVariant(): Promise<"loaded" | { error: unknown }> {
+    const read = await this.#classifyLedger();
+    if (read.kind === "ok") {
+      const { state, changed } = pruneState(read.state, this.#now());
+      this.#state = state;
+      this.#loaded = true;
+      this.#available = true;
+      this.#loadNotice = null;
+      this.#degraded = false;
+      this.#pendingResetBackup = null;
+      if (changed) {
+        try { await this.#writeAtomic(state); } catch (error) { this.#emitLog("状态账本规范化回写失败（已按内存已读内容运行）: " + errorCode(error)); }
+      }
+      return "loaded";
+    }
+    if (read.kind === "missing") return await this.#handleMissing();
+    if (read.kind === "corrupt") return await this.#handleCorrupt(read.reason);
+    return { error: read.error };
+  }
+
+  async #classifyLedger(): Promise<LedgerRead> {
+    let info: { isFile(): boolean; size: number };
+    try {
+      info = await this.#stat(this.filePath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return { kind: "missing" };
+      return { kind: "unavailable", error };
+    }
+    if (!info.isFile() || info.size > MAX_BYTES) return { kind: "corrupt", reason: "size-or-nonfile" };
+    let text: string;
+    try {
+      text = await this.#readText(this.filePath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return { kind: "missing" };
+      return { kind: "unavailable", error };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return { kind: "corrupt", reason: "json-parse" };
+    }
+    try {
+      return { kind: "ok", state: pluginStateSchema.parse(parsed) };
+    } catch {
+      return { kind: "corrupt", reason: "schema-validation" };
+    }
+  }
+
+  async #handleMissing(): Promise<"loaded" | { error: unknown }> {
+    if (this.#pendingResetBackup) {
+      const fresh = emptyState();
+      try {
+        await this.#writeAtomic(fresh);
+      } catch (error) {
+        this.#emitLog("损坏账本已备份但重置写入失败，将继续重试: " + errorCode(error));
+        return { error };
+      }
+      const backupPath = this.#pendingResetBackup;
+      this.#pendingResetBackup = null;
+      this.#state = fresh;
+      this.#loaded = true;
+      this.#available = true;
+      this.#degraded = false;
+      this.#loadNotice = {
+        kind: "corrupt-reset",
+        message: `状态账本损坏，已备份为 ${basename(backupPath)} 并重置为无事务账本。`,
+        backupPath,
+      };
+      this.#emitLog(this.#loadNotice.message);
+      return "loaded";
+    }
+    const legacy = await this.#migrateLegacyFiles();
+    const { state } = pruneState(legacy, this.#now());
+    this.#state = state;
+    this.#loaded = true;
+    this.#available = true;
+    this.#degraded = false;
+    this.#loadNotice = null;
+    try {
+      await this.#writeAtomic(state);
+    } catch (error) {
+      this.#emitLog("初始化状态账本写入失败，已按无事务继续运行并将重试: " + errorCode(error));
+    }
+    return "loaded";
+  }
+
+  async #handleCorrupt(reason: string): Promise<"loaded" | { error: unknown }> {
+    const stamp = new Date(this.#now()).toISOString().replace(/[-:.]/g, "");
+    const backupPath = resolve(dirname(this.filePath), `state.json.corrupt-${stamp}-${randomBytes(4).toString("hex")}`);
+    try {
+      await renameAtomic(this.filePath, backupPath, { renameFn: this.#rename, sleepFn: this.#sleep, ...(this.#platform ? { platform: this.#platform } : {}) });
+    } catch (error) {
+      this.#emitLog(`状态账本损坏（${reason}）但备份失败，保留原文件并按暂不可读重试: ` + errorCode(error));
+      return { error };
+    }
+    try {
+      await this.#stat(backupPath);
+    } catch (error) {
+      this.#emitLog("状态账本备份确认失败，将继续重试: " + errorCode(error));
+      return { error };
+    }
+    this.#pendingResetBackup = backupPath;
+    const fresh = emptyState();
+    try {
+      await this.#writeAtomic(fresh);
+    } catch (error) {
+      this.#emitLog("损坏账本已备份但重置写入失败，将继续重试: " + errorCode(error));
+      return { error };
+    }
+    this.#pendingResetBackup = null;
+    this.#state = fresh;
+    this.#loaded = true;
+    this.#available = true;
+    this.#degraded = false;
+    this.#loadNotice = {
+      kind: "corrupt-reset",
+      message: `状态账本损坏（${reason}），已备份为 ${basename(backupPath)} 并重置为无事务账本。`,
+      backupPath,
+    };
+    this.#emitLog(this.#loadNotice.message);
+    return "loaded";
+  }
+
+  #enterDegraded(error: unknown): void {
+    this.#loaded = false;
+    this.#available = false;
+    this.#state = emptyState();
+    this.#degraded = true;
+    this.#loadNotice = {
+      kind: "unavailable-degraded",
+      message: "状态账本暂时无法读取，已先恢复消息发送并继续重试。",
+    };
+    this.#emitLog(`状态账本暂不可读（${errorCode(error)}），累计重试达到上限，已先恢复消息发送并继续后台重试。`);
+    this.#scheduleBackgroundReload();
+  }
+
+  #scheduleBackgroundReload(): void {
+    if (this.#disposed || !this.#autoReload) return;
+    this.#clearReloadTimer();
+    const delayMs = Math.min(READ_RETRY_CAP_MS, READ_RETRY_BASE_MS * 2 ** Math.min(this.#reloadFailures, 5));
+    this.#reloadFailures += 1;
+    const handle = this.#setTimer(() => {
+      this.#reloadTimer = null;
+      if (this.#disposed) return;
+      void this.retryLoadNow().catch(() => undefined);
+    }, delayMs);
+    this.#reloadTimer = handle;
+    if (handle && typeof handle === "object" && "unref" in handle) {
+      const unref = (handle as { unref?: unknown }).unref;
+      if (typeof unref === "function") unref.call(handle);
+    }
+  }
+
+  #clearReloadTimer(): void {
+    if (this.#reloadTimer === null) return;
+    this.#clearTimer(this.#reloadTimer);
+    this.#reloadTimer = null;
+  }
+
+  #emitLog(message: string): void {
+    try { this.#log(sanitizeLogText(message, { maxLength: 300, truncationMarker: "" })); } catch { /* logging must not break load */ }
   }
 
   async #migrateLegacyFiles(): Promise<PluginState> {
@@ -341,7 +679,7 @@ export class StateStore {
     await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
     try {
       await writeFile(tmp, JSON.stringify(validated), { mode: 0o600, flag: "wx", flush: true });
-      await renameAtomic(tmp, this.filePath);
+      await renameAtomic(tmp, this.filePath, { renameFn: this.#rename, sleepFn: this.#sleep, ...(this.#platform ? { platform: this.#platform } : {}) });
     } finally {
       await unlink(tmp).catch(() => undefined);
     }

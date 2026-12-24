@@ -48,33 +48,47 @@ export function redactAbsolutePaths(text: string, homeDir?: string): string {
   return redactPaths(text, { mode: "all", homeDirs: [homeDir ?? homedir()] });
 }
 
-/** AG-specific public IPv4 masking (exit IPs in ACL pages); loopback stays useful for diagnostics. */
-function maskPublicIps(text: string): string {
-  return text.replace(/\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b/g, "[ip-redacted]");
+/**
+ * 229-1/AG 声明式网络脱敏：日志级与显示级都遮所有合法 IPv4（母版只接受合法 0–255 octet，
+ * 保留版本数/非 IP 数字串），精确 127.0.0.1 回环仍保留用于排障。maskEmails 不声明网络策略。
+ */
+const AG_NETWORK_REDACTION = {
+  ipv4: "all",
+  preserveLoopback: true,
+  ipv4Placeholder: "[ip-redacted]",
+} as const;
+
+export interface TextRedactionLimit {
+  maxLength?: number;
+  truncationMarker?: string;
 }
 
-/** 日志级漏斗：主目录整段 `~` + 共享凭据/邮箱脱敏 + 公网 IP 打码；先脱敏，调用方再限长。 */
-export function sanitizeLogText(text: string): string {
-  const out = redactPrivateText(String(text ?? ""), {
+/** 日志级漏斗：主目录整段 `~` + 共享凭据/邮箱脱敏 + 声明式 IPv4 打码；可选 maxLength 由母版最后安全截断。 */
+export function sanitizeLogText(text: string, limit: TextRedactionLimit = {}): string {
+  return redactPrivateText(String(text ?? ""), {
     mode: "home",
     homeDirs: [homedir()],
     redactEmails: true,
     emailPlaceholder: "[email-redacted]",
     credentialPlaceholder: "[redacted]",
+    network: AG_NETWORK_REDACTION,
+    ...(limit.maxLength !== undefined ? { maxLength: limit.maxLength } : {}),
+    ...(limit.truncationMarker !== undefined ? { truncationMarker: limit.truncationMarker } : {}),
   });
-  return maskPublicIps(out);
 }
 
-/** 显示级漏斗：全部绝对路径 + 凭据 + 邮箱 + 公网 IP；用于界面/工具返回/RPC 抛错与展示字段。 */
-export function sanitizeDisplayText(text: string): string {
-  const out = redactPrivateText(String(text ?? ""), {
+/** 显示级漏斗：全部绝对路径 + 凭据 + 邮箱 + 声明式 IPv4；用于界面/工具返回/RPC 抛错与展示字段。 */
+export function sanitizeDisplayText(text: string, limit: TextRedactionLimit = {}): string {
+  return redactPrivateText(String(text ?? ""), {
     mode: "all",
     homeDirs: [homedir()],
     redactEmails: true,
     emailPlaceholder: "[email-redacted]",
     credentialPlaceholder: "[redacted]",
+    network: AG_NETWORK_REDACTION,
+    ...(limit.maxLength !== undefined ? { maxLength: limit.maxLength } : {}),
+    ...(limit.truncationMarker !== undefined ? { truncationMarker: limit.truncationMarker } : {}),
   });
-  return maskPublicIps(out);
 }
 export interface ErrorLogTail {
   present: boolean;
@@ -145,9 +159,8 @@ export async function readErrorLogTail(
     return {
       present: true,
       lines: lines.map((line) => {
-        // 140-A 补充：面板展示行属界面出口，显示级全路径遮罩（先脱敏后 400 限长）。
-        const sanitized = sanitizeDisplayText(line);
-        return sanitized.length > lineMaxChars ? sanitized.slice(0, lineMaxChars) + "…" : sanitized;
+        // 140-A 补充：面板展示行属界面出口，显示级全路径遮罩；229-1 起 400 限长由母版 maxLength 安全截断。
+        return sanitizeDisplayText(line, { maxLength: lineMaxChars, truncationMarker: "…" });
       }),
     };
   } catch {
