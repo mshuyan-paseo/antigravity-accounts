@@ -35,7 +35,8 @@ test("retry-success election produces a sanitized summary line with live, retrie
     async fetchQuota(id) {
       const nth = (calls.get(id) ?? 0) + 1;
       calls.set(id, nth);
-      if (nth === 1) throw new BackendError("TIMEOUT", { temporary: true });
+      // AG-03: a whitelisted transient transport reset gets the single bounded retry.
+      if (nth === 1) throw new BackendError("UNAVAILABLE", { temporary: true, transportCode: "ECONNRESET" });
       return quota(now0, id === "b" ? 0.6 : 0.5);
     },
   }, { now: () => now0, sleep: async () => {}, onRead: (event) => events.push(event) });
@@ -55,8 +56,13 @@ test("retry-success election produces a sanitized summary line with live, retrie
   assert.equal(summary!.budgetExceeded, false);
   assert.equal(typeof summary!.durationMs, "number");
   assert.ok((summary!.durationMs as number) >= 0);
-  // Attempt-level failure lines still exist (the old observability contract is unchanged).
-  assert.equal(events.filter((e) => e.source === "election" && e.result === "failed").length, 2);
+  // AG-04: onRead carries only the FINAL outcome of each shared read. The intermediate failed
+  // attempts stay in onAttempt instrumentation (retriedSucceeded=2 above) and never each emit a
+  // warn line; the final retry-success is visible once as an ok event with attempt=2.
+  assert.equal(events.filter((e) => e.source === "election" && e.result === "failed").length, 0, "intermediate retry attempts do not surface as failed onRead log events");
+  const completed = events.filter((e) => e.source === "election" && e.result === "ok");
+  assert.equal(completed.length, 2);
+  assert.ok(completed.every((e) => e.attempt === 2), "final summary carries the successful retry attempt number");
 
   const decision = electAccount({
     now: now0,

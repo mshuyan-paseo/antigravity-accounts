@@ -36,10 +36,10 @@ test("P2-A: respectReadBackoff skips verification reads inside the shared failur
   }, { now: () => now, sleep: async () => {} });
   await store.syncAccounts();
 
-  // fix-r4 review B1: retries are store-owned (SHARED_READ_RETRIES=2 → 3 attempts per failing read).
-  // The caller's `retries: 0` now only sizes its own wait cap, not the shared read's retry count.
+  // AG-03 (207-C): a 500 fails fast in ONE attempt; the caller's `retries` option only sizes its
+  // own no-signal wait cap and never adds a blind in-read retry for 5xx.
   await assert.rejects(store.fetchAccountQuota("a", 5_000, { retries: 0 }));
-  assert.equal(calls, 3);
+  assert.equal(calls, 1);
   assert.equal(store.readFailure("a")?.nextRetryAt, now + 15_000);
 
   // Inside the window: a verification read must not hit the backend, must not extend the
@@ -49,7 +49,7 @@ test("P2-A: respectReadBackoff skips verification reads inside the shared failur
     store.fetchAccountQuota("a", 5_000, { retries: 2, respectReadBackoff: true }),
     (e: BackendError) => e.code === "UNAVAILABLE" && e.temporary && e.unavailability === undefined,
   );
-  assert.equal(calls, 3, "no backend read inside the backoff window");
+  assert.equal(calls, 1, "no backend read inside the backoff window");
   assert.equal(store.readFailure("a")?.streak, 1, "a skipped verification is not a new observation");
   assert.equal(store.readFailure("a")?.nextRetryAt, 1_015_000);
 
@@ -57,7 +57,7 @@ test("P2-A: respectReadBackoff skips verification reads inside the shared failur
   now += 10_001;
   failing = false;
   await store.fetchAccountQuota("a", 5_000, { retries: 0, respectReadBackoff: true });
-  assert.equal(calls, 4);
+  assert.equal(calls, 2);
   assert.equal(store.readFailure("a"), undefined);
 });
 
@@ -114,22 +114,22 @@ test("P2-A: quota-notice reconciliation cannot amplify into per-tick retry burst
   });
   try {
     // Five ticks inside the first 15s backoff window: only the first tick may read
-    // (one bounded 3-attempt burst). Before the fix every tick issued a fresh burst.
+    // (one fail-fast 500 attempt under AG-03). Before the fix every tick issued a fresh burst.
     for (let tick = 0; tick < 5; tick++) {
       await engine.reconcileQuotaNotices("a@example.test");
       now += 1_000;
     }
-    assert.equal(calls, 3, "verification reads must respect the shared backoff, not re-read every tick");
+    assert.equal(calls, 1, "verification reads must respect the shared backoff, not re-read every tick");
     assert.equal(state.current.pendingResumes.length, 1, "the unconfirmed notice is kept during backoff");
     assert.equal(state.current.pendingResumes[0]?.confirmed, false);
 
-    // After the window expires exactly one more bounded burst runs, then backoff again.
+    // After the window expires exactly one more fail-fast read runs, then backoff again.
     now += 15_000;
     await engine.reconcileQuotaNotices("a@example.test");
-    assert.equal(calls, 6);
+    assert.equal(calls, 2);
     now += 1_000;
     await engine.reconcileQuotaNotices("a@example.test");
-    assert.equal(calls, 6, "the second window is gated again");
+    assert.equal(calls, 2, "the second window is gated again");
     assert.equal(state.current.pendingResumes.length, 1);
   } finally {
     engine.dispose();

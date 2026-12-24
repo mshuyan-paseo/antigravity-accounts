@@ -27,6 +27,8 @@ export const ACCOUNT_PROVIDER_CONTRACT_VERSION = 1;
 const MAX_FRAME = 64 * 1024;
 const DEFAULT_PER_ACCOUNT_BUDGET_MS = 8_000;
 const DEFAULT_TOTAL_BUDGET_MS = 20_000;
+/** AG-06: bounded fan-out for refreshQuota (same scale as election/quota refresh concurrency). */
+const REFRESH_QUOTA_CONCURRENCY = 5;
 // Backend account ids are lowercase UUIDs (WinCredHelper.cs UuidPattern:23-26).
 const ACCOUNT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // Audit integrity: only these op names may ever reach the audit log. Caller-supplied op strings
@@ -377,8 +379,13 @@ export class AccountProvider {
           return;
         }
         const deadline = Date.now() + this.#totalBudgetMs;
-        const refreshed: ProviderAccount[] = [];
-        for (const id of ids as string[]) {
+        const requestedIds = ids as string[];
+        const refreshed: ProviderAccount[] = new Array(requestedIds.length);
+        // AG-06: bounded concurrent fan-out instead of serial await. A slow head can no longer
+        // starve later accounts out of the shared total budget; each account still gets its own
+        // AbortController whose budget is trimmed to min(perAccountBudgetMs, deadline - now),
+        // failures/timeouts stay independently stale, and results are placed by original index.
+        const refreshOne = async (id: string): Promise<ProviderAccount> => {
           const account = byId.get(id)!;
           let quota = account.quota ?? null;
           let stale = false;
@@ -411,11 +418,21 @@ export class AccountProvider {
           }
           const view = accountView(account, currentAccountId);
           const quotaViewValue = sharedQuota ? providerQuotaFromNormalized(sharedQuota) : quotaView(quota);
-          refreshed.push({
+          return {
             ...view,
             quota: quotaViewValue && stale ? { ...quotaViewValue, stale: true } : quotaViewValue,
-          });
-        }
+          };
+        };
+        let cursor = 0;
+        const workers = Math.min(REFRESH_QUOTA_CONCURRENCY, requestedIds.length);
+        await Promise.all(Array.from({ length: workers }, async () => {
+          while (true) {
+            const index = cursor++;
+            if (index >= requestedIds.length) return;
+            const id = requestedIds[index]!;
+            refreshed[index] = await refreshOne(id);
+          }
+        }));
         send({ currentAccountId, accounts: refreshed });
       } else if (op === "issueAgyCredential") {
         const id = frame.id;

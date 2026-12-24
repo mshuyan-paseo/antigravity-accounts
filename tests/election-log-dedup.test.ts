@@ -184,14 +184,15 @@ test("mixed cadence (R1-1): 3-minute live prefetch over one hour keeps the stead
  */
 const source = readFileSync(fileURLToPath(new URL("../index.server.ts", import.meta.url)), "utf8");
 
-test("wiring: no ungated console.warn(electionLogLine(...)) remains anywhere in index.server.ts", () => {
-  // The single funnel emitElectionLog is itself gated (shouldEmit before console.warn); every
-  // OTHER direct console.warn(electionLogLine(...)) would bypass the gate and is forbidden.
+test("wiring: no ungated direct console line for electionLogLine remains anywhere in index.server.ts", () => {
+  // AG-07: the single funnel emitElectionLog is gated and routes neutral telemetry through
+  // emitPluginLog -> console.info. Any OTHER direct console call of electionLogLine would bypass
+  // both the gate and the severity helper (and raw console.warn would mislabel stdout telemetry).
   const funnelStart = source.indexOf("function emitElectionLog(");
   assert.ok(funnelStart >= 0, "the gated funnel must exist");
   const funnelEnd = source.indexOf("\n  }", funnelStart) + "\n  }".length;
   const withoutFunnel = source.slice(0, funnelStart) + source.slice(funnelEnd);
-  assert.doesNotMatch(withoutFunnel, /console\.warn\(\s*electionLogLine/);
+  assert.doesNotMatch(withoutFunnel, /console\.(?:warn|info|error|log)\(\s*electionLogLine/);
 });
 
 test("wiring: evaluateAutoSwitch routes all five exits through emitElectionLog and resets on early ok/cooldown/unverified return", () => {
@@ -230,7 +231,8 @@ test("wiring: emitElectionLog is the single gate-controlled funnel for all seven
   assert.ok(end > start);
   const body = source.slice(start, end);
   assert.match(body, /electionLogGate\.shouldEmit\(/, "the funnel consults the gate");
-  assert.match(body, /console\.warn\(electionLogLine\(summary, reasonCode\)\)/, "the funnel keeps the legacy line format");
+  assert.match(body, /emitPluginLog\(electionLogChannel\(decision\), electionLogLine\(summary, reasonCode\)\)/, "the funnel keeps the legacy line format but routes it through the graded stdout/stderr helper");
+  assert.doesNotMatch(body, /console\.warn\(/, "neutral election telemetry must not be sent to stderr");
   // 7 call sites (5 evaluateAutoSwitch exits + prefetch + target-fallback) + 1 definition.
   assert.equal((source.match(/emitElectionLog\(/g) ?? []).length, 8);
 });

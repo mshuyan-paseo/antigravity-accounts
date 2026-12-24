@@ -93,12 +93,22 @@ export const ELECTION_TOTAL_BUDGET_MS = 35_000;
  */
 const SHARED_READ_ATTEMPT_TIMEOUT_MS = 30_000;
 /**
- * Store-owned retry policy for the shared read: the upper bound across callers (max retries 2 with the
- * default backoff ladder). Callers no longer configure retries/backoff — they only decide how long they
- * themselves wait; the underlying read's retry lifecycle belongs to the store alone.
+ * AG-03: the shared read retries only genuinely transient transport reset/EOF or HTTP 409 BUSY,
+ * exactly ONCE with a bounded jittered delay. 429/5xx/TIMEOUT/EMPTY_QUOTA fail fast and are paced
+ * by the per-account exponential backoff (honouring Retry-After) / the next round instead.
+ * SHARED_READ_RETRIES / RETRY_BACKOFF_MS remain only the legacy no-signal caller wait-cap shape:
+ * callers no longer configure the shared read's lifecycle, they only decide how long they wait.
  */
-const SHARED_READ_RETRIES = 2;
+const SHARED_READ_RETRIES = 1;
 const RETRY_BACKOFF_MS = [1_500, 3_500, 5_000] as const;
+/** Bounded jittered delay for the single whitelisted transient retry: [base, base + jitter]. */
+export const TRANSIENT_RETRY_BASE_MS = 300;
+export const TRANSIENT_RETRY_JITTER_MS = 400;
+/** Scheduled rounds need at least this much remaining budget to start a new attempt. */
+export const SCHEDULED_MIN_ATTEMPT_BUDGET_MS = 10_000;
+const TRANSIENT_RETRY_TRANSPORT_CODES: ReadonlySet<string> = new Set([
+  "ECONNRESET", "ECONNABORTED", "EPIPE", "UND_ERR_CLOSED", "UND_ERR_SOCKET", "SocketError", "EOF",
+]);
 const SECOND_PASS_DELAY_MS = 1_500;
 const LOW_THRESHOLD = 0.10;
 const EXHAUSTED_THRESHOLD = 0;
@@ -139,6 +149,25 @@ export function scheduledBackoffDelayMs(streak: number): number {
 /** Bounded active-account read retry: 15s doubling to a 2min cap (replaces the old 30s→30min). */
 export function activeReadRetryDelayMs(streak: number): number {
   return Math.min(ACTIVE_READ_RETRY_CAP_MS, ACTIVE_READ_RETRY_BASE_MS * (2 ** Math.max(0, streak - 1)));
+}
+
+/**
+ * AG-03 failure-class retry dispatch. Returns "transient-once" ONLY for a real transport
+ * reset/EOF (whitelisted transportCode) or BUSY; every other failure (429/5xx, TIMEOUT, semantic
+ * EMPTY_QUOTA, locks, auth/config/invalid response) returns "none" so the read settles at once.
+ */
+export function classifyQuotaReadRetry(error: unknown): "none" | "transient-once" {
+  if (!(error instanceof BackendError)) return "none";
+  if (error.unavailability) return "none";
+  if (error.failureKind === "EMPTY_QUOTA" || error.failureKind === "RATE_LIMITED") return "none";
+  if (error.httpStatus === 429) return "none";
+  if (typeof error.httpStatus === "number" && error.httpStatus >= 500) return "none";
+  if (error.code === "TIMEOUT") return "none";
+  if (error.code === "BUSY") return "transient-once";
+  if (error.code === "UNAVAILABLE" && error.transportCode && TRANSIENT_RETRY_TRANSPORT_CODES.has(error.transportCode)) {
+    return "transient-once";
+  }
+  return "none";
 }
 
 export interface AccountReadFailure {
@@ -346,6 +375,8 @@ export class QuotaStore {
   readonly #onRead?: (event: QuotaReadEvent) => void;
   readonly #onHostHealthChange?: (event: HostHealthTransition) => void;
   readonly #refreshBudgetMs: number;
+  readonly #random: () => number;
+  readonly #scheduledMinAttemptBudgetMs: number;
   #accounts: BackendAccount[] = [];
   #liveQuotas = new Map<string, NormalizedAccountQuota>();
   #observedHealth = new Map<string, AccountUnavailability>();
@@ -372,6 +403,10 @@ export class QuotaStore {
       /** Called once per host-level state transition (entering / leaving host-degraded). */
       onHostHealthChange?: (event: HostHealthTransition) => void;
       refreshBudgetMs?: number;
+      /** Injectable jitter source for the single whitelisted transient retry (default Math.random). */
+      random?: () => number;
+      /** Minimum remaining budget for a scheduled round to start an attempt (default 10s). */
+      scheduledMinAttemptBudgetMs?: number;
     } = {},
   ) {
     this.#backend = backend;
@@ -381,6 +416,8 @@ export class QuotaStore {
     this.#onRead = options.onRead;
     this.#onHostHealthChange = options.onHostHealthChange;
     this.#refreshBudgetMs = options.refreshBudgetMs ?? REFRESH_BUDGET_MS;
+    this.#random = options.random ?? Math.random;
+    this.#scheduledMinAttemptBudgetMs = options.scheduledMinAttemptBudgetMs ?? SCHEDULED_MIN_ATTEMPT_BUDGET_MS;
     this.#hostHealth = new HostHealth(this.#now, this.#onHostHealthChange);
   }
 
@@ -456,11 +493,14 @@ export class QuotaStore {
     if (this.#disposed || !this.getAccount(accountId)) return;
     const streak = (this.#readFailures.get(accountId)?.streak ?? 0) + 1;
     const at = this.#now();
+    const retryAfterMs = typeof error.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs)
+      ? Math.max(0, error.retryAfterMs)
+      : 0;
     this.#readFailures.set(accountId, {
       kind: readFailureKindOf(error),
       at,
       streak,
-      nextRetryAt: at + activeReadRetryDelayMs(streak),
+      nextRetryAt: at + Math.max(activeReadRetryDelayMs(streak), retryAfterMs),
     });
   }
 
@@ -515,14 +555,15 @@ export class QuotaStore {
     return this.#scheduledBackoff.get(accountId)?.nextAllowedAt ?? 0;
   }
 
-  #bumpScheduledBackoff(accountId: string): void {
+  #bumpScheduledBackoff(accountId: string, retryAfterMs?: number): void {
     // S1/R2 (C4/C5): a refresh failure settling after the account was removed or the store disposed must
     // not write the gone account back into scheduledBackoff. Account presence is the authoritative signal.
     if (this.#disposed || !this.getAccount(accountId)) return;
     const streak = (this.#scheduledBackoff.get(accountId)?.streak ?? 0) + 1;
+    const serverWait = typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : 0;
     this.#scheduledBackoff.set(accountId, {
       streak,
-      nextAllowedAt: this.#now() + scheduledBackoffDelayMs(streak),
+      nextAllowedAt: this.#now() + Math.max(scheduledBackoffDelayMs(streak), serverWait),
     });
   }
 
@@ -687,11 +728,12 @@ export class QuotaStore {
     // Store-owned retry policy and per-attempt timeout (fix-r4 review B1): no caller parameter decides
     // the underlying read's lifecycle. Waiters only bound their own wait.
     const maxRetries = SHARED_READ_RETRIES;
-    const delays = RETRY_BACKOFF_MS;
-    // One attempt event -> #onRead exactly once, buffered for replay, broadcast to every waiter.
-    const emit = (result: QuotaReadEvent["result"], attemptNo: number, started: number, error?: unknown) => {
+    // AG-04: per-attempt instrumentation (buffered replay + onAttempt observers such as election
+    // retriedSucceeded / wave fast-fail) stays per attempt, but the #onRead LOG exit receives ONLY
+    // the final outcome of the shared read: intermediate internal retries never each emit a warn.
+    const buildEvent = (result: QuotaReadEvent["result"], attemptNo: number, started: number, error?: unknown): QuotaReadEvent => {
       const backendError = error instanceof BackendError ? error : undefined;
-      const event: QuotaReadEvent = {
+      return {
         account,
         source: options.source ?? "direct",
         attempt: attemptNo,
@@ -702,7 +744,8 @@ export class QuotaStore {
         httpStatus: backendError?.httpStatus,
         transportCode: backendError?.transportCode,
       };
-      this.#onRead?.(event);
+    };
+    const publishAttempt = (event: QuotaReadEvent) => {
       shared.attemptEvents.push(event);
       for (const waiter of shared.waiters) waiter.onAttempt?.(event);
     };
@@ -785,7 +828,9 @@ export class QuotaStore {
             }
             if (bumped) normalized.fetchedAt = now;
           }
-          emit(normalized.forbidden ? "forbidden" : normalized.restricted ? "restricted" : hasQuotaReadings(normalized) ? "ok" : "empty", attemptNo, started);
+          const okEvent = buildEvent(normalized.forbidden ? "forbidden" : normalized.restricted ? "restricted" : hasQuotaReadings(normalized) ? "ok" : "empty", attemptNo, started);
+          publishAttempt(okEvent);
+          this.#onRead?.(okEvent);
           break;
         } catch (error) {
           // Internal cancellation (last waiter left / dispose / removal): discard, settle once.
@@ -796,16 +841,20 @@ export class QuotaStore {
           }
           // Record the real error before emitting so onAttempt observers (AG-05 wave fast-fail) see it synchronously.
           if (error instanceof BackendError && !error.unavailability) shared.lastRealError = error;
-          emit("failed", attemptNo, started, error);
+          const failedEvent = buildEvent("failed", attemptNo, started, error);
+          publishAttempt(failedEvent);
           // S1: never write health for an account/store already torn down (same-batch removal race).
           if (error instanceof BackendError && error.unavailability && !(shared.cancelled && shared.suppressAccounting)) this.#rememberHealth(accountId, error.unavailability);
-          const retryable = error instanceof BackendError && !error.unavailability &&
-            (error.code === "TIMEOUT" || error.code === "BUSY" || error.temporary);
-          if (!retryable || attempt >= maxRetries) {
+          // AG-03: only whitelisted transport reset/EOF or BUSY gets one bounded jittered retry.
+          if (classifyQuotaReadRetry(error) !== "transient-once" || attempt >= maxRetries) {
+            // AG-04: this is the final outcome of the shared read -> one log event.
+            this.#onRead?.(failedEvent);
             settleFailure(error);
             throw error;
           }
-          const delayMs = delays[Math.min(attempt, delays.length - 1)] ?? 1_500;
+          const rawJitter = this.#random();
+          const boundedJitter = Number.isFinite(rawJitter) ? Math.min(1, Math.max(0, rawJitter)) : 0.5;
+          const delayMs = TRANSIENT_RETRY_BASE_MS + Math.floor(boundedJitter * TRANSIENT_RETRY_JITTER_MS);
           attempt++;
           try {
             await awaitWithAbort(this.#sleep(delayMs), controller.signal, deadlineError);
@@ -963,7 +1012,10 @@ export class QuotaStore {
         // written as updated, or paced. Guards the recovery pass re-reading an account removed mid-read.
         if (this.#disposed || !this.getAccount(acct.id)) return;
         const remaining = remainingMs();
-        if (!remaining || signal.aborted) {
+        // AG-03: a scheduled round must not start a new attempt that the shared deadline would
+        // deterministically truncate. Manual refreshes stay explicit user diagnostics.
+        const minAttemptBudget = origin === "scheduled" ? this.#scheduledMinAttemptBudgetMs : 0;
+        if (!remaining || signal.aborted || remaining < minAttemptBudget) {
           updateRow(index, { status: "failed", reason: "timeout" });
           this.#onRead?.({ account: maskedAccount(acct.email), source: origin, pass, attempt: 0, durationMs: 0, result: "skipped", reason: "DEADLINE" });
           transientFailures.add(acct.id);
@@ -1069,7 +1121,7 @@ export class QuotaStore {
             (!signal.aborted && isScheduledBackoffFailure(effectiveError)) ||
             (signal.aborted && observedRealError !== undefined && isScheduledBackoffFailure(observedRealError))
           )) {
-            this.#bumpScheduledBackoff(acct.id);
+            this.#bumpScheduledBackoff(acct.id, effectiveError instanceof BackendError ? effectiveError.retryAfterMs : undefined);
             bumpedScheduledBackoff = true;
           }
           const reason = mapFailureReason(effectiveError);
@@ -1104,7 +1156,8 @@ export class QuotaStore {
       await this.#runConcurrent(targets, REFRESH_CONCURRENCY, (acct, index) => tryAccount(acct, index, "initial"), REFRESH_STAGGER_MS, signal);
       if (retryQueue.length > 0) {
         retryQueue.sort((a, b) => a.index - b.index);
-        if (!signal.aborted) {
+        const recoveryBudgetOk = origin !== "scheduled" || remainingMs() >= this.#scheduledMinAttemptBudgetMs;
+        if (!signal.aborted && recoveryBudgetOk) {
           await awaitWithAbort(this.#sleep(SECOND_PASS_DELAY_MS), signal, new BackendError("TIMEOUT", { temporary: true })).catch((error) => {
             if (!signal.aborted) throw error;
           });

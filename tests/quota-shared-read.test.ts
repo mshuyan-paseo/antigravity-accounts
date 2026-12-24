@@ -179,7 +179,7 @@ test("C2: underlying read is aborted only when the LAST waiter leaves, and recor
       fetchStarted.resolve();
       return fetchGate.promise;
     },
-  }, { now: () => now0, sleep: async () => {}, refreshBudgetMs: 40 });
+  }, { now: () => now0, sleep: async () => {}, refreshBudgetMs: 40, scheduledMinAttemptBudgetMs: 0 });
   await store.syncAccounts();
 
   const electionAbort = new AbortController();
@@ -267,7 +267,8 @@ test("P2: joiner replays buffered attempt events so retriedSucceeded matches the
     async fetchQuota(id) {
       const nth = (calls.get(id) ?? 0) + 1;
       calls.set(id, nth);
-      if (id === "a" && nth === 1) throw new BackendError("UNAVAILABLE", { httpStatus: 500, temporary: true });
+      // AG-03: only a whitelisted transient transport reset enters the single bounded retry.
+      if (id === "a" && nth === 1) throw new BackendError("UNAVAILABLE", { temporary: true, transportCode: "ECONNRESET" });
       return quota(now0);
     },
   }, { now: () => now0, sleep: () => { backoffEntered.resolve(); return retryGate.promise; } });
@@ -331,7 +332,7 @@ test("C2: scheduled refresh's own budget cancellation does not bump scheduledBac
   const store = new QuotaStore({
     async listAccounts() { return accounts(["a"]); },
     async fetchQuota() { return new Promise<BackendQuota>(() => {}); }, // never answers within the budget
-  }, { now: () => now0, sleep: async () => {}, refreshBudgetMs: 30 });
+  }, { now: () => now0, sleep: async () => {}, refreshBudgetMs: 30, scheduledMinAttemptBudgetMs: 0 });
   await store.syncAccounts();
   await store.refreshAll("scheduled");
   assert.equal(store.scheduledBackoffUntil("a"), 0, "I6: own-budget cancel must not pace future scheduled reads");

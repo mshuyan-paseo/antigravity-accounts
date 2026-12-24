@@ -66,7 +66,8 @@ test("AG-05-2: refreshAll(scheduled) ≥3 不同账号 500 触发波次级快失
     assert.ok(store.readFailure(id), `${id} 必须记 readFailure`);
   }
 
-  // manual 刷新不受波次快失败影响（仍走完整重试与恢复语义）。
+  // manual 刷新不受波次快失败影响（仍走初始轮 + 恢复轮）。AG-03：500 不再在单次读内重试，
+  // 3 个账号 ×（初始 fail-fast 1 次 + 恢复轮 1 次）= 6 次；scheduled 波次因已入退避为 6 次且不空等。
   let manualCalls = 0;
   const manualStore = new QuotaStore({
     async listAccounts() { return accounts(["m1", "m2", "m3"]); },
@@ -77,7 +78,7 @@ test("AG-05-2: refreshAll(scheduled) ≥3 不同账号 500 触发波次级快失
   }, { now: () => now0, sleep: async () => {} });
   await manualStore.syncAccounts();
   await manualStore.refreshAll("manual");
-  assert.equal(manualCalls, 18, "manual 刷新不应触发 scheduled 波次快失败");
+  assert.equal(manualCalls, 6, "manual 刷新不走 scheduled 波次快失败/退避，每账号初始+恢复各一次 fail-fast 读取");
 
   // 混杂波次：3 账号 500 触发快失败，但健康账号仍成功更新。
   const mixedStore = new QuotaStore({

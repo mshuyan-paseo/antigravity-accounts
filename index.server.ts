@@ -11,6 +11,7 @@ import { AccountProvider } from "./server/account-provider.ts";
 import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
+import { awaitWithAbort } from "./server/await-with-abort.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
 import { credentialSession0Error, guardCredentialDependentAction, isCredentialSession0Blocked } from "./server/credential-access.ts";
 import { readErrorLogTail, sanitizeDisplayText, sanitizeLogText } from "./server/error-log.ts";
@@ -20,10 +21,12 @@ import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
 import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
 import { asCommandArray, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
-import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, shouldLogQuotaRead, type ElectionSampleSummary, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
+import { createQuotaReadLogger } from "./server/quota-read-log.ts";
+import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, type ElectionSampleSummary, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
 import { deterministicResumeMessageId, resumeDedupKey, StateStore, type ElectionAuditEntry, type SwitchTransaction } from "./server/state.ts";
 import { deriveSwitchGuardState, SwitchGuardWriter } from "./server/switch-guard.ts";
+import { autoContinueLogChannel, electionLogChannel, hostHealthLogChannel, openRetryLogChannel, type PluginLogChannel } from "./server/telemetry-channel.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
 import { createAntigravityUsageSource, GENTLE_RECHECK_TIMEOUT_MS } from "./server/usage-source.ts";
 import { WinCredError, WinCredService } from "./server/wincred.ts";
@@ -56,6 +59,40 @@ const SOFT_SWITCH_ABORT_COOLDOWN_MS = 30_000;
 const TARGET_FRESH_FETCH_TIMEOUT_MS = 12_000;
 /** AG-04：runTick 主动轮询有界超时（避免 EMPTY_QUOTA 慢失败阻塞串行控制面 54.5–95s）。 */
 export const ACTIVE_POLL_TIMEOUT_MS = 18_000;
+/**
+ * AG-03：事务内确认性 fetchFreshQuota（quota-notice 实测 / 续跑前核验）只允许占用 tick 串行链
+ * 一个小预算；显式 AbortSignal 到期即结束调用方等待，不再把整轮 tick 拖到旧共享读最坏 ~95s。
+ */
+export const FRESH_QUOTA_VERIFY_TIMEOUT_MS = 8_000;
+
+/** AG-03：带显式小预算 AbortSignal 的确认性额度读取（注入 store 便于确定性测试）。 */
+export function createBoundedFreshQuotaFetcher(
+  store: Pick<QuotaStore, "fetchAccountQuota">,
+  timeoutMs: number = FRESH_QUOTA_VERIFY_TIMEOUT_MS,
+): (accountId: string) => Promise<NormalizedAccountQuota> {
+  return async (accountId) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+    try {
+      const task = store.fetchAccountQuota(accountId, timeoutMs, {
+        respectReadBackoff: true,
+        signal: controller.signal,
+      });
+      // The explicit signal cancels the shared-read waiter; awaitWithAbort also guarantees this
+      // caller's own bound even if an injected store ignores the signal.
+      return await awaitWithAbort(task, controller.signal, new Error("fresh quota verification budget exceeded"));
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+/** AG-07：单一分级出口——info 走 stdout，warn/error 才走 stderr。行格式由调用方原样提供。 */
+function emitPluginLog(channel: PluginLogChannel, line: string): void {
+  if (channel === "error") console.error(sanitizeLogText(line).slice(0, 300));
+  else if (channel === "warn") console.warn(line);
+  else console.info(line);
+}
 
 /** AG-04：仅确诊 quota-error / 快速未确认 quota-notice / 显式 bypass 允许绕过 readFailure 退避窗。 */
 export function shouldRespectReadBackoffForActivePoll(input: {
@@ -494,13 +531,12 @@ export default function contribute(server: PluginServerContext) {
   // AG-01：tick 读取经节流门（退避缓存命中静默、实际失败首条+每第10条、恢复 1 条 info）。
   const readActiveEmailForTick = createTickReadEmailReader((options) => wincred.readEmail(options));
   const backend = new ManagedBackend(dataDir);
+  const quotaReadLogger = createQuotaReadLogger();
   const quotaStore = new QuotaStore(backend, {
     onProgress: notifySubscribers,
-    onRead: (event) => {
-      if (shouldLogQuotaRead(event)) console.warn("[antigravity-accounts] quota " + JSON.stringify(event));
-    },
+    onRead: (event) => quotaReadLogger.record(event),
     // One daemon log line when the host enters / leaves host-degraded (state change only).
-    onHostHealthChange: (event) => console.warn(hostHealthLogLine(event)),
+    onHostHealthChange: (event) => emitPluginLog(hostHealthLogChannel(event), hostHealthLogLine(event)),
   });
   const stateStore = new StateStore(dataDir);
   const epoch = randomUUID();
@@ -585,7 +621,7 @@ export default function contribute(server: PluginServerContext) {
     decision?: Pick<ElectionDecision, "action" | "pressure" | "targetAccountId">,
   ): void {
     if (electionLogGate.shouldEmit({ accountId, summary, reasonCode, decision })) {
-      console.warn(electionLogLine(summary, reasonCode));
+      emitPluginLog(electionLogChannel(decision), electionLogLine(summary, reasonCode));
     }
   }
 
@@ -651,13 +687,15 @@ export default function contribute(server: PluginServerContext) {
     onAutoContinueEvent: (event) => {
       // v0.7.4 G5：provider stderr 不被宿主捕获，续跑可观测性经控制通道落到插件日志。
       // 字段仅 agentId/native sessionId/次数/退避/结果/原因，不含凭据与邮箱。
-      console.warn("[antigravity-accounts] auto-continue " + JSON.stringify(event));
+      // AG-07：成功/中性进度走 stdout info，仅 abort/breaker/error 走 warn/error。
+      emitPluginLog(autoContinueLogChannel(event), "[antigravity-accounts] auto-continue " + JSON.stringify(event));
     },
     onOpenRetryEvent: (event) => {
       // A4：初始 open 降级重试的可观测性经控制通道落到插件日志。
       // 字段仅 agentId/event/method/attempt/maxAttempts/backoffMs/elapsedMs/retryable/reason，
       // reason 已由桥接层严格脱敏，不含凭据与邮箱。
-      console.warn("[antigravity-accounts] open-retry " + JSON.stringify(event));
+      // AG-07：recovered/completed/retry 走 stdout info，仅 failed 走 warn。
+      emitPluginLog(openRetryLogChannel(event), "[antigravity-accounts] open-retry " + JSON.stringify(event));
     },
     onPokeQuotaCheck: (event) => {
       if (disposed || !launchManaged()) return;
@@ -828,7 +866,7 @@ export default function contribute(server: PluginServerContext) {
     // Live verification reads share the per-account read-failure backoff (P2-A): during a
     // failure period they keep the cached verdict / pending notice instead of re-reading
     // every tick, so they cannot amplify into retry bursts.
-    fetchFreshQuota: (accountId) => quotaStore.fetchAccountQuota(accountId, 45_000, { respectReadBackoff: true }),
+    fetchFreshQuota: createBoundedFreshQuotaFetcher(quotaStore),
     getCachedQuota: (accountId) => quotaStore.getQuota(accountId),
     isTargetFreshForSwitch: (accountId, requiredGroups, options) =>
       checkTargetFreshForSwitch(accountId, requiredGroups, options),

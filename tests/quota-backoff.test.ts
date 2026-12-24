@@ -69,33 +69,34 @@ test("scheduled rounds back off per account; manual and election reads bypass; s
   }, ["a"]);
   await h.store.syncAccounts();
 
-  // fix-r4 review B1: retries are store-owned (3 attempts per failing read). Counts below reflect that;
-  // the backoff-gating invariants (scheduled paced, manual/election bypass, success clears) are unchanged.
+  // AG-03 (207-C): 5xx is never retried inside one read; the first 500 settles immediately and is
+  // paced by per-account exponential backoff. The backoff-gating invariants (scheduled paced,
+  // manual/election bypass, success clears) are unchanged.
   await h.store.refreshAll("scheduled");
-  assert.equal(h.calls.get("a"), 3);
+  assert.equal(h.calls.get("a"), 1, "a 500 fails fast once instead of the old blind 3 attempts");
   assert.equal(h.store.scheduledBackoffUntil("a"), h.now() + 60_000);
 
   // Within backoff: a scheduled round must not fetch at all.
   h.advance(30_000);
   await h.store.refreshAll("scheduled");
-  assert.equal(h.calls.get("a"), 3, "scheduled read inside backoff must be skipped");
+  assert.equal(h.calls.get("a"), 1, "scheduled read inside backoff must be skipped");
 
   // Manual refresh bypasses backoff: the initial read plus the in-round transient recovery pass both
-  // fetch (3 store-owned attempts each = 6 calls). Manual failures do NOT extend the background backoff —
-  // only scheduled-round failures pace the fallback; the streak still grows on the next scheduled try.
+  // fetch once each (fail-fast 500 initial + one in-round recovery pass = 2 calls). Manual failures
+  // do NOT extend the background backoff — only scheduled-round failures pace the fallback.
   await h.store.refreshAll("manual");
-  assert.equal(h.calls.get("a"), 9);
+  assert.equal(h.calls.get("a"), 3);
   assert.equal(h.store.scheduledBackoffUntil("a"), 1_060_000, "manual failures leave the scheduled backoff unchanged");
 
-  // Election sampling is on-demand and bypasses backoff too (store-owned retries make 3 calls on failure).
+  // Election sampling is on-demand and bypasses backoff too (one fail-fast 500 call on failure).
   await h.store.sampleCandidatesForElection("other");
-  assert.equal(h.calls.get("a"), 12);
+  assert.equal(h.calls.get("a"), 4);
 
   // After the backoff expires a scheduled round fetches again; success clears the state.
   h.advance(120_001);
   failing = false;
   await h.store.refreshAll("scheduled");
-  assert.equal(h.calls.get("a"), 13);
+  assert.equal(h.calls.get("a"), 5);
   assert.equal(h.store.scheduledBackoffUntil("a"), 0);
 });
 

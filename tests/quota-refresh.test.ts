@@ -42,8 +42,9 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
       if (id === "empty") return { ...quota, groups: [] }; // EMPTY_QUOTA: transient read failure, retried in-round
       if (id === "limited") throw new BackendError("UNAVAILABLE", { temporary: true, httpStatus: 429 });
       if (id === "denied") throw new BackendError("AUTHENTICATION", { httpStatus: 403, detail: "dont-log@example.test private-token" });
-      // Fail the whole initial shared read (3 store-owned attempts) so recovery happens in pass 2.
-      if (nth <= 3) throw new BackendError("TIMEOUT", { temporary: true });
+      // AG-03: TIMEOUT fails fast on the initial read (no in-read retry); the manual refresh's
+      // in-round recovery pass then succeeds on pass 2 for a and b.
+      if (nth <= 1) throw new BackendError("TIMEOUT", { temporary: true });
       retrying.push(id);
       if (retrying.length === 2) recoveryStarted.resolve();
       await finishRecovery.promise;
@@ -63,7 +64,7 @@ test("refresh runs transient recovery concurrently and keeps the same deadline a
   assert.equal(store.refreshView()?.accounts?.[0]?.accountId, "b");
   assert.equal(store.refreshView()?.accounts?.[0]?.status, "checking");
   assert.ok(calls.get("empty")! >= 1);
-  assert.equal(calls.get("limited"), 3);
+  assert.equal(calls.get("limited"), 1, "429 is not retried inside the same read");
   assert.equal(calls.get("denied"), 1);
   assert.equal(calls.get("disabled"), undefined);
   // Redesign (design/antigravity-accounts.md §8): each shared read owns its INTERNAL lifecycle

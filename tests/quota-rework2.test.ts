@@ -37,12 +37,14 @@ const accounts = (ids: string[]): BackendAccount[] =>
 const flush = () => Promise.resolve();
 
 /**
- * R1①：慢上游——第 1 次尝试得到真实 TIMEOUT（生产为 30s），刷新预算（生产 40s）在重试退避期间截断。
- * 此处以「attempt1 立即真实 TIMEOUT + attempt2 挂起 + 注入退避门 + 50ms 刷新预算」确定性缩放同一时序。
+ * R1①：慢上游——第 1 次尝试得到真实的白名单瞬时传输失败（reset），刷新预算（生产 40s）在单次
+ * 有界带抖动重试退避期间截断。AG-03 起 TIMEOUT/5xx 等不再读内重试（见 ag-207c-quota-retry），
+ * 此处以「attempt1 真实 ECONNRESET + attempt2 挂起 + 注入退避门 + 50ms 刷新预算（禁用可行预算门槛
+ * 仅用于该压缩夹具）」确定性缩放同一“截断前已真实失败”时序。
  * 不变量：截断前已观测真实失败 → 排 60s 退避；下一轮定时刷新跳过、不发请求。
  * 旧代码（c985a78）：signal.aborted 即跳过退避 → 退避为 0（红）。
  */
-test("R1: a real attempt-1 TIMEOUT before budget truncation still paces scheduled backoff", { timeout: 8_000 }, async () => {
+test("R1: a real whitelisted attempt-1 transport failure before budget truncation still paces scheduled backoff", { timeout: 8_000 }, async () => {
   const calls = new Map<string, number>();
   const backoffEntered = deferred<void>();
   const retryGate = deferred<void>();
@@ -51,17 +53,17 @@ test("R1: a real attempt-1 TIMEOUT before budget truncation still paces schedule
     async fetchQuota(id) {
       const nth = (calls.get(id) ?? 0) + 1;
       calls.set(id, nth);
-      if (nth === 1) throw new BackendError("TIMEOUT", { temporary: true }); // 真实尝试超时已发生
+      if (nth === 1) throw new BackendError("UNAVAILABLE", { temporary: true, transportCode: "ECONNRESET" }); // 真实瞬时传输失败已发生
       return new Promise<BackendQuota>(() => {}); // attempt2 挂起，预算在退避期间截断
     },
-  }, { now: () => now0, sleep: () => { backoffEntered.resolve(); return retryGate.promise; }, refreshBudgetMs: 50 });
+  }, { now: () => now0, sleep: () => { backoffEntered.resolve(); return retryGate.promise; }, refreshBudgetMs: 50, scheduledMinAttemptBudgetMs: 0 });
   await store.syncAccounts();
 
   const refresh = store.refreshAll("scheduled", "a");
   await backoffEntered.promise; // attempt1 真实失败已观测，进入重试退避
   await refresh; // 刷新预算截断自身等待
 
-  assert.equal(store.readFailure("a")?.kind, "timeout", "真实失败记一次 readFailure");
+  assert.equal(store.readFailure("a")?.kind, "temporary-network", "真实瞬时传输失败记一次 readFailure");
   assert.equal(store.scheduledBackoffUntil("a"), now0 + 60_000, "R1: 截断前的真实失败必须排 60s 退避");
   const before = calls.get("a");
   await store.refreshAll("scheduled", "a"); // 下一轮在退避窗口内
@@ -75,7 +77,7 @@ test("R1: budget truncation with NO real upstream failure never paces backoff (I
   const store = new QuotaStore({
     async listAccounts() { return accounts(["a"]); },
     async fetchQuota() { return new Promise<BackendQuota>(() => {}); }, // 永不应答，无真实失败
-  }, { now: () => now0, sleep: async () => {}, refreshBudgetMs: 30 });
+  }, { now: () => now0, sleep: async () => {}, refreshBudgetMs: 30, scheduledMinAttemptBudgetMs: 0 });
   await store.syncAccounts();
   await store.refreshAll("scheduled");
   assert.equal(store.scheduledBackoffUntil("a"), 0, "I5: 纯内部取消不排退避");
@@ -97,10 +99,10 @@ test("R1: refresh truncation paces backoff, then another waiter's success clears
     async fetchQuota(id) {
       const nth = (calls.get(id) ?? 0) + 1;
       calls.set(id, nth);
-      if (nth === 1) throw new BackendError("TIMEOUT", { temporary: true });
+      if (nth === 1) throw new BackendError("UNAVAILABLE", { temporary: true, transportCode: "ECONNRESET" });
       return attempt2Gate.promise;
     },
-  }, { now: () => now0, sleep: () => { backoffEntered.resolve(); return retryGate.promise; }, refreshBudgetMs: 50 });
+  }, { now: () => now0, sleep: () => { backoffEntered.resolve(); return retryGate.promise; }, refreshBudgetMs: 50, scheduledMinAttemptBudgetMs: 0 });
   await store.syncAccounts();
 
   const refresh = store.refreshAll("scheduled", "a"); // owner

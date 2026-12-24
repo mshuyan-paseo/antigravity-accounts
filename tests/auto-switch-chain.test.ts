@@ -42,8 +42,9 @@ test("EMPTY_QUOTA never gates automation: notice confirms and switch elects with
       async fetchQuota(id) {
         if (id === "a") {
           activeCalls++;
-          // First two reads fail with empty groups (production EMPTY_QUOTA), then exhaustion is visible.
-          return activeCalls <= 2 ? { ...quota(now, 0.6, 0.8), groups: [] } : quota(now, 0, 0.4);
+          // AG-03: EMPTY_QUOTA fails fast (one attempt per read, no in-read retry). The first
+          // active read gets empty groups; the follow-up verification read sees the real zero.
+          return activeCalls <= 1 ? { ...quota(now, 0.6, 0.8), groups: [] } : quota(now, 0, 0.4);
         }
         return quota(now, 0.9, 0.9);
       },
@@ -112,12 +113,12 @@ test("EMPTY_QUOTA never gates automation: notice confirms and switch elects with
       });
     };
 
-    // fix-r4 review B1: retries are store-owned (3 attempts per read), so the bounded internal retries
-    // surface the fresh exhaustion within the cycle — no manual refresh anywhere in the chain. The
-    // guarantee is unchanged: EMPTY_QUOTA never gates automation; the notice confirms and the switch
-    // elects within the bounded retry budget.
+    // AG-03 (207-C): an EMPTY_QUOTA active read fails fast in one attempt (no blind in-read retry)
+    // and records a read failure, but it never becomes an account lock: the same cycle's quota
+    // notice verification read (direct wiring in this test) observes the real exhaustion and the
+    // switch is elected. No manual refresh anywhere; EMPTY_QUOTA never gates automation.
     const first = await tick();
-    assert.equal(activeCalls, 3, "bounded store retries: one 3-attempt shared read (2 empty + exhaustion) surfaces the zero");
+    assert.equal(activeCalls, 2, "one fail-fast EMPTY_QUOTA read + one verification read surfaces the zero; no blind 3-attempt in-read retry");
     assert.equal(store.getUnavailability("a"), undefined, "read failure must not become an account lock");
     assert.equal(state.current.pendingResumes[0]?.confirmed, true, "notice confirms within bounded store retries");
     assert.equal(first?.action, "switch");
@@ -155,8 +156,8 @@ test("EMPTY_QUOTA read failure keeps the notice unconfirmed in cycle 1, then con
       async fetchQuota(id) {
         if (id === "a") {
           activeCalls++;
-          // The whole first shared read (3 store-owned attempts) fails; exhaustion appears afterwards.
-          return activeCalls <= 3 ? { ...quota(now, 0.6, 0.8), groups: [] } : quota(now, 0, 0.4);
+          // AG-03: the first fail-fast EMPTY_QUOTA read fails once; the next cycle's read sees exhaustion.
+          return activeCalls <= 1 ? { ...quota(now, 0.6, 0.8), groups: [] } : quota(now, 0, 0.4);
         }
         return quota(now, 0.9, 0.9);
       },
@@ -224,9 +225,9 @@ test("EMPTY_QUOTA read failure keeps the notice unconfirmed in cycle 1, then con
       });
     };
 
-    // Cycle 1: the whole first read fails (3 attempts); the verification read is backoff-skipped.
+    // Cycle 1: one fail-fast EMPTY_QUOTA attempt fails; the verification read is backoff-skipped.
     const first = await tick();
-    assert.equal(activeCalls, 3, "cycle 1 issues exactly one 3-attempt shared read; verification is backoff-skipped");
+    assert.equal(activeCalls, 1, "cycle 1 issues exactly one fail-fast EMPTY_QUOTA attempt; verification is backoff-skipped");
     assert.equal(store.getUnavailability("a"), undefined, "read failure must not become an account lock");
     assert.equal(store.readFailure("a")?.kind, "empty-quota");
     assert.equal(state.current.pendingResumes[0]?.confirmed, false, "notice kept unconfirmed during the failure cycle");

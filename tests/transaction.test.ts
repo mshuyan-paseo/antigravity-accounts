@@ -934,6 +934,215 @@ test("explicit user cancelWaiting releases gate without resuming interrupted tur
   }
 });
 
+// ---------------------------------------------------------------------------
+// 派单 207-C / AG-05：所有能启动/推进事务的入口在第一个 await 前同步预留唯一单飞 token。
+// 最坏时序对抗：延迟 readCurrentEmail / 延迟 #saveTx，旧代码在检查 #job 与真正占槽之间隔着
+// 多个 await，tick 自动恢复可与手动 retry/skip 并发重叠、覆盖 #job 并重复 reload。
+// ---------------------------------------------------------------------------
+function agDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const agSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function seedAgRecovery(h: ReturnType<typeof makeHarness>, id: string): Promise<void> {
+  await h.state.update((draft) => {
+    draft.transaction = {
+      id,
+      accountId: "acct-b",
+      targetEmail: "acct-b@example.test",
+      priorEmail: "acct-a@example.test",
+      originPriorAccountId: "acct-a",
+      originPriorEmail: "acct-a@example.test",
+      excludedAccountIds: [],
+      attemptCount: 1,
+      reloadFailureRounds: 0,
+      partialRecoveryRounds: 0,
+      auto: true,
+      allowInterrupt: true,
+      phase: "recovery",
+      detail: "ag-207c seeded recovery",
+      ids: ["s1"],
+      interruptedIds: [],
+      originalNativeIds: { s1: ["native-s1"] },
+      outcomes: {},
+      startedAt: h.now - 60_000,
+    };
+  });
+}
+
+test("AG-207C/AG-05: delayed manual retry save racing tick auto-recovery admits only one job and never overwrites #job", { timeout: 15_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-207c-tx-delayed-save-"));
+  try {
+    const h = makeHarness(dir);
+    h.currentEmail = "acct-b@example.test";
+    h.addAgent("s1", "idle", "native-s1");
+    // The surviving bridge still belongs to the old account: recovery must really reload it.
+    h.bridges.get("s1")!.email = "acct-a@example.test";
+    const reads = [agDeferred<string | null>(), agDeferred<string | null>()];
+    let readCalls = 0;
+    const engine = h.createEngine({
+      readCurrentEmail: async () => {
+        const idx = readCalls++;
+        return idx < reads.length ? reads[idx]!.promise : h.currentEmail;
+      },
+    });
+    await engine.initialize();
+    await seedAgRecovery(h, "tx-ag-delayed-save");
+
+    const originalUpdate = h.state.update.bind(h.state);
+    const saveGate = agDeferred<void>();
+    let holdFirstSave = true;
+    h.state.update = async (fn) => {
+      if (holdFirstSave) {
+        holdFirstSave = false;
+        await saveGate.promise;
+      }
+      return originalUpdate(fn);
+    };
+
+    const manual = engine.retryRecovery();
+    await agSleep(15);
+    assert.equal(readCalls, 1, "manual retry owns the token and is awaiting its forced credential read");
+    const auto = engine.maybeAutoRecover();
+    await agSleep(15);
+    assert.equal(engine.inFlight, true, "the synchronous reservation is visible as inFlight before any job exists");
+    assert.equal(readCalls, 1, "tick auto-recovery must not start a second forced credential read while the token is reserved");
+
+    let earlyError: unknown;
+    try {
+      // Let the manual entry pass its post-read checks and enter the delayed save. The tick entry
+      // was started while the manual entry was still in its first await.
+      reads[0]!.resolve("acct-b@example.test");
+      await agSleep(15);
+      assert.equal(holdFirstSave, false, "manual retry reached #saveTx and is paused inside state.update");
+      reads[1]!.resolve("acct-b@example.test");
+      await agSleep(50);
+      assert.equal(h.reloadCalls.length, 0, "no job or reload may run while the manual entry still owns the reservation and its save is pending");
+    } catch (error) {
+      earlyError = error;
+    } finally {
+      saveGate.resolve();
+      reads[0]!.resolve("acct-b@example.test");
+      reads[1]!.resolve("acct-b@example.test");
+    }
+    await manual.catch(() => undefined);
+    await auto.catch(() => undefined);
+    await engine.waitSettled();
+    if (earlyError) throw earlyError;
+
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.phase, "ready");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(h.reloadCalls.length, 1, "exactly one recovery job reloaded the session; no second job overwrote #job");
+    assert.equal(engine.inFlight, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("AG-207C/AG-05: manual skip during tick auto-recovery is rejected before its first await and cannot settle underneath the running job", { timeout: 15_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-207c-tx-skip-race-"));
+  try {
+    const h = makeHarness(dir);
+    h.currentEmail = "acct-b@example.test";
+    h.addAgent("s1", "idle", "native-s1");
+    h.bridges.get("s1")!.email = "acct-a@example.test";
+    const reads = [agDeferred<string | null>(), agDeferred<string | null>()];
+    let readCalls = 0;
+    const engine = h.createEngine({
+      readCurrentEmail: async () => {
+        const idx = readCalls++;
+        return idx < reads.length ? reads[idx]!.promise : h.currentEmail;
+      },
+    });
+    await engine.initialize();
+    await seedAgRecovery(h, "tx-ag-skip-race");
+
+    const auto = engine.maybeAutoRecover();
+    await agSleep(15);
+    const skip = engine.skipUnverifiedRecovery("tx-ag-skip-race");
+    const outcome = await Promise.race([
+      skip.then(() => ({ kind: "resolved" as const }), (error: unknown) => ({ kind: "rejected" as const, message: error instanceof Error ? error.message : String(error) })),
+      agSleep(40).then(() => ({ kind: "pending" as const, message: "" })),
+    ]);
+    let earlyError: unknown;
+    try {
+      assert.equal(engine.inFlight, true, "tick auto-recovery reserves the token synchronously");
+      assert.equal(readCalls, 1, "skip must not begin its own forced credential read while the tick owns the token");
+      assert.equal(outcome.kind, "rejected", `manual skip must be explicitly rejected while tick owns the token, got ${outcome.kind}`);
+      if (outcome.kind === "rejected") assert.match(outcome.message, /正在进行/);
+    } catch (error) {
+      earlyError = error;
+    } finally {
+      reads[0]!.resolve("acct-b@example.test");
+      reads[1]!.resolve("acct-b@example.test");
+    }
+    await auto.catch(() => undefined);
+    await skip.catch(() => undefined);
+    const settled = await engine.waitSettled();
+    if (earlyError) throw earlyError;
+    assert.equal(settled?.phase, "ready");
+    assert.equal(h.reloadCalls.length, 1, "only the tick-started recovery job reloaded the session");
+    assert.equal(engine.inFlight, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("AG-207C/AG-05: startSwitch reserves the single-flight token before its first await so a concurrent switch is rejected immediately", { timeout: 15_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-207c-tx-switch-race-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1");
+    const launchGate = agDeferred<void>();
+    let managedCalls = 0;
+    const engine = h.createEngine({
+      isManagedLaunch: async () => {
+        managedCalls++;
+        if (managedCalls === 1) await launchGate.promise;
+        return true;
+      },
+    });
+    await engine.initialize();
+
+    const first = engine.startSwitch({ id: "tx-ag-first", accountId: "acct-b", targetEmail: "acct-b@example.test", auto: false });
+    await agSleep(15);
+    const second = engine.startSwitch({ id: "tx-ag-second", accountId: "acct-c", targetEmail: "acct-c@example.test", auto: false });
+    const outcome = await Promise.race([
+      second.then(() => ({ kind: "resolved" as const }), (error: unknown) => ({ kind: "rejected" as const, message: error instanceof Error ? error.message : String(error) })),
+      agSleep(40).then(() => ({ kind: "pending" as const, message: "" })),
+    ]);
+    let earlyError: unknown;
+    try {
+      assert.equal(engine.inFlight, true, "first startSwitch reserved the token before awaiting isManagedLaunch");
+      assert.equal(managedCalls, 1, "second startSwitch must be rejected before it reaches isManagedLaunch");
+      assert.equal(outcome.kind, "rejected", `concurrent startSwitch must be rejected immediately, got ${outcome.kind}`);
+      if (outcome.kind === "rejected") assert.match(outcome.message, /尚未完成/);
+    } catch (error) {
+      earlyError = error;
+    } finally {
+      launchGate.resolve();
+    }
+    await first.catch(() => undefined);
+    await second.catch(() => undefined);
+    await engine.waitSettled();
+    if (earlyError) throw earlyError;
+
+    const settled = await engine.waitSettled();
+    assert.equal(settled?.id, "tx-ag-first");
+    assert.equal(settled?.phase, "ready");
+    assert.equal(settled?.targetEmail, "acct-b@example.test");
+    assert.equal(h.currentEmail, "acct-b@example.test");
+    assert.equal(engine.inFlight, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("startup crash during pre-write switch enters recovery without rolling back and completes forward via maybeAutoRecover", async () => {
   const dir = await mkdtemp(join(tmpdir(), "tx-crash-forward-"));
   try {

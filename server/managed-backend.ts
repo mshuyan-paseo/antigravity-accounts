@@ -51,8 +51,10 @@ export class BackendError extends Error {
   readonly failureKind?: "EMPTY_QUOTA" | "NO_LOCK" | "RATE_LIMITED";
   readonly unavailability?: AccountUnavailability;
   readonly transportCode?: string;
+  /** AG-03: server-requested Retry-After wait in milliseconds (429/503/408/504), when provided. */
+  readonly retryAfterMs?: number;
 
-  constructor(code: BackendErrorCode, options?: { temporary?: boolean; detail?: string; httpStatus?: number; transportCode?: string; failureKind?: "EMPTY_QUOTA" | "NO_LOCK" | "RATE_LIMITED"; unavailability?: AccountUnavailability }) {
+  constructor(code: BackendErrorCode, options?: { temporary?: boolean; detail?: string; httpStatus?: number; transportCode?: string; failureKind?: "EMPTY_QUOTA" | "NO_LOCK" | "RATE_LIMITED"; unavailability?: AccountUnavailability; retryAfterMs?: number }) {
     super(options?.detail ? `Backend error (${code}): ${options.detail}` : `Backend error (${code})`);
     this.name = "BackendError";
     this.code = code;
@@ -61,7 +63,30 @@ export class BackendError extends Error {
     this.failureKind = options?.failureKind;
     this.unavailability = options?.unavailability;
     this.transportCode = options?.transportCode;
+    this.retryAfterMs = options?.retryAfterMs;
   }
+}
+
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000;
+
+/**
+ * AG-03: parse an HTTP Retry-After header (delta-seconds or HTTP-date) into a bounded wait in ms.
+ * Missing/malformed/negative values yield undefined (callers keep their own exponential backoff).
+ */
+export function parseRetryAfterMs(value: string | null | undefined, nowMs: number = Date.now()): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+    return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+  }
+  if (/^-\d+$/.test(trimmed)) return undefined;
+  if (!/[a-z]/i.test(trimmed)) return undefined;
+  const at = Date.parse(trimmed);
+  if (!Number.isFinite(at)) return undefined;
+  return Math.min(Math.max(0, at - nowMs), MAX_RETRY_AFTER_MS);
 }
 
 export interface BackendBucket {
@@ -861,6 +886,9 @@ export class ManagedBackend {
         const httpStatus = response.status;
         const raw = await readDiagnostic(response, signal).catch(() => "");
         if (signal.aborted) throw new BackendError(opts.mutates ? "UNKNOWN_RESULT" : "TIMEOUT", { temporary: !opts.mutates });
+        // AG-03: honour the server's Retry-After on rate limits / transient statuses. The store
+        // turns it into the per-account exponential backoff instead of hammering the upstream.
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), Date.now());
         // The local strict-auth middleware itself returns an empty 401; it is not evidence about an account.
         const diagnostic = diagnoseBackendResponse(raw, httpStatus,
           opts.accountScoped === true && !(httpStatus === 401 && !raw.trim()));
@@ -869,14 +897,14 @@ export class ManagedBackend {
         // page) and 5xx are temporary observation failures that keep the account available.
         const unavailability = opts.accountScoped ? diagnostic.health : undefined;
         if (diagnostic.noLock) throw new BackendError("INVALID_RESPONSE", { httpStatus, failureKind: "NO_LOCK" });
-        if (httpStatus === 429 || diagnostic.rateLimited) throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates, failureKind: "RATE_LIMITED", detail: "rate-limited" });
+        if (httpStatus === 429 || diagnostic.rateLimited) throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates, failureKind: "RATE_LIMITED", detail: "rate-limited", ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
         if (unavailability) throw new BackendError("AUTHENTICATION", { httpStatus, unavailability });
         if (httpStatus === 401 && !raw.trim()) throw new BackendError("AUTHENTICATION", { httpStatus });
         if (httpStatus === 409) throw new BackendError("BUSY", { httpStatus });
         if (opts.mutates && (httpStatus === 408 || httpStatus >= 500)) throw new BackendError("UNKNOWN_RESULT", { httpStatus });
-        if (httpStatus === 408 || httpStatus === 504) throw new BackendError("TIMEOUT", { httpStatus, temporary: true });
+        if (httpStatus === 408 || httpStatus === 504) throw new BackendError("TIMEOUT", { httpStatus, temporary: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
         const observationFailure = httpStatus >= 500 || httpStatus === 401 || httpStatus === 403;
-        throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates && observationFailure });
+        throw new BackendError("UNAVAILABLE", { httpStatus, temporary: !opts.mutates && observationFailure, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
       }
       if (opts.json === false) {
         void response.body?.cancel().catch(() => undefined);

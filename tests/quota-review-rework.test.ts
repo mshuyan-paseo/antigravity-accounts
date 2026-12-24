@@ -138,7 +138,11 @@ test("B1: election owner with a small remaining budget must not truncate the sha
  */
 test("B1: refresh owner with a small remaining budget must not truncate the shared read for the election joiner", { timeout: 12_000 }, async () => {
   const { backend, calls } = strictTimeoutBackend({ ids: ["active", "a"], respondAfterMs: 2_000 });
-  const store = new QuotaStore(backend, { now: () => now0, sleep: async () => {}, refreshBudgetMs: 600 });
+  // AG-03: compressed-budget fixture (600ms instead of the production 40s) intentionally starts
+  // the shared read at the tail of its budget to prove the owner's truncation never propagates to
+  // the joiner. The production default 10s viable-attempt floor is covered separately by
+  // tests/ag-207c-quota-retry.test.ts; here the floor is disabled only for this scaled fixture.
+  const store = new QuotaStore(backend, { now: () => now0, sleep: async () => {}, refreshBudgetMs: 600, scheduledMinAttemptBudgetMs: 0 });
   await store.syncAccounts();
 
   const refresh = store.refreshAll("scheduled", "a"); // owner，剩余预算≈600ms

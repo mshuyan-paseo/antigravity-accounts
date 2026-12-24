@@ -14,6 +14,7 @@ import { createLeanHostClient, createHostTransportFactory, type DaemonTransport 
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { ensureStableBridgeFile } from "./runtime-paths.ts";
 import {
+  createSanitizedSdkLogger,
   DaemonNotReadyError,
   normalizeLocalIpcEndpoint,
   normalizeLoopbackListen,
@@ -21,6 +22,7 @@ import {
   resolvePaseoHome as sharedResolvePaseoHome,
   strictOwnerValidator,
   type LocalIpcEndpoint,
+  type SanitizedSdkLogger,
 } from "./local-daemon-connection.ts";
 
 // Address resolution, IPC validation and PASEO_HOME expansion live in the shared
@@ -538,6 +540,8 @@ export class PaseoLocalClient {
   readonly #systemNodePaths?: readonly string[];
   #client: DaemonHostClient | null = null;
   #connecting: Promise<DaemonHostClient> | null = null;
+  #unsubscribeConnection: (() => void) | null = null;
+  readonly #sdkLogger: SanitizedSdkLogger;
   #preparingBridge: Promise<string> | null = null;
   #disposed = false;
   /**
@@ -559,6 +563,8 @@ export class PaseoLocalClient {
     env?: NodeJS.ProcessEnv;
     whichNodePaths?: readonly string[];
     systemNodePaths?: readonly string[];
+    /** Shared sanitized/throttled SDK logger (defaults to the shared factory). */
+    sdkLogger?: SanitizedSdkLogger;
   } = {}) {
     this.#platform = options.platform ?? process.platform;
     this.#execPath = options.execPath ?? process.execPath;
@@ -567,6 +573,7 @@ export class PaseoLocalClient {
     this.dataDir = join(this.home, "plugin-data", "antigravity-accounts");
     this.#whichNodePaths = options.whichNodePaths;
     this.#systemNodePaths = options.systemNodePaths;
+    this.#sdkLogger = options.sdkLogger ?? createSanitizedSdkLogger();
   }
 
   async connect(): Promise<DaemonHostClient> {
@@ -584,10 +591,27 @@ export class PaseoLocalClient {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
-    await this.#connecting?.catch(() => undefined);
+    // AG-02: close the in-flight SDK client BEFORE any await. With reconnect enabled the SDK's
+    // first connect() never rejects while the daemon is unreachable (it only arms reconnect
+    // timers), so awaiting #connecting first would deadlock plugin teardown. close() rejects the
+    // pending connect and clears every reconnect timer; connectInternal then observes #disposed.
     const client = this.#client;
     this.#client = null;
-    if (client) await client.close().catch(() => undefined);
+    this.#detachConnectionWatch();
+    const closing = client ? client.close().catch(() => undefined) : Promise.resolve();
+    const connecting = this.#connecting;
+    await closing;
+    await connecting?.catch(() => undefined);
+  }
+
+  #detachConnectionWatch(): void {
+    const unsubscribe = this.#unsubscribeConnection;
+    this.#unsubscribeConnection = null;
+    try {
+      unsubscribe?.();
+    } catch {
+      // Unsubscribing a client that is already closing must never fail teardown.
+    }
   }
 
   async listAntigravitySessions(api?: HostApi): Promise<ManagedSessionSummary[]> {
@@ -777,16 +801,27 @@ export class PaseoLocalClient {
   }
 
   async #connectInternal(): Promise<DaemonHostClient> {
-    if (this.#client) {
-      await this.#client.close().catch(() => undefined);
+    if (this.#disposed) throw new Error("Paseo 客户端已释放。");
+    const previous = this.#client;
+    if (previous) {
       this.#client = null;
+      this.#detachConnectionWatch();
+      await previous.close().catch(() => undefined);
+      if (this.#disposed) throw new Error("Paseo 客户端已释放。");
     }
     const initial = await this.#resolveAttempt();
+    // dispose() may have run while paseo.pid was being resolved: never create a fresh SDK client
+    // (and its reconnect timers) after teardown started.
+    if (this.#disposed) throw new Error("Paseo 客户端已释放。");
     const client = createLeanHostClient(initial.endpoint, {
       clientId: "antigravity-accounts-v2",
       clientType: "cli",
       connectTimeoutMs: 4_000,
       reconnect: { enabled: true, baseDelayMs: 500, maxDelayMs: 5_000 },
+      // AG-02: real 0.22.4 createLeanHostClient passes `logger` straight into
+      // DaemonClientCore (config.logger ?? consoleLogger). Keep every SDK diagnostic on the
+      // shared sanitized/throttled funnel instead of raw console.warn/error.
+      logger: this.#sdkLogger,
       // Every attempt (including reconnects) dials the freshly resolved endpoint (Windows
       // publishes a new random owner pipe on each restart).
       transportFactory: (attemptOptions) => {
@@ -808,8 +843,26 @@ export class PaseoLocalClient {
         });
       },
     });
-    await client.connect();
+    // Publish the in-flight client BEFORE awaiting connect: dispose() can now close/abort the
+    // handshake or reconnect backoff immediately, and both sides re-check #disposed.
     this.#client = client;
-    return client;
+    try {
+      this.#unsubscribeConnection = client.subscribeConnectionStatus((status) => {
+        if (this.#disposed) return;
+        // A successful (re)connect is a healthy transition: clear throttled SDK diagnostics so
+        // the next failure after recovery is logged immediately as a first line again.
+        if (status.status === "connected") this.#sdkLogger.reset();
+      });
+      await client.connect();
+      if (this.#disposed) throw new Error("Paseo 客户端已释放。");
+      this.#sdkLogger.reset();
+      return client;
+    } catch (error) {
+      if (this.#client === client) this.#client = null;
+      this.#detachConnectionWatch();
+      await client.close().catch(() => undefined);
+      if (this.#disposed) throw new Error("Paseo 客户端已释放。");
+      throw error;
+    }
   }
 }

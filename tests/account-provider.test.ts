@@ -637,3 +637,133 @@ test("AG-06: refreshQuota timeout aborts the shared-read signal immediately inst
   assert.equal(acct.quota.stale, true, "timeout returns stale quota");
   assert.equal(backendSignal?.aborted, true, "timeout must abort the underlying shared read when sole waiter leaves");
 });
+
+// ---------------------------------------------------------------------------
+// 派单 207-C / AG-06：refreshQuota 多账号从串行 await 改为有界并发（上限 5），每账号独立
+// AbortSignal 并受共同 deadline 裁剪；按原 ids 顺序稳定返回，失败/超时各自 stale 不互相拖累。
+// ---------------------------------------------------------------------------
+const AG_IDS = [
+  "11111111-1111-1111-1111-111111111111",
+  "22222222-2222-2222-2222-222222222222",
+  "33333333-3333-3333-3333-333333333333",
+  "44444444-4444-4444-4444-444444444444",
+  "55555555-5555-5555-5555-555555555555",
+  "66666666-6666-6666-6666-666666666666",
+] as const;
+
+function agNormalizedQuota(remaining: number) {
+  const at = 1_800_000_000_000;
+  return {
+    fetchedAt: at,
+    tier: "PRO",
+    isPro: true,
+    forbidden: false,
+    restricted: false,
+    modelNames: new Set<string>(),
+    groups: [{
+      groupId: "gemini",
+      name: "Gemini Models",
+      w5h: { remaining, resetAt: at + 3_600_000, observedAt: at },
+      weekly: { remaining: 0.9, resetAt: at + 86_400_000, observedAt: at },
+    }],
+  };
+}
+
+test("AG-207C/AG-06: refreshQuota fans out concurrently (cap 5) so a slow head never starves later accounts and original id order is preserved", { timeout: 8_000 }, async (t) => {
+  const ids: string[] = [...AG_IDS];
+  const delayMs: Record<string, number> = { [ids[0]!]: 500 };
+  for (const id of ids.slice(1)) delayMs[id] = 100;
+  let active = 0;
+  let maxActive = 0;
+  const startedAt = new Map<string, number>();
+  let began = 0;
+  const { provider } = await startProvider(t, {
+    accounts: ids.map((id, i) => accountFixture({ id, isCurrent: i === 0, email: `ag${i}@example.test` })),
+    perAccountBudgetMs: 650,
+    totalBudgetMs: 900,
+    refreshQuotaShared: (id: string, _ms: number, signal?: AbortSignal) => {
+      startedAt.set(id, Date.now() - began);
+      active++;
+      maxActive = Math.max(maxActive, active);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          active--;
+          resolve(agNormalizedQuota(0.11 + ids.indexOf(id) * 0.01));
+        }, delayMs[id]!);
+        signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          active--;
+          reject(new Error("aborted"));
+        }, { once: true });
+      });
+    },
+  });
+  began = Date.now();
+  const socket = await dial(provider.address);
+  const r = reader(socket);
+  await hello(socket, r, provider.token);
+  const resp = await call(socket, r, { op: "refreshQuota", ids });
+  socket.destroy();
+
+  assert.equal(resp.accounts.length, ids.length);
+  assert.deepEqual(resp.accounts.map((a: any) => a.id), ids, "response order must follow the original ids exactly");
+  assert.equal(maxActive, 5, "fan-out is bounded at 5 concurrent account reads");
+  assert.ok(Math.max(...ids.slice(1, 5).map((id) => startedAt.get(id) ?? Infinity)) < 200, `the four later accounts in the first wave start immediately instead of waiting behind the slow head: ${JSON.stringify([...startedAt])}`);
+  assert.ok((startedAt.get(ids[5]!) ?? Infinity) < 450, "the sixth account starts as soon as a fast lane frees, well before the 500ms slow head completes");
+  assert.ok((startedAt.get(ids[5]!) ?? Infinity) < (startedAt.get(ids[0]!) ?? 0) + delayMs[ids[0]!]! - 80, "later accounts are not starved behind the slow head");
+  for (let i = 0; i < ids.length; i++) {
+    const account = resp.accounts[i];
+    assert.equal(account.quota.stale, undefined, `account ${i} should complete live, not be starved into stale`);
+    const remaining = account.quota.groups[0].windows[0].remainingFraction;
+    assert.ok(Math.abs(remaining - (0.11 + i * 0.01)) < 1e-9, `account ${i} keeps its own quota value in order`);
+  }
+});
+
+test("AG-207C/AG-06: refreshQuota gives each account an independent AbortSignal trimmed by the shared deadline; failures and timeouts stay stale independently", { timeout: 8_000 }, async (t) => {
+  const ids = [...AG_IDS.slice(0, 5)];
+  const [hang1, hang2, hang3, fail, ok] = ids;
+  const signals = new Map<string, AbortSignal | undefined>();
+  const { provider } = await startProvider(t, {
+    accounts: ids.map((id, i) => accountFixture({ id, isCurrent: i === 0, email: `ag${i}@example.test` })),
+    perAccountBudgetMs: 80,
+    totalBudgetMs: 220,
+    refreshQuotaShared: (id: string, _ms: number, signal?: AbortSignal) => {
+      signals.set(id, signal);
+      if (id === ok) return new Promise((resolve) => setTimeout(() => resolve(agNormalizedQuota(0.55)), 15));
+      if (id === fail) return Promise.reject(new Error("backend failure"));
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    },
+  });
+  const socket = await dial(provider.address);
+  const r = reader(socket);
+  await hello(socket, r, provider.token);
+  const started = Date.now();
+  const resp = await call(socket, r, { op: "refreshQuota", ids });
+  const elapsed = Date.now() - started;
+  socket.destroy();
+
+  assert.deepEqual(resp.accounts.map((a: any) => a.id), ids, "original ids order is stable even when failures finish in a different order");
+  assert.equal(signals.size, ids.length, "every account received its own signal and was attempted concurrently");
+  const distinct = new Set(ids.map((id) => signals.get(id)));
+  assert.equal(distinct.size, ids.length, "each account has an independent AbortSignal instance");
+  for (const id of [hang1!, hang2!, hang3!]) {
+    assert.equal(signals.get(id)?.aborted, true, `timed-out account ${id} signal is aborted at its budget`);
+  }
+  assert.equal(signals.get(ok)?.aborted, false, "healthy account signal is not aborted by other accounts' timeouts");
+  assert.ok(elapsed < 190, `parallel timeouts finish in about one per-account budget, not the serial sum (took ${elapsed}ms)`);
+
+  const byId = new Map(resp.accounts.map((a: any) => [a.id, a]));
+  const okView: any = byId.get(ok);
+  assert.equal(okView.quota.stale, undefined);
+  assert.equal(okView.quota.groups[0].windows[0].remainingFraction, 0.55, "healthy account refreshes despite earlier hangs/failure");
+  const failView: any = byId.get(fail);
+  assert.equal(failView.quota.stale, true, "failed account is marked stale independently");
+  assert.equal(failView.quota.groups[0].windows[0].remainingFraction, 0.9, "failed account keeps its old quota");
+  for (const id of [hang1!, hang2!, hang3!]) {
+    const view: any = byId.get(id);
+    assert.equal(view.quota.stale, true, `timed-out account ${id} is stale`);
+    assert.equal(view.quota.groups[0].windows[0].remainingFraction, 0.9, `timed-out account ${id} keeps its old quota`);
+  }
+});

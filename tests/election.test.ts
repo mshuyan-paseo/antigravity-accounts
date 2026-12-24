@@ -406,14 +406,16 @@ test("QuotaStore limits refresh concurrency to 7 with priority, auto-recovers tr
         await new Promise((r) => setTimeout(r, 15));
         if (id === "a1") {
           attemptsForA1++;
-          // Fails the whole initial read AND the in-round recovery read (3 store-owned attempts each),
-          // then recovers on the next independent read.
-          if (attemptsForA1 <= 6) throw new BackendError("TIMEOUT", { temporary: true });
+          // AG-03: a whitelisted transient transport reset gets ONE bounded retry per read. Fails
+          // the whole initial read (2 attempts) AND the in-round recovery read (2 attempts), then
+          // recovers on the next independent read (attempt 5).
+          if (attemptsForA1 <= 4) throw new BackendError("UNAVAILABLE", { temporary: true, transportCode: "ECONNRESET" });
         }
         if (id === "a2") {
           attemptsForA2++;
-          // Fails the whole initial read (3 store-owned attempts); the in-round recovery pass succeeds.
-          if (attemptsForA2 <= 3) throw new BackendError("UNAVAILABLE", { temporary: true });
+          // BUSY is the other whitelisted transient: the initial read fails both attempts (2), the
+          // in-round recovery pass succeeds on attempt 3.
+          if (attemptsForA2 <= 2) throw new BackendError("BUSY", { httpStatus: 409 });
         }
         return mkBackendQuota(0.8);
       } finally {
@@ -426,8 +428,8 @@ test("QuotaStore limits refresh concurrency to 7 with priority, auto-recovers tr
   await store.refreshAll("manual", undefined, "a4");
   assert.equal(startOrder[0], "a4");
   assert.equal(maxConcurrent, 7);
-  assert.equal(attemptsForA1, 6);
-  assert.equal(attemptsForA2, 4);
+  assert.equal(attemptsForA1, 4, "whitelisted reset: 2 attempts in the failed initial read + 2 in the failed recovery read");
+  assert.equal(attemptsForA2, 3, "BUSY: 2 attempts in the failed initial read + 1 successful recovery attempt");
   assert.equal(store.refreshView()?.status, "partial");
   assert.equal(store.refreshView()?.accounts?.find((r) => r.accountId === "a2")?.status, "updated");
   assert.equal(store.refreshView()?.accounts?.find((r) => r.accountId === "a1")?.status, "failed");

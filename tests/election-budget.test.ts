@@ -120,7 +120,8 @@ test("abort during the retry backoff issues no further attempt", { timeout: 8_00
     async fetchQuota(id) {
       const nth = (calls.get(id) ?? 0) + 1;
       calls.set(id, nth);
-      if (nth === 1) throw new BackendError("UNAVAILABLE", { httpStatus: 500, temporary: true });
+      // AG-03: a whitelisted transient transport reset enters the single bounded retry backoff.
+      if (nth === 1) throw new BackendError("UNAVAILABLE", { temporary: true, transportCode: "ECONNRESET" });
       return quota(now0);
     },
   }, { now: () => now0 });

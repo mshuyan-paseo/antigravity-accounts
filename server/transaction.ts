@@ -187,6 +187,14 @@ export class SwitchEngine {
   readonly #now: () => number;
   readonly #sleep: (ms: number) => Promise<void>;
   #job: Promise<void> | null = null;
+  /**
+   * AG-05: synchronous single-flight reservation. Every transaction entry (startSwitch,
+   * retryRecovery, skipUnverifiedRecovery, maybeAutoRecover, markSessionReloaded) claims this
+   * token BEFORE its first await; concurrent entries are rejected/ignored immediately. On success
+   * the reservation is handed to #startJob atomically (or released after a skip settlement); any
+   * validation failure releases it in finally so transient errors never wedge the engine.
+   */
+  #reservation: symbol | null = null;
   #afterJobResume: string[] | "all" | null = null;
   #resumePromise: Promise<void> | null = null;
   #cancelRequested = false;
@@ -204,7 +212,23 @@ export class SwitchEngine {
   }
 
   get inFlight(): boolean {
-    return this.#job !== null;
+    return this.#job !== null || this.#reservation !== null;
+  }
+
+  #reserve(disposedMessage: string, busyMessage: string): symbol {
+    if (this.#disposed) throw new Error(disposedMessage);
+    if (this.#job || this.#reservation) throw new Error(busyMessage);
+    const token = Symbol("ag-switch-single-flight");
+    this.#reservation = token;
+    return token;
+  }
+
+  #ownsReservation(token: symbol): boolean {
+    return this.#reservation === token;
+  }
+
+  #releaseReservation(token: symbol): void {
+    if (this.#reservation === token) this.#reservation = null;
   }
 
   /** R37: a serialized processResumes round is in flight (guard file `resuming` authority). */
@@ -349,57 +373,65 @@ export class SwitchEngine {
   }
 
   async startSwitch(req: SwitchRequest): Promise<void> {
-    if (this.#disposed) throw new Error("插件正在停止。");
-    if (this.#job) throw new Error("当前切换操作尚未完成。");
-    if (!await this.#deps.isManagedLaunch()) throw new Error("本机接管未就绪（初始化未完成、缺少 node 或检测到自定义启动命令），暂不能切换账号。");
+    const token = this.#reserve("插件正在停止。", "当前切换操作尚未完成。");
+    let handedOff = false;
+    try {
+      if (!await this.#deps.isManagedLaunch()) throw new Error("本机接管未就绪（初始化未完成、缺少 node 或检测到自定义启动命令），暂不能切换账号。");
+      if (this.#disposed || !this.#ownsReservation(token)) throw new Error("插件正在停止。");
 
-    const priorEmail = await this.#deps.readCurrentEmail(true);
-    const txId = req.id ?? randomUUID();
-    const prev = this.transaction;
-    const preserveIds = prev?.phase === "recovery";
-    const preservedIds = preserveIds ? prev.ids.filter((id) => !prev.outcomes[id]?.skipped) : [];
-    const preservedIdSet = new Set(preservedIds);
-    const resolvedPriorAccountId = priorEmail ? this.#deps.getAccountByEmail(priorEmail)?.id : undefined;
-    const carryOrigin = preserveIds && sameLogin(priorEmail, prev.originPriorEmail ?? prev.priorEmail);
-    const originPriorEmail = carryOrigin ? (prev.originPriorEmail ?? prev.priorEmail) : priorEmail;
-    const originPriorAccountId = carryOrigin
-      ? (prev.originPriorAccountId ?? resolvedPriorAccountId)
-      : resolvedPriorAccountId;
+      const priorEmail = await this.#deps.readCurrentEmail(true);
+      if (this.#disposed || !this.#ownsReservation(token)) throw new Error("插件正在停止。");
+      const txId = req.id ?? randomUUID();
+      const prev = this.transaction;
+      const preserveIds = prev?.phase === "recovery";
+      const preservedIds = preserveIds ? prev.ids.filter((id) => !prev.outcomes[id]?.skipped) : [];
+      const preservedIdSet = new Set(preservedIds);
+      const resolvedPriorAccountId = priorEmail ? this.#deps.getAccountByEmail(priorEmail)?.id : undefined;
+      const carryOrigin = preserveIds && sameLogin(priorEmail, prev.originPriorEmail ?? prev.priorEmail);
+      const originPriorEmail = carryOrigin ? (prev.originPriorEmail ?? prev.priorEmail) : priorEmail;
+      const originPriorAccountId = carryOrigin
+        ? (prev.originPriorAccountId ?? resolvedPriorAccountId)
+        : resolvedPriorAccountId;
 
-    const tx: SwitchTransaction = {
-      id: txId,
-      accountId: req.accountId,
-      targetEmail: req.targetEmail,
-      priorEmail,
-      originPriorEmail,
-      ...(originPriorAccountId ? { originPriorAccountId } : {}),
-      excludedAccountIds: [],
-      ...(prev?.phase === "recovery" && prev.exclusionReasons ? { exclusionReasons: { ...prev.exclusionReasons } } : {}),
-      ...(prev?.phase === "recovery" && prev.sessionFailureLedger ? { sessionFailureLedger: { ...prev.sessionFailureLedger } } : {}),
-      attemptCount: 1,
-      reloadFailureRounds: 0,
-      partialRecoveryRounds: 0,
-      auto: req.auto,
-      allowInterrupt: req.softSwitch ? false : req.allowInterrupt !== false,
-      ...(req.softSwitch ? { softSwitch: true } : {}),
-      phase: "draining",
-      detail: req.softSwitch
-        ? "检测到会话空闲且当前额度较低，正在静默预切换账号。"
-        : "正在核对会话，给正在运行的回合最多 5 秒自然结束。",
-      ids: [...preservedIds],
-      interruptedIds: preserveIds ? [...prev.interruptedIds] : [],
-      ...(req.requiredGroups?.length ? { requiredGroups: [...req.requiredGroups] } : {}),
-      originalNativeIds: preserveIds
-        ? Object.fromEntries(Object.entries(prev.originalNativeIds).filter(([id]) => preservedIdSet.has(id)))
-        : {},
-      outcomes: {},
-      startedAt: this.#now(),
-    };
+      const tx: SwitchTransaction = {
+        id: txId,
+        accountId: req.accountId,
+        targetEmail: req.targetEmail,
+        priorEmail,
+        originPriorEmail,
+        ...(originPriorAccountId ? { originPriorAccountId } : {}),
+        excludedAccountIds: [],
+        ...(prev?.phase === "recovery" && prev.exclusionReasons ? { exclusionReasons: { ...prev.exclusionReasons } } : {}),
+        ...(prev?.phase === "recovery" && prev.sessionFailureLedger ? { sessionFailureLedger: { ...prev.sessionFailureLedger } } : {}),
+        attemptCount: 1,
+        reloadFailureRounds: 0,
+        partialRecoveryRounds: 0,
+        auto: req.auto,
+        allowInterrupt: req.softSwitch ? false : req.allowInterrupt !== false,
+        ...(req.softSwitch ? { softSwitch: true } : {}),
+        phase: "draining",
+        detail: req.softSwitch
+          ? "检测到会话空闲且当前额度较低，正在静默预切换账号。"
+          : "正在核对会话，给正在运行的回合最多 5 秒自然结束。",
+        ids: [...preservedIds],
+        interruptedIds: preserveIds ? [...prev.interruptedIds] : [],
+        ...(req.requiredGroups?.length ? { requiredGroups: [...req.requiredGroups] } : {}),
+        originalNativeIds: preserveIds
+          ? Object.fromEntries(Object.entries(prev.originalNativeIds).filter(([id]) => preservedIdSet.has(id)))
+          : {},
+        outcomes: {},
+        startedAt: this.#now(),
+      };
 
-    this.#cancelRequested = false;
-    this.#deps.setGate(true);
-    await this.#saveTx(tx);
-    void this.#startJob(() => this.#runSwitch(tx, req.api));
+      this.#cancelRequested = false;
+      this.#deps.setGate(true);
+      await this.#saveTx(tx);
+      if (this.#disposed || !this.#ownsReservation(token)) throw new Error("插件正在停止。");
+      void this.#startJob(() => this.#runSwitch(tx, req.api), token);
+      handedOff = true;
+    } finally {
+      if (!handedOff) this.#releaseReservation(token);
+    }
   }
 
   async cancelWaiting(operationId?: string): Promise<boolean> {
@@ -716,59 +748,71 @@ export class SwitchEngine {
   }
 
   async retryRecovery(api?: HostApi): Promise<void> {
-    if (this.#disposed || this.#job) throw new Error("当前有切换操作正在进行。");
-    const tx = this.transaction;
-    if (!tx || tx.phase !== "recovery") throw new Error("当前没有需要恢复的切换。");
+    const token = this.#reserve("当前有切换操作正在进行。", "当前有切换操作正在进行。");
+    let handedOff = false;
+    try {
+      const tx = this.transaction;
+      if (!tx || tx.phase !== "recovery") throw new Error("当前没有需要恢复的切换。");
 
-    const current = await this.#deps.readCurrentEmail(true);
-    if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
-      throw new Error("当前有切换操作正在进行。");
-    }
-    const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
-    if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
-      this.#deps.setGate(true);
-      const reloading: SwitchTransaction = {
-        ...tx,
-        phase: "reloading",
-        detail: "正在重新核对会话并恢复新账号。",
-      };
-      await this.#saveTx(reloading);
-      void this.#startJob(() => this.#recoverPostWriteReload(reloading, api));
-      return;
-    }
+      const current = await this.#deps.readCurrentEmail(true);
+      if (this.#disposed || !this.#ownsReservation(token) || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
+        throw new Error("当前有切换操作正在进行。");
+      }
+      const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
+      if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
+        this.#deps.setGate(true);
+        const reloading: SwitchTransaction = {
+          ...tx,
+          phase: "reloading",
+          detail: "正在重新核对会话并恢复新账号。",
+        };
+        await this.#saveTx(reloading);
+        if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
+        void this.#startJob(() => this.#recoverPostWriteReload(reloading, api), token);
+        handedOff = true;
+        return;
+      }
 
-    if (targetExcluded) {
-      this.#cancelRequested = false;
-      this.#deps.setGate(true);
-      const resumingFallback: SwitchTransaction = {
-        ...tx,
-        ...(tx.softSwitch ? { allowInterrupt: true } : {}),
-        phase: "draining",
-        detail: "正在重新评估可用备用账号并继续切号。",
-      };
-      await this.#saveTx(resumingFallback);
-      void this.#startJob(() =>
-        this.#escalateTargetFailureFromRecovery(resumingFallback, "原目标账号切号失败。", "recovery-fallback", current, api),
-      );
-      return;
-    }
+      if (targetExcluded) {
+        this.#cancelRequested = false;
+        this.#deps.setGate(true);
+        const resumingFallback: SwitchTransaction = {
+          ...tx,
+          ...(tx.softSwitch ? { allowInterrupt: true } : {}),
+          phase: "draining",
+          detail: "正在重新评估可用备用账号并继续切号。",
+        };
+        await this.#saveTx(resumingFallback);
+        if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
+        void this.#startJob(() =>
+          this.#escalateTargetFailureFromRecovery(resumingFallback, "原目标账号切号失败。", "recovery-fallback", current, api),
+          token,
+        );
+        handedOff = true;
+        return;
+      }
 
-    if (sameLogin(current, tx.priorEmail) || current === null) {
-      const reset: SwitchTransaction = {
-        ...tx,
-        priorEmail: current,
-        ...(tx.softSwitch ? { allowInterrupt: true } : {}),
-        phase: "draining",
-        attemptCount: (tx.attemptCount ?? 1) + 1,
-        detail: "正在重新核对会话并继续切号。",
-      };
-      this.#cancelRequested = false;
-      this.#deps.setGate(true);
-      await this.#saveTx(reset);
-      void this.#startJob(() => this.#runSwitch(reset, api));
-      return;
+      if (sameLogin(current, tx.priorEmail) || current === null) {
+        const reset: SwitchTransaction = {
+          ...tx,
+          priorEmail: current,
+          ...(tx.softSwitch ? { allowInterrupt: true } : {}),
+          phase: "draining",
+          attemptCount: (tx.attemptCount ?? 1) + 1,
+          detail: "正在重新核对会话并继续切号。",
+        };
+        this.#cancelRequested = false;
+        this.#deps.setGate(true);
+        await this.#saveTx(reset);
+        if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
+        void this.#startJob(() => this.#runSwitch(reset, api), token);
+        handedOff = true;
+        return;
+      }
+      throw new Error("当前本机登录既不是原账号也不是目标账号，请重新选择目标账号。");
+    } finally {
+      if (!handedOff) this.#releaseReservation(token);
     }
-    throw new Error("当前本机登录既不是原账号也不是目标账号，请重新选择目标账号。");
   }
 
   /**
@@ -777,40 +821,44 @@ export class SwitchEngine {
    * session is still running inside an old-account bridge process.
    */
   async skipUnverifiedRecovery(operationId?: string, api?: HostApi): Promise<void> {
-    if (this.#disposed || this.#job) throw new Error("当前有切换操作正在进行。");
-    const tx = this.transaction;
-    if (!tx || tx.phase !== "recovery") throw new Error("当前没有需要恢复的切换。");
-    if (operationId && tx.id !== operationId) throw new Error("切换操作已变化，请刷新后重试。");
+    const token = this.#reserve("当前有切换操作正在进行。", "当前有切换操作正在进行。");
+    try {
+      const tx = this.transaction;
+      if (!tx || tx.phase !== "recovery") throw new Error("当前没有需要恢复的切换。");
+      if (operationId && tx.id !== operationId) throw new Error("切换操作已变化，请刷新后重试。");
 
-    const current = await this.#deps.readCurrentEmail(true);
-    if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
-      throw new Error("当前有切换操作正在进行。");
-    }
-    if (!sameEmail(current, tx.targetEmail) || tx.excludedAccountIds?.includes(tx.accountId)) {
-      throw new Error("当前本机登录尚未切换到目标账号，无法直接跳过恢复。");
-    }
-
-    const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
-    const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
-    const currentTx = pruneRes.tx;
-    if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
-      throw new Error("当前有切换操作正在进行。");
-    }
-
-    const unsettled = currentTx.ids.filter((id) => !outcomes[id]?.verified && !outcomes[id]?.skipped);
-    for (const id of unsettled) {
-      const b = this.#deps.bridges().find((bridge) => bridge.agentId === id);
-      if (b && b.ready && b.email && !sameEmail(b.email, currentTx.targetEmail)) {
-        throw new Error("仍有异常会话运行在旧账号进程中，请先关闭或重启这些会话后再解锁。");
+      const current = await this.#deps.readCurrentEmail(true);
+      if (this.#disposed || !this.#ownsReservation(token) || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
+        throw new Error("当前有切换操作正在进行。");
       }
-    }
+      if (!sameEmail(current, tx.targetEmail) || tx.excludedAccountIds?.includes(tx.accountId)) {
+        throw new Error("当前本机登录尚未切换到目标账号，无法直接跳过恢复。");
+      }
 
-    for (const id of unsettled) {
-      const prev = outcomes[id];
-      outcomes[id] = { email: prev?.email ?? null, verified: false, skipped: true, reason: prev?.reason ?? "skipped-by-user" };
-    }
+      const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
+      const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
+      const currentTx = pruneRes.tx;
+      if (this.#disposed || !this.#ownsReservation(token) || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
+        throw new Error("当前有切换操作正在进行。");
+      }
 
-    await this.#settleSwitchSuccess(currentTx, outcomes, "已跳过异常会话并恢复本机消息发送。");
+      const unsettled = currentTx.ids.filter((id) => !outcomes[id]?.verified && !outcomes[id]?.skipped);
+      for (const id of unsettled) {
+        const b = this.#deps.bridges().find((bridge) => bridge.agentId === id);
+        if (b && b.ready && b.email && !sameEmail(b.email, currentTx.targetEmail)) {
+          throw new Error("仍有异常会话运行在旧账号进程中，请先关闭或重启这些会话后再解锁。");
+        }
+      }
+
+      for (const id of unsettled) {
+        const prev = outcomes[id];
+        outcomes[id] = { email: prev?.email ?? null, verified: false, skipped: true, reason: prev?.reason ?? "skipped-by-user" };
+      }
+
+      await this.#settleSwitchSuccess(currentTx, outcomes, "已跳过异常会话并恢复本机消息发送。");
+    } finally {
+      this.#releaseReservation(token);
+    }
   }
 
   /**
@@ -820,25 +868,31 @@ export class SwitchEngine {
    * only runs while the transaction is ready and the machine is genuinely on the target account.
    */
   async markSessionReloaded(agentId: string, email: string): Promise<void> {
-    if (this.#disposed || this.#job) return;
+    if (this.#disposed || this.#job || this.#reservation) return;
     const tx = this.transaction;
     if (!tx || tx.phase !== "ready") return;
     const outcome = tx.outcomes[agentId];
     if (!outcome || outcome.verified) return;
     if (!sameEmail(email, tx.targetEmail)) return;
-    const current = await this.#deps.readCurrentEmail(false).catch(() => null);
-    if (!sameEmail(current, tx.targetEmail)) return;
-    await this.#deps.state.update((draft) => {
-      const t = draft.transaction;
-      if (t && t.id === tx.id && t.phase === "ready" && t.outcomes[agentId] && !t.outcomes[agentId].verified) {
-        t.outcomes[agentId] = { email, verified: true };
-      }
-    });
-    this.#deps.onChanged?.();
+    const token = this.#reserve("当前有切换操作正在进行。", "当前有切换操作正在进行。");
+    try {
+      const current = await this.#deps.readCurrentEmail(false).catch(() => null);
+      if (this.#disposed || !this.#ownsReservation(token)) return;
+      if (!sameEmail(current, tx.targetEmail)) return;
+      await this.#deps.state.update((draft) => {
+        const t = draft.transaction;
+        if (t && t.id === tx.id && t.phase === "ready" && t.outcomes[agentId] && !t.outcomes[agentId].verified) {
+          t.outcomes[agentId] = { email, verified: true };
+        }
+      });
+      this.#deps.onChanged?.();
+    } finally {
+      this.#releaseReservation(token);
+    }
   }
 
   async maybeAutoRecover(): Promise<void> {
-    if (this.#disposed || this.#job) return;
+    if (this.#disposed || this.#job || this.#reservation) return;
     const tx = this.transaction;
     if (!tx || tx.phase !== "recovery") return;
     const now = this.#now();
@@ -846,67 +900,84 @@ export class SwitchEngine {
       this.#recoveryAttempts = { txId: tx.id, count: 0, nextAt: 0 };
     }
     if (now < this.#recoveryAttempts.nextAt) return;
-
-    let current: string | null;
+    // Synchronous single-flight reservation BEFORE the first await (forced credential read).
+    const token = this.#reserve("插件正在停止。", "当前切换操作正在进行。");
+    let handedOff = false;
     try {
-      current = await this.#deps.readCurrentEmail(true);
-    } catch {
-      return;
-    }
-    if (this.#disposed || this.#job || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") return;
-    const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
-    this.#recoveryAttempts.count++;
-    const attempt = this.#recoveryAttempts.count;
-    // Keep 10s/20s/30s for the first three attempts, then back off exponentially (60s/120s/240s,
-    // capped at 5m) so a wedged recovery cannot spam daemon.log at a fixed high frequency.
-    this.#recoveryAttempts.nextAt = now + (attempt <= 3
-      ? 10_000 * attempt
-      : Math.min(300_000, 30_000 * (2 ** (attempt - 3))));
+      let current: string | null;
+      try {
+        current = await this.#deps.readCurrentEmail(true);
+      } catch {
+        return;
+      }
+      if (this.#disposed || !this.#ownsReservation(token) || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") return;
+      const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
+      this.#recoveryAttempts.count++;
+      const attempt = this.#recoveryAttempts.count;
+      // Keep 10s/20s/30s for the first three attempts, then back off exponentially (60s/120s/240s,
+      // capped at 5m) so a wedged recovery cannot spam daemon.log at a fixed high frequency.
+      this.#recoveryAttempts.nextAt = now + (attempt <= 3
+        ? 10_000 * attempt
+        : Math.min(300_000, 30_000 * (2 ** (attempt - 3))));
 
-    if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
-      await this.#startJob(() => this.#recoverPostWriteReload(tx));
-      return;
-    }
+      if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
+        const job = this.#startJob(() => this.#recoverPostWriteReload(tx), token);
+        handedOff = true;
+        await job;
+        return;
+      }
 
-    if (targetExcluded) {
-      if (!this.#deps.electFallbackTarget) return;
-      await this.#startJob(() =>
-        this.#escalateTargetFailureFromRecovery(
-          tx,
-          "原目标账号切号失败。",
-          "auto-recovery-fallback",
-          current,
-          undefined,
-          true,
-        ),
-      );
-      return;
-    }
+      if (targetExcluded) {
+        if (!this.#deps.electFallbackTarget) return;
+        const job = this.#startJob(() =>
+          this.#escalateTargetFailureFromRecovery(
+            tx,
+            "原目标账号切号失败。",
+            "auto-recovery-fallback",
+            current,
+            undefined,
+            true,
+          ),
+          token,
+        );
+        handedOff = true;
+        await job;
+        return;
+      }
 
-    if (sameLogin(current, tx.priorEmail) || current === null) {
-      const reset: SwitchTransaction = {
-        ...tx,
-        priorEmail: current,
-        ...(tx.softSwitch ? { allowInterrupt: true } : {}),
-        phase: "draining",
-        attemptCount: (tx.attemptCount ?? 1) + 1,
-        detail: "正在自动重新执行切号流程。",
-      };
-      this.#cancelRequested = false;
-      this.#deps.setGate(true);
-      await this.#startJob(async () => {
-        await this.#saveTx(reset);
-        await this.#runSwitch(reset);
-      });
+      if (sameLogin(current, tx.priorEmail) || current === null) {
+        const reset: SwitchTransaction = {
+          ...tx,
+          priorEmail: current,
+          ...(tx.softSwitch ? { allowInterrupt: true } : {}),
+          phase: "draining",
+          attemptCount: (tx.attemptCount ?? 1) + 1,
+          detail: "正在自动重新执行切号流程。",
+        };
+        this.#cancelRequested = false;
+        this.#deps.setGate(true);
+        const job = this.#startJob(async () => {
+          await this.#saveTx(reset);
+          await this.#runSwitch(reset);
+        }, token);
+        handedOff = true;
+        await job;
+      }
+    } finally {
+      if (!handedOff) this.#releaseReservation(token);
     }
   }
 
-  #startJob(fn: () => Promise<void>): Promise<void> {
+  #startJob(fn: () => Promise<void>, token?: symbol): Promise<void> {
+    // AG-05: an entry may only start a job while holding the single-flight reservation, and the
+    // reservation is handed over to #job atomically in this synchronous section.
+    if (token !== undefined && this.#reservation !== token) throw new Error("切换单飞令牌已失效。");
     this.#afterJobResume = null;
     // G3-01: uniform top-level guard for #runSwitch and every recovery job. An unexpected failure
     // (e.g. a state-write rejection) must never escape through the `void #startJob(...)` entries as
     // an unhandledRejection that crashes the plugin worker; it falls to a recoverable transaction.
-    const job = fn()
+    // AG-05: start the body on a microtask so #job is already assigned before any job code runs.
+    const job = Promise.resolve().then(fn)
       .catch((error) => this.#handleJobFailure(error))
       .finally(() => {
         if (this.#job === job) this.#job = null;
@@ -918,6 +989,7 @@ export class SwitchEngine {
         }
       });
     this.#job = job;
+    if (token !== undefined && this.#reservation === token) this.#reservation = null;
     // R37: job start is a guard-relevant transition (inFlight flips true) even before the first
     // phase save; refresh observers immediately.
     this.#deps.onChanged?.();
