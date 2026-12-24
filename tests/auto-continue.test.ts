@@ -43,6 +43,11 @@ async function setup(t: TestContext, extraEnv: Record<string, string> = {}) {
   const quotaStops: BridgeQuotaStop[] = [];
   const broker = new RuntimeBroker(dir, { onQuotaStop: (ev) => quotaStops.push(ev) });
   await broker.start();
+  // 229-3/U3：RuntimeBroker 构造即 fail-closed；本文件验证“开闸稳态”下的自动续跑行为，
+  // 需先确认初始关闸，再像生产 SwitchPublisher 加载账本后那样显式开闸。各闸门用例随后自行 setGate(true/false)。
+  assert.equal(broker.isBlocked(), true, "U3 fail-closed: constructor starts with gate blocked");
+  broker.setGate(false);
+  assert.equal(broker.isBlocked(), false, "steady-state auto-continue fixture explicitly opens the gate");
   const bridgeScript = await ensureStableBridgeFile(dir);
   const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
     env: {

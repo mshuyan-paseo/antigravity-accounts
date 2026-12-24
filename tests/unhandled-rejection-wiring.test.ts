@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
 import test from "node:test";
+import { sanitizeLogText } from "../server/error-log.ts";
 
 const source = readFileSync(fileURLToPath(new URL("../index.server.ts", import.meta.url)), "utf8");
 
@@ -50,5 +51,15 @@ test("G3-01 wiring: the sanitized failure funnel masks emails and caps length", 
   const body = region("function logAsyncFailure", "/** Canonical groups");
   assert.match(body, /console\.warn/, "the funnel logs a warn");
   assert.match(body, /sanitizeLogText|maskEmails/, "the funnel redacts emails (sanitizeLogText superset, AG-R1)");
-  assert.match(body, /slice\(0,\s*300\)/, "the funnel caps the message length");
+  // 229-1：300 限长迁入母版 maxLength，省略号/回退由母版统一安全处理；不再允许脱敏后手工 slice。
+  assert.match(body, /sanitizeLogText\(\s*message\s*,\s*\{\s*maxLength:\s*300,\s*truncationMarker:\s*""\s*\}\s*\)/, "the funnel caps via master maxLength:300 with empty marker");
+  assert.ok(!/\.slice\(0,\s*300\)/.test(body), "the funnel must not post-truncate the sanitized result with manual slice");
+  // 行为对照：同一脱敏漏斗 + maxLength 选项对超长输入先脱敏后限长，结果严格 ≤300 且无邮箱/凭据片段。
+  const raw = `failed with secret.person@example.invalid and PGPASSWORD=synthetic-r84-secret ${"long diagnostic ".repeat(40)}`;
+  const out = sanitizeLogText(raw, { maxLength: 300, truncationMarker: "" });
+  assert.ok(out.length <= 300, `sanitized failure length must be <= 300, got ${out.length}`);
+  for (const fragment of ["secret.person", "example.invalid", "synthetic-r84-secret", "PGPASSWORD=synthetic"]) {
+    assert.ok(!out.includes(fragment), `sanitized failure must not leak ${fragment}: ${out}`);
+  }
+  assert.ok(out.includes("failed with"), "prose before the redacted spans remains readable");
 });
