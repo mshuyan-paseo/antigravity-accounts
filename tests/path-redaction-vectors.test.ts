@@ -73,6 +73,38 @@ function assertRequired(text: string, v: Vector, label: string, credential = "[r
   }
 }
 
+// AG bridge 的诊断显示/sanitizeLogText 额外有既有的单行折叠与 180/200 字硬上限
+// （redactDiagnostic: 折叠后 slice(0,180)；sanitizeLogText: 折叠后超过 cap 追加「…」）。
+// 228-M 负对照向量 d228m-pem-public-keys-preserved 的 mustContain 是总长 390 字的三个完整
+// 公钥块；bridge 截断不是脱敏，但 capped 输出不可能同时包含超帽的后续块。因此用同一权威
+// runtime 模块按 bridge 的完全相同选项先算“未截断折叠脱敏全文”，断言实际 bridge 输出逐字
+// 等于该全文的文档化截断；每条 mustContain 必须在全文命中，且凡落在 cap 内的期望还必须
+// 原样出现在实际输出中（超帽部分仅允许因既有长度契约不可见，绝不放宽 mustNotContain）。
+const bridgeOracleFull = (text: string, mode: "all" | "home"): string => bridgeShared.redactPrivateText(String(text ?? ""), {
+  mode,
+  homeDirs: [homedir()],
+  homePlaceholder: "~",
+  placeholder: "[路径已隐藏]",
+  redactEmails: true,
+  emailPlaceholder: "<email>",
+  credentialPlaceholder: mode === "all" ? "<redacted>" : "[REDACTED]",
+}).replace(/\s+/g, " ").trim();
+
+function assertPreservedUnderBridgeCap(text: string, full: string, v: Vector, label: string, credential: string, email: string, cap: number, ellipsis = false): void {
+  // redactDiagnostic: 折叠后直接 slice(0,180) 无省略号；sanitizeLogText: 超 200 字时截 200 字再加「…」。
+  const documented = full.length > cap ? (ellipsis ? `${full.slice(0, cap)}…` : full.slice(0, cap)) : full;
+  assert.equal(text, documented, `${label} ${v.id}: 实际输出必须逐字等于权威 runtime 折叠脱敏后的文档化截断`);
+  for (const good of v.mustContain) {
+    const mapped = good.replaceAll("[REDACTED]", credential).replaceAll("[邮箱已隐藏]", email).replaceAll("sentinel.person@example.invalid", email);
+    const expected = mapped.replace(/\s+/g, " ").trim();
+    const index = full.indexOf(expected);
+    assert.ok(index >= 0, `${label} ${v.id}: 未截断脱敏全文必须保留「${expected}」 -> ${full}`);
+    if (index + expected.length <= cap) {
+      assert.ok(text.includes(expected), `${label} ${v.id}: cap=${cap} 内的期望必须原样出现在实际输出「${expected}」 -> ${text}`);
+    }
+  }
+}
+
 for (const v of vectors) {
   test(`140-A 样例 ${v.id}：显示级全路径遮罩 + mustContain + 幂等`, () => {
     const out = display(v.input);
@@ -100,11 +132,14 @@ for (const v of vectors) {
   test(`140-A 样例 ${v.id}：bridge redactDiagnostic 显示级 + sanitizeLogText 日志级`, () => {
     const dOut = bridgeDisplay(v.input);
     assertNoForbidden(dOut, v, "bridge display");
-    assertRequired(dOut, v, "bridge display", "<redacted>", "<email>");
+    const dFull = bridgeOracleFull(v.input, "all");
+    assert.equal(dOut, dFull.slice(0, 180), `bridge display ${v.id}: 180 字硬上限逐字截断`);
+    assertPreservedUnderBridgeCap(dOut, dFull, v, "bridge display", "<redacted>", "<email>", 180);
     assert.equal(bridgeDisplay(dOut), dOut, `bridge display ${v.id}: 幂等`);
     const lOut = bridgeLog(v.input);
     if (isHomeVector(v)) assertNoForbidden(lOut, v, "bridge log(home-class)");
-    assertRequired(lOut, v, "bridge log", "[REDACTED]", "<email>");
+    const lFull = bridgeOracleFull(v.input, "home");
+    assertPreservedUnderBridgeCap(lOut, lFull, v, "bridge log", "[REDACTED]", "<email>", 200, true);
     assert.equal(bridgeLog(lOut), lOut, `bridge log ${v.id}: 幂等`);
   });
 }

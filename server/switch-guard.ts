@@ -156,6 +156,12 @@ export class SwitchGuardWriter {
   #lastWrittenContent: string | null = null;
   #lastWriteAt = 0;
   #queuedContent: string | null = null;
+  /**
+   * AG-1（派单 228-A）：每次真正入队分配单调递增 ticket。`#queuedContent` 只代表“最新一次入队”
+   * 的内容；只有该次写入（ticket === #latestTicket）在 finally 收尾时才可清空，早先失败的
+   * A1（同内容但旧 ticket）绝不能把后来排队中的 A2 的占位误清，从而使回退 P 被节流吞掉。
+   */
+  #latestTicket = 0;
   #disposed = false;
   /** AG-01（派单 134-C）：连续写失败计数——首条+每第 10 条 warn，写入成功清零并记 1 条恢复提示。 */
   #writeFailures = 0;
@@ -197,6 +203,7 @@ export class SwitchGuardWriter {
     if (content === this.#lastWrittenContent && this.#queuedContent === null &&
         (!needsHeartbeat || now - this.#lastWriteAt < this.#throttleMs)) return;
     if (content === this.#queuedContent) return;
+    const ticket = ++this.#latestTicket;
     this.#queuedContent = content;
     const file: SwitchGuardFile = {
       version: 1,
@@ -222,7 +229,10 @@ export class SwitchGuardWriter {
       } catch (error) {
         this.#warn(error);
       } finally {
-        if (this.#queuedContent === content) this.#queuedContent = null;
+        // Only the newest enqueued write owns the #queuedContent slot. A failed earlier write
+        // with identical content must leave it set while later writes are still pending, so the
+        // throttle above refuses to swallow a rollback to #lastWrittenContent (P).
+        if (ticket === this.#latestTicket) this.#queuedContent = null;
       }
     });
   }
