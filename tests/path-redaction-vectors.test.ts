@@ -55,7 +55,7 @@ function assertNoForbidden(text: string, v: Vector, label: string): void {
     assert.ok(!text.includes(bad), `${label} ${v.id}: 不得残留「${bad}」 -> ${text}`);
   }
 }
-// 统一母版 237 条向量用默认占位符书写；各出口保留本仓既有占位文字（派单 144-A 要求），
+// 统一母版 292 条向量（213-M 母版，dispatch 215-A 同步）用默认占位符书写；各出口保留本仓既有占位文字（派单 144-A 要求），
 // 因此按出口把期望占位符映射为 AG 实际占位符后再做 mustContain，强度不变。
 function assertRequired(text: string, v: Vector, label: string, credential = "[redacted]", email = "[email-redacted]"): void {
   for (const good of v.mustContain) {

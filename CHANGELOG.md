@@ -2,7 +2,15 @@
 
 ### Unreleased
 
-#### 派单 207-C（AG-01..AG-07 根治：SDK 0.22.4 对齐、连接释放/logger、额度重试/日志/并发、事务单飞、遥测通道；未发版，仅推 origin dev）
+#### 派单 215-A（EMAIL-01 共享母版同步与 AG 运行时重建；未发版，仅推 origin dev）
+
+- 经 `sync-gates --apply --repos antigravity-accounts` 同步 213-M 共享脱敏母版 `shared/private-text-redaction.ts` 与 292 条向量（`tests/fixtures/path-redaction-vectors.json`）；版本保持 `0.8.3`，未改 `main`/tag/发布。
+- `runtime/agy-bridge.mjs` 的 `redactDiagnostic`/`sanitizeLogText` 继续唯一委托生成的共享模块（无本地邮箱补偿正则），补充 213-M 规则注释：邮箱线性扫描先裁出尾部 `.`/`-` 再做 TLD 校验，整封邮箱先于 ≥32 长秘密串启发式遮蔽，`icon@2x.webp` 等资产倍率与 `left-pad@1.3.0-rc` 等版本坐标不误伤；保留显示级 180 字与日志级 200 字+省略号截断，且脱敏严格先于截断。
+- `node scripts/embed-runtime.mjs` 重新生成 `runtime/private-text-redaction.mjs` 与 `server/runtime-assets.generated.ts`（嵌入最新 bridge 与生成模块），`embed-runtime --check` PASS。
+- 新增 `tests/fix215a-ag-email-redaction.test.ts` 4 条（先红后绿：旧生成 runtime bridge 3/4 红 → 重建后 4/4 绿）：`maskEmails`/`sanitizeLogText`/`sanitizeDisplayText` 与 bridge `redactDiagnostic`/`sanitizeLogText` 对句末 `.`/`-`/省略点/Markdown/反引号/中文紧邻/弯引号/`o'brien@`/`alice!@`/36 与 64 字本地部/40 字域名标签/数字域邮箱整封遮蔽（`[email-redacted]` / `<email>`）并保留外部标点、幂等、零 local/domain 残片、无 `[redacted]@` 半遮，资产/版本号原样可读；`createSanitizedSdkLogger({maxLength:200})` 对 0..260 字前缀误差扫描零残片。`path-redaction-vectors.test.ts` 292 条向量（含 d213-*）bridge/显示/日志/边界全量通过。证据日志在 `artifacts/self-check-204/fix-215a/`（不入 Git）。
+
+#### 派单 207-C
+（AG-01..AG-07 根治：SDK 0.22.4 对齐、连接释放/logger、额度重试/日志/并发、事务单飞、遥测通道；未发版，仅推 origin dev）
 
 > 状态：**未发版**。仅推 `origin dev`，不改 `main`、不打 tag、不改版本号（`package.json` 版本保持 `0.8.3`、`paseo-plugin.json` 版本不动）。`runtime/agy-bridge.mjs`（ACP stdout 数据面）与共享母版 `paseo-plugins-repos/scripts/` 均未手改（仅按授权运行 `sync-gates.mjs --apply --repos antigravity-accounts` 同步本仓门禁脚本与共享连接模块）。
 

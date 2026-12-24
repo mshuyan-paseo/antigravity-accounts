@@ -296,6 +296,9 @@ async function scanRuntimeAuthFromLog(logPath) {
 function redactDiagnostic(text) {
   // 显示级：全部绝对路径整段遮罩（主目录 ~、其余 [路径已隐藏]）、凭据/Google/JWT 令牌、
   // 邮箱（占位 <email>/<redacted>）均交共享漏斗；保留折行折叠与严格 180 字上限。
+  // 213-M 母版（dispatch 215-A 重新生成 runtime/private-text-redaction.mjs）：邮箱线性
+  // 扫描先裁出尾部 `.`/`-` 再做 TLD 校验，整封邮箱先于长秘密串遮罩，资产倍率/版本坐标
+  // （icon@2x.webp、left-pad@1.3.0-rc）不被误伤；桥接层不再保留任何本地邮箱补偿正则。
   return redactPrivateText(String(text ?? ''), {
     mode: 'all',
     homeDirs: [homedir()],
@@ -314,6 +317,8 @@ function redactDiagnostic(text) {
 // mode='home' 仅主目录类整段归一 ~（非主目录保留排障）；凭据 [REDACTED]、邮箱 <email>；
 // 先脱敏后限长，保留既有 200 字+省略号的截断契约。
 function sanitizeLogText(text, cap = 200) {
+  // 与 redactDiagnostic 同一 213-M 生成模块；先完整脱敏（含句末标点邮箱、长本地部/
+  // 长域名标签）再按既有 200 字+省略号契约截断，绝不先截断后补救。
   const clean = redactPrivateText(String(text ?? ''), {
     mode: 'home',
     homeDirs: [homedir()],
