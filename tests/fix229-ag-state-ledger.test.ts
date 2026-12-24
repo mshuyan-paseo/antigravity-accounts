@@ -241,6 +241,8 @@ test("229-3/state U3 暂不可读 ≥30s：累计 30s 边界后开闸降级并�
   const logs: string[] = [];
   const recovered: Array<SwitchTransaction | null> = [];
   const sleepDurations: number[] = [];
+  let settleRecovered: (() => void) | undefined;
+  const recoveredSettled = new Promise<void>((resolve) => { settleRecovered = resolve; });
   const state = new StateStore(dir, {
     now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     log: (line) => logs.push(line),
@@ -248,7 +250,10 @@ test("229-3/state U3 暂不可读 ≥30s：累计 30s 边界后开闸降级并�
     maxUnavailableWaitMs: 30_000, autoReload: true,
     fs: { readText: async (path) => { reads += 1; if (failReads) throw err("EBUSY"); return await readFile(path, "utf8"); } },
   });
-  state.setRecoveryHandler((value) => recovered.push(value.transaction));
+  state.setRecoveryHandler((value) => {
+    recovered.push(value.transaction);
+    settleRecovered?.();
+  });
   await state.load();
   assert.equal(state.isAvailable, false, "30s 仍不可读：不无限期等待，降级开闸");
   assert.equal(state.loadNotice?.kind, "unavailable-degraded");
@@ -261,7 +266,18 @@ test("229-3/state U3 暂不可读 ≥30s：累计 30s 边界后开闸降级并�
   // 恢复可读：触发后台重读（下一次定时器），加载真实账本并通知发布。
   failReads = false;
   clock.fireNext();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  let guardTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      recoveredSettled,
+      new Promise<never>((_, reject) => {
+        guardTimer = setTimeout(() => reject(new Error("恢复回调未在 3000ms 内落定")), 3000);
+      }),
+    ]);
+  } finally {
+    if (guardTimer !== undefined) clearTimeout(guardTimer);
+  }
+  await Promise.resolve();
   assert.equal(state.isAvailable, true);
   assert.equal(state.loadNotice, null);
   assert.equal(state.current.transaction!.id, "tx-waiting");

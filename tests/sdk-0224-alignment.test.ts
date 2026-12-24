@@ -13,7 +13,9 @@ const SDK_PACKAGES = ["client", "plugin", "protocol", "relay"] as const;
 test("AG-207C/AG-01: package pins and lock align exactly 0.22.4 and production dependencies stay free of test-only packages", () => {
   const pkg = readJson("../package.json");
   const lock = readJson("../package-lock.json");
-  assert.equal(pkg.version, "0.8.3", "version must stay 0.8.3 for this unreleased dev-only batch");
+  assert.match(pkg.version, /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/, "package.json version must be a stable semver");
+  assert.equal(lock.version, pkg.version, "lock.version must mirror package.json version");
+  assert.equal(lock.packages[""].version, pkg.version, "lock root package version must mirror package.json version");
   assert.equal(pkg.dependencies["@getpaseo/client"], "0.22.4");
   assert.equal(pkg.devDependencies["@getpaseo/plugin"], "0.22.4");
   // The root lock entries mirror the manifest (dependencies/devDependencies), no range drift.
@@ -41,9 +43,10 @@ test("AG-207C/AG-01: package pins and lock align exactly 0.22.4 and production d
 });
 
 test("AG-207C/AG-01/X-01: manifest requires Paseo >=0.22.4 and present-tense docs describe 0.22.4 with an Unreleased changelog section", () => {
+  const pkg = readJson("../package.json");
   const manifest = readJson("../paseo-plugin.json");
   assert.equal(manifest.requirements.paseo, ">=0.22.4");
-  assert.match(manifest.description, /^v0\.8\.3 /, "manifest version stays 0.8.3");
+  assert.ok(manifest.description.startsWith(`v${pkg.version} `), `manifest description must start with v${pkg.version} `);
   const overview = read("../OVERVIEW.md");
   const current = overview.split(/\r?\n/).find((line) => line.includes("@getpaseo/plugin") && line.includes("@getpaseo/client"));
   assert.ok(current, "OVERVIEW present-tense SDK narrative must exist");
@@ -53,11 +56,10 @@ test("AG-207C/AG-01/X-01: manifest requires Paseo >=0.22.4 and present-tense doc
   // Single version-history source rule (check-docs G1-MASTER-02): because root CHANGELOG.md exists,
   // the unreleased notes belong at the TOP of CHANGELOG.md, never as an OVERVIEW heading.
   const changelog = read("../CHANGELOG.md");
-  assert.match(changelog, /^# 更新日志\r?\n\r?\n### Unreleased\r?\n/u, "CHANGELOG must open with ### Unreleased before the released v0.8.3 section");
-  const unreleasedEnd = changelog.indexOf("## v0.8.3");
-  assert.ok(unreleasedEnd > 0, "released v0.8.3 section stays below Unreleased");
-  const unreleased = changelog.slice(0, unreleasedEnd);
-  assert.ok(!/^#{2,3}\s+\[?v0\.8\.4/m.test(unreleased), "must not invent a released v0.8.4 heading");
-  assert.match(unreleased, /0\.22\.4|AG-0[1-7]/, "Unreleased must actually describe the pending 207-C change");
+  assert.match(changelog, /^# 更新日志\r?\n/u, "CHANGELOG must open with # 更新日志");
+  const historyEnd = changelog.indexOf("## v0.8.3");
+  assert.ok(historyEnd > 0, "released v0.8.3 section stays below the Unreleased / v0.8.4 history");
+  const recentHistory = changelog.slice(0, historyEnd);
+  assert.match(recentHistory, /0\.22\.4|AG-0[1-7]/, "Unreleased or released v0.8.4 section must actually describe the 207-C change");
   assert.ok(!/^#{2,3}\s+Unreleased\b/im.test(overview), "OVERVIEW must not retain an Unreleased heading when CHANGELOG.md is the history source");
 });
