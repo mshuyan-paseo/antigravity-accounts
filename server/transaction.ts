@@ -5,7 +5,7 @@ import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight
 import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota, type WindowReading } from "./quota-store.ts";
 import type { BridgeSnapshot, RuntimeAuthEvidence } from "./runtime-broker.ts";
 import { gateBlockedTurnId, nextQuotaStopSeq, writeQuotaStopSpool, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord, type QuotaStopSpoolEntry, type QuotaStopSpoolRecord } from "./blocked-prompts.ts";
-import { deterministicResumeMessageId, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, type PendingResume, type PluginState, type StateStore, type SwitchTransaction, type TxCommitRequest, type TxCommitResult, type TxSource } from "./state.ts";
+import { deterministicResumeMessageId, isStateCapacityError, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, PENDING_LEDGER_BUDGET_BYTES, PENDING_LEDGER_BUDGET_ENTRIES, type PendingResume, type PluginState, type StateStore, type SwitchTransaction, type TxCommitRequest, type TxCommitResult, type TxSource } from "./state.ts";
 import type { StartupCredential } from "./switch-guard.ts";
 import { WinCredError } from "./wincred.ts";
 import { sanitizeLogText } from "./error-log.ts";
@@ -584,6 +584,12 @@ export class SwitchEngine {
       }
       if (result.reason === "program-error") {
         console.error("[antigravity-accounts] state commit failed (program/data error): " + safeJobErrorMessage(result.error));
+        if (this.#clearSaveNotice()) this.#deps.onChanged?.();
+        return result;
+      }
+      if (result.reason === "capacity") {
+        // R114 F1: capacity is deterministic, not transient IO — never spin in the io retry budget.
+        console.error("[antigravity-accounts] state commit rejected (capacity): " + safeJobErrorMessage(result.error));
         if (this.#clearSaveNotice()) this.#deps.onChanged?.();
         return result;
       }
@@ -1734,8 +1740,13 @@ export class SwitchEngine {
     for (const { file, record } of entries) {
       try {
         if (await this.#recordBlockedPrompt(record)) acked.push(file);
-      } catch {
-        // State write failed: keep the file; the next round re-ingests it (dedup-safe).
+      } catch (error) {
+        // R114 F1 backpressure: when merging this record would exceed the pending-ledger budget,
+        // keep it (and every later spool file, preserving rejection order) in the durable spool.
+        // Earlier acked successes already freed their source files; the tail is re-ingested in a
+        // later round once delivery settles older entries and frees encoded ledger space.
+        if (isStateCapacityError(error)) break;
+        // Other state write failure: keep the file; the next round re-ingests it (dedup-safe).
       }
     }
     if (acked.length) await spool.ack(acked).catch(() => undefined);
@@ -1832,7 +1843,7 @@ export class SwitchEngine {
         } : {}),
       });
       return { next: draft, result: true };
-    });
+    }, { maxBytes: PENDING_LEDGER_BUDGET_BYTES, maxPendingResumes: PENDING_LEDGER_BUDGET_ENTRIES });
     if (registered && !undeliverable) {
       console.warn("[antigravity-accounts] gate-blocked registered " + JSON.stringify({
         agentId: record.agentId, blockedId: record.blockedId, method: record.method, bytes: record.text.length,

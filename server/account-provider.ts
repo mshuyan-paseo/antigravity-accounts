@@ -14,7 +14,7 @@
  * op / email / result code / time and NEVER any token material.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { formatAgyTokenFile, type AgyTokenFile } from "./agy-token-format.ts";
@@ -207,11 +207,38 @@ export class AccountProvider {
       server.listen(this.address, () => { server.off("error", reject); resolve(); });
     });
     this.#server = server;
-    if (this.transport === "unix") {
-      const { chmod } = await import("node:fs/promises");
-      await chmod(this.address, 0o600).catch(() => undefined);
+    try {
+      if (this.transport === "unix") {
+        const { chmod } = await import("node:fs/promises");
+        await chmod(this.address, 0o600).catch(() => undefined);
+      }
+      await this.#writeEndpoint();
+    } catch (error) {
+      // R114 Z1: any failure after bind (e.g. discovery file blocked by a directory) must not
+      // leave a live listener or `#server` set, otherwise the bounded auto-retry forever hits
+      // "account provider already started". Fully roll back before rethrowing the original error.
+      await this.#rollbackFailedStart(server);
+      throw error;
     }
-    await this.#writeEndpoint();
+  }
+
+  async #rollbackFailedStart(server: Server): Promise<void> {
+    if (this.#server === server) this.#server = null;
+    for (const socket of this.#sockets) socket.destroy();
+    this.#sockets.clear();
+    await new Promise<void>((resolve) => {
+      try { server.close(() => resolve()); } catch { resolve(); }
+    });
+    if (this.transport === "unix") await unlink(this.address).catch(() => undefined);
+    try {
+      const raw = JSON.parse(await readFile(this.#endpointFile, "utf8")) as Record<string, unknown>;
+      if (raw.token === this.token) await unlink(this.#endpointFile).catch(() => undefined);
+    } catch {
+      // A failed write can leave a partial (unparseable) regular file owned by this instance;
+      // remove that too, while never touching a foreign valid file or an obstacle directory.
+      const partial = await lstat(this.#endpointFile).catch(() => null);
+      if (partial?.isFile()) await unlink(this.#endpointFile).catch(() => undefined);
+    }
   }
 
   async dispose(): Promise<void> {

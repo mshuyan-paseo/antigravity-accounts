@@ -1,5 +1,14 @@
 # 更新日志
 
+### Unreleased
+
+#### 派单 240-AA-fix｜R114 `antigravity-accounts` 3 项终审缺陷根治（独立分支 `fix/r114-aa-audit`，版本保持 `0.8.5`）
+
+- **F1 状态账本容量预算与 spool 反压（REQ-03 / REQ-31）**：`StateStore.#writeAtomic` 在创建临时文件前按 `Buffer.byteLength(JSON.stringify(validated), "utf8")` 校验真实 UTF-8 字节数，硬上限 `MAX_BYTES = 8 MiB`；超限抛出可识别 `StateCapacityError`（`code: "STATE_CAPACITY_EXCEEDED"`），`update` 不替换内存、不落盘，`commitTransaction` 返回 `{ ok:false, reason:"capacity", error }` 且不进入 `io` 重试。`ingestBlockedPrompts` 以 `PENDING_LEDGER_BUDGET_BYTES = MAX_BYTES - 256 KiB` 与 `PENDING_LEDGER_BUDGET_ENTRIES = 2048` 为入账软上限（为派发标记/结算/sentKeys 等关键小更新预留余量，并防止海量极小消息占满队列）；合入会超限时在该条停止并保留它及其后全部原始 spool（按拒绝顺序），绝不 ack 删除；仅成功入账/去重的前缀 ack。旧版已写入的 >8 MiB 但 JSON/schema 合法的账本仍可读（≤64 MiB 恢复上限），先把最新的可投递 gate-blocked 尾部幂等写回受控 `blocked-prompts` spool，再原子重写 ≤ 预算的 `state.json`，不报 `corrupt-reset`、不丢待补发消息；`AccountProvider`/`SwitchEngine` 既有恰好一次、逐会话保序与 `sentKeys` 去重不变量保持不变。
+- **F2 Windows 8.3 短路径安全核验（REQ-01 / REQ-31）**：`server/managed-backend.ts` `requireSafePath` 在 Windows 上先对 `resolve(path)` 从卷根/UNC 根逐段 `lstat`，任一段为 symlink/junction 等 reparse point 立即以 `CONFIGURATION: unsafe managed-tools path` 拒绝；最终对象类型与文件 `nlink === 1` 校验保留。随后仍调用 `realpath`，并以 `isCanonicalWin32Spelling` 校验规范长路径：大小写不敏感、剥离 `\\?\` / `\\.\` 命名空间、卷/UNC 段对应、仅允许目标段为合法 DOS 8.3 短别名（如 `ADMINI~1` → `Administrator`）；POSIX 继续逐字节相等。真实 symlink、junction 祖先、`managed-tools` 本身为 junction、硬链接配置文件全部继续拒绝；默认 Windows `TEMP=C:\Users\ADMINI~1\AppData\Local\Temp` 不改 `TEMP/TMP` 即可启动 ManagedBackend。
+- **Z1 `AccountProvider.start()` 部分启动回滚（REQ-05 / REQ-31）**：listen 成功后的 chmod / `#writeEndpoint()` 任一步失败统一进入 `#rollbackFailedStart`：先置 `#server = null`、销毁已接入 socket、`await server.close()`、Unix 删除本实例 socket、按 token 仅清理本实例的发现文件，再重抛原始错误；`account-provider.json` 被同名目录占位导致首次失败后，清除障碍即可用同一实例重试成功并正常服务。
+- **先红后绿（基线 `2ab8645c2862fd946ab88efd3d7f71a9c3d80458`，默认 Windows `TEMP/TMP` 未改）**：F1 新增 4 例红基线 `0 pass / 4 fail`（写入器接受 8.65 MiB、commit 接受超限、11/11 全部入账 spool 被清空、重开旧账本 `corrupt-reset`）→修复后 `4 pass / 0 fail`；F2 新增 3 例红基线 `2 pass / 1 fail`（8.3 短路径启动在 `requireSafePath` 报 CONFIGURATION，symlink/junction 与硬链接拒绝两例本来通过）→修复后 `3 pass / 0 fail`；Z1 新增 1 例红基线 `0 pass / 1 fail`（重试抛 `account provider already started`）→修复后 `1 pass / 0 fail`。修复后默认 Windows `TEMP/TMP` 原样 `npm test` exit 0（终跑 65s）：单元 `tests 3548 / pass 3546 / fail 0 / cancelled 0 / skipped 2 / todo 0`（2 条为既有平台条件），UI 结构 `18/18 PASS`，真实浏览器 `verify:ui 7/7 PASS`（无内置 Chromium 时按既有夹具回退系统 Edge）；`typecheck`、`build:check`、`embed-runtime --check`、`check-docs`、`check-requirements`（active=31 retired=0 bindings=273 hybrid=0 manual=0 uiReal=2）、`check-log-sanitize` 全部 exit 0。未修改 `package.json`、`package-lock.json`、`paseo-plugin.json` 版本（保持 `0.8.5`），未改 `shared/private-text-redaction.ts` 与共享脱敏向量。
+
 ### v0.8.5（2026-12-25）
 
 #### R76 终审共享脱敏母版同步（派单 258-C，仅推 `origin/dev`）

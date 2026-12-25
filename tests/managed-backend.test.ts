@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer as createNetServer, type Server as NetServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { isLoopbackPortAvailable, pickLoopbackPort } from "../server/bootstrap-tools.ts";
 import { BackendError, backendAccountUnavailability, ManagedBackend, managedToolsPaths } from "../server/managed-backend.ts";
@@ -633,6 +633,106 @@ test("a crashed managed-server child is respawned on the next request (P2-F blin
   } finally {
     await backend.dispose();
     await fake.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("R114 F2: Windows 8.3 short-path data dir passes safe path validation and ManagedBackend starts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-r114-short-"));
+  let backend: ManagedBackend | null = null;
+  let fake: ReturnType<typeof createFakeSpawn> | null = null;
+  try {
+    if (process.platform === "win32") {
+      const normalized = resolve(dir);
+      const canonical = await realpath(dir);
+      assert.notEqual(
+        normalized.toLowerCase(),
+        canonical.toLowerCase(),
+        "the default Windows TEMP fixture must exercise an 8.3 short-name alias",
+      );
+    }
+    const preferredPort = await pickLoopbackPort();
+    const { adminPassword } = await seedManagedDeployment(dir, preferredPort);
+    fake = createFakeSpawn({
+      expectedToken: adminPassword,
+      accounts: [{ id: "acct-short-path", email: "short.path@example.test" }],
+    });
+    backend = new ManagedBackend(dir, {
+      autoProvision: false,
+      spawnProcess: fake.spawnProcess,
+      terminateProcess: fake.terminate,
+    });
+    const accounts = await backend.listAccounts();
+    assert.equal(accounts[0]?.id, "acct-short-path");
+  } finally {
+    if (backend) await backend.dispose();
+    if (fake) await fake.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("R114 F2 security: symlinked/junction ancestors and reparse managed-tools dirs are still rejected", async () => {
+  const base = await mkdtemp(join(tmpdir(), "ag-r114-reparse-"));
+  let first: ManagedBackend | null = null;
+  let second: ManagedBackend | null = null;
+  try {
+    const port = await pickLoopbackPort();
+    const realPlugin = join(base, "real-plugin");
+    await seedManagedDeployment(realPlugin, port);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await symlink(realPlugin, join(base, "alias-plugin"), linkType);
+    let spawned = false;
+    const neverSpawn = (() => {
+      spawned = true;
+      throw new Error("managed backend must never spawn through a reparse point");
+    }) as unknown as NonNullable<ConstructorParameters<typeof ManagedBackend>[1]>["spawnProcess"];
+
+    first = new ManagedBackend(join(base, "alias-plugin"), { autoProvision: false, spawnProcess: neverSpawn });
+    const aliasError = await first.ensureReady().then(() => null, (error: unknown) => error);
+    assert.ok(aliasError instanceof BackendError, "a junction ancestor must be rejected with BackendError");
+    assert.equal(aliasError.code, "CONFIGURATION");
+    assert.match(aliasError.message, /unsafe managed-tools path/);
+    assert.equal(spawned, false);
+    await first.dispose();
+    first = null;
+
+    const nestedPlugin = join(base, "nested-plugin");
+    await mkdir(nestedPlugin, { recursive: true });
+    await symlink(join(realPlugin, "managed-tools"), join(nestedPlugin, "managed-tools"), linkType);
+    second = new ManagedBackend(nestedPlugin, { autoProvision: false, spawnProcess: neverSpawn });
+    const rootError = await second.ensureReady().then(() => null, (error: unknown) => error);
+    assert.ok(rootError instanceof BackendError, "a junction at managed-tools itself must be rejected");
+    assert.equal(rootError.code, "CONFIGURATION");
+    assert.match(rootError.message, /unsafe managed-tools path/);
+    assert.equal(spawned, false);
+  } finally {
+    if (first) await first.dispose();
+    if (second) await second.dispose();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("R114 F2 security: hard-linked deployment files remain rejected (nlink stays exactly 1)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ag-r114-hardlink-"));
+  let backend: ManagedBackend | null = null;
+  try {
+    const port = await pickLoopbackPort();
+    await seedManagedDeployment(dir, port);
+    const paths = managedToolsPaths(dir);
+    await link(paths.config, join(dir, "hardlinked-gui-config.json"));
+    let spawned = false;
+    const neverSpawn = (() => {
+      spawned = true;
+      throw new Error("managed backend must never spawn with a hard-linked config");
+    }) as unknown as NonNullable<ConstructorParameters<typeof ManagedBackend>[1]>["spawnProcess"];
+    backend = new ManagedBackend(dir, { autoProvision: false, spawnProcess: neverSpawn });
+    const error = await backend.ensureReady().then(() => null, (reason: unknown) => reason);
+    assert.ok(error instanceof BackendError, "nlink > 1 must still be rejected");
+    assert.equal(error.code, "CONFIGURATION");
+    assert.match(error.message, /unsafe managed-tools path/);
+    assert.equal(spawned, false);
+  } finally {
+    if (backend) await backend.dispose();
     await rm(dir, { recursive: true, force: true });
   }
 });

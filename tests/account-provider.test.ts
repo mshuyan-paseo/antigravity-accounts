@@ -767,3 +767,42 @@ test("AG-207C/AG-06: refreshQuota gives each account an independent AbortSignal 
     assert.equal(view.quota.groups[0].windows[0].remainingFraction, 0.9, `timed-out account ${id} keeps its old quota`);
   }
 });
+
+test("R114 Z1: a failed post-listen start rolls back its listener and the same provider starts again once the obstacle is removed", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "account-provider-r114-z1-"));
+  const accountsDir = join(dir, "accounts");
+  await mkdir(accountsDir, { recursive: true });
+  const logs: string[] = [];
+  const provider = new AccountProvider({
+    dataDir: dir,
+    backend: makeBackend(accountsDir),
+    log: (line) => logs.push(line),
+    warn: (line) => logs.push(line),
+  });
+  t.after(async () => {
+    await provider.dispose().catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const endpointFile = join(dir, "account-provider.json");
+  await mkdir(endpointFile); // pre-created directory makes the discovery-file open("wx") fail after listen
+  const first = await provider.start().then(() => null, (error: unknown) => error);
+  assert.ok(first instanceof Error, "first start must surface the discovery-file write failure");
+  assert.notEqual(first.message, "account provider already started");
+  assert.doesNotMatch(first.message, new RegExp(provider.token));
+
+  // Remove the obstacle: the retry must not hit a stale "already started" reservation or a leaked listener.
+  await rm(endpointFile, { recursive: true, force: true });
+  await provider.start();
+  const discovery = JSON.parse(await readFile(endpointFile, "utf8")) as Record<string, unknown>;
+  assert.equal(discovery.token, provider.token);
+  assert.equal(discovery.address, provider.address);
+  assert.equal(discovery.pid, process.pid);
+
+  const socket = await dial(provider.address);
+  const r = reader(socket);
+  const welcomed = await hello(socket, r, provider.token);
+  assert.equal(welcomed.ok, true, "the restarted provider serves requests on its original address");
+  socket.destroy();
+  await provider.dispose();
+  await assert.rejects(stat(endpointFile), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+});

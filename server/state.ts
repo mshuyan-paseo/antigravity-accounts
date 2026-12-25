@@ -5,14 +5,41 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { renameAtomic } from "./runtime-paths.ts";
 import { sanitizeLogText } from "./error-log.ts";
+import { gateBlockedTurnId, writeBlockedPromptSpoolRecord, type BlockedPromptSpoolRecord } from "./blocked-prompts.ts";
 
 export const QUOTA_NOTICE_TTL_MS = 30 * 60_000;
 const MAX_NOTICES = 64;
 const MAX_SENT_KEYS = 256;
 const MAX_ELECTIONS = 15;
-const MAX_BYTES = 8 * 1024 * 1024;
+export const MAX_BYTES = 8 * 1024 * 1024;
+/** R114 F1: reserve room for small critical ledger mutations (dispatch marks, sentKeys, tx progress). */
+export const LEDGER_HEADROOM_BYTES = 256 * 1024;
+/** Gate-blocked spool ingestion backpressures at this soft limit so the hard limit always keeps headroom. */
+export const PENDING_LEDGER_BUDGET_BYTES = MAX_BYTES - LEDGER_HEADROOM_BYTES;
+/** R114 F1: ingestion also caps queued resumes by count so a flood of tiny messages cannot starve the ledger. */
+export const PENDING_LEDGER_BUDGET_ENTRIES = 2048;
+/** Legacy ledgers persisted above MAX_BYTES by v0.8.5 are still read and losslessly migrated up to this cap. */
+const LEGACY_RECOVERY_MAX_BYTES = 64 * 1024 * 1024;
 /** v0.7.3: upper bound of a gate-rejected message text kept in state.json (oversized -> needs-user-check). */
 export const GATE_BLOCKED_TEXT_MAX = 262_144;
+
+/** R114 F1: recognizable capacity rejection; raised before mkdir/tmp/write, so memory/disk are untouched. */
+export class StateCapacityError extends Error {
+  readonly code = "STATE_CAPACITY_EXCEEDED";
+  readonly actualBytes: number;
+  readonly limitBytes: number;
+  constructor(actualBytes: number, limitBytes: number, detail?: string) {
+    super(detail ?? `状态账本容量超限（${actualBytes}/${limitBytes} 字节），未写入磁盘。`);
+    this.name = "StateCapacityError";
+    this.actualBytes = actualBytes;
+    this.limitBytes = limitBytes;
+  }
+}
+
+export function isStateCapacityError(error: unknown): error is StateCapacityError {
+  return error instanceof StateCapacityError
+    || (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "STATE_CAPACITY_EXCEEDED");
+}
 
 export const pendingResumeSchema = z.object({
   agentId: z.string().min(1).max(256),
@@ -233,7 +260,7 @@ export interface TxCommitRequest<T = void> {
 
 export type TxCommitResult<T = void> =
   | { ok: true; tx: SwitchTransaction | null; value: T }
-  | { ok: false; reason: "conflict" | "unavailable" | "io" | "program-error"; error?: unknown };
+  | { ok: false; reason: "conflict" | "unavailable" | "io" | "capacity" | "program-error"; error?: unknown };
 
 export interface StateLoadNotice {
   kind: "corrupt-reset" | "unavailable-degraded";
@@ -260,7 +287,7 @@ export interface StateStoreOptions {
 }
 
 type LedgerRead =
-  | { kind: "ok"; state: PluginState }
+  | { kind: "ok"; state: PluginState; oversized?: boolean }
   | { kind: "missing" }
   | { kind: "corrupt"; reason: string }
   | { kind: "unavailable"; error: unknown };
@@ -364,7 +391,15 @@ export class StateStore {
     });
   }
 
-  async update<T>(mutator: (draft: PluginState) => { next: PluginState; result: T } | void): Promise<T | undefined> {
+  /**
+   * R114 F1: optional `maxBytes` only lowers the hard writer ceiling for one update (e.g. spool
+   * ingestion reserves critical-mutation headroom). The capacity check happens before any disk
+   * write and before `#state` is replaced; rejection leaves both untouched.
+   */
+  async update<T>(
+    mutator: (draft: PluginState) => { next: PluginState; result: T } | void,
+    options?: { maxBytes?: number; maxPendingResumes?: number },
+  ): Promise<T | undefined> {
     if (!this.#loadAttempted) await this.load();
     return this.#serialize(async () => {
       if (this.#disposed || !this.#loaded || !this.#available) {
@@ -374,8 +409,16 @@ export class StateStore {
       const outcome = mutator(cloned);
       const candidate = outcome ? outcome.next : cloned;
       const { state } = pruneState(pluginStateSchema.parse(candidate), this.#now());
+      if (options?.maxPendingResumes !== undefined && state.pendingResumes.length > Math.max(0, Math.floor(options.maxPendingResumes))) {
+        // Count budget is checked inside the serialized lane, before any write or memory replacement.
+        throw new StateCapacityError(
+          Buffer.byteLength(JSON.stringify(state), "utf8"),
+          MAX_BYTES,
+          `状态账本待补发条目容量超限（${state.pendingResumes.length}/${Math.floor(options.maxPendingResumes)} 条），未写入磁盘。`,
+        );
+      }
       if (JSON.stringify(state) !== JSON.stringify(this.#state)) {
-        await this.#writeAtomic(state);
+        await this.#writeAtomic(state, options?.maxBytes);
         this.#state = state;
       }
       return outcome ? outcome.result : undefined;
@@ -409,6 +452,7 @@ export class StateStore {
           this.#state = nextState;
         }
       } catch (error) {
+        if (isStateCapacityError(error)) return { ok: false, reason: "capacity", error };
         return { ok: false, reason: "io", error };
       }
       return { ok: true, tx: this.#state.transaction, value };
@@ -501,14 +545,26 @@ export class StateStore {
     const read = await this.#classifyLedger();
     if (this.#disposed) return this.#disposedReadError();
     if (read.kind === "ok") {
-      const { state, changed } = pruneState(read.state, this.#now());
+      let loaded = read.state;
+      let migrated = false;
+      if (read.oversized) {
+        try {
+          const recovered = await this.#recoverOversizedLedger(loaded);
+          loaded = recovered.state;
+          migrated = recovered.migrated;
+        } catch (error) {
+          this.#emitLog("历史超限状态账本迁移失败，保留原文件并重试: " + errorCode(error));
+          return { error };
+        }
+      }
+      const { state, changed } = pruneState(loaded, this.#now());
       this.#state = state;
       this.#loaded = true;
       this.#available = true;
       this.#loadNotice = null;
       this.#degraded = false;
       this.#pendingResetBackup = null;
-      if (changed) {
+      if (changed || migrated) {
         try { await this.#writeAtomic(state); } catch (error) { this.#emitLog("状态账本规范化回写失败（已按内存已读内容运行）: " + errorCode(error)); }
       }
       return "loaded";
@@ -526,7 +582,7 @@ export class StateStore {
       if (errorCode(error) === "ENOENT") return { kind: "missing" };
       return { kind: "unavailable", error };
     }
-    if (!info.isFile() || info.size > MAX_BYTES) return { kind: "corrupt", reason: "size-or-nonfile" };
+    if (!info.isFile() || info.size > LEGACY_RECOVERY_MAX_BYTES) return { kind: "corrupt", reason: "size-or-nonfile" };
     let text: string;
     try {
       text = await this.#readText(this.filePath);
@@ -541,7 +597,7 @@ export class StateStore {
       return { kind: "corrupt", reason: "json-parse" };
     }
     try {
-      return { kind: "ok", state: pluginStateSchema.parse(parsed) };
+      return { kind: "ok", state: pluginStateSchema.parse(parsed), ...(info.size > MAX_BYTES ? { oversized: true } : {}) };
     } catch {
       return { kind: "corrupt", reason: "schema-validation" };
     }
@@ -707,12 +763,66 @@ export class StateStore {
     return base;
   }
 
-  async #writeAtomic(data: PluginState): Promise<void> {
+  /**
+   * R114 F1 legacy recovery: v0.8.5 writers could persist a schema-valid JSON above MAX_BYTES.
+   * Spill the newest deliverable gate-blocked tail back into the controlled durable spool FIRST,
+   * then let the caller atomically rewrite state.json inside the limit. A crash between the two
+   * steps is idempotent (deterministic spool name + pendingResume dedup on replay). If nothing can
+   * be safely spilled the original state is returned untouched (never silently reset).
+   */
+  async #recoverOversizedLedger(state: PluginState): Promise<{ state: PluginState; migrated: boolean }> {
+    const originalBytes = Buffer.byteLength(JSON.stringify(state), "utf8");
+    // On-disk formatting/whitespace may be what pushed stat.size over the cap; a minified rewrite
+    // inside the invariant is then already the complete lossless recovery.
+    if (originalBytes <= MAX_BYTES) return { state, migrated: true };
+    const working: PluginState = { ...state, pendingResumes: [...state.pendingResumes] };
+    const spilled: PendingResume[] = [];
+    let bytes = originalBytes;
+    for (let i = working.pendingResumes.length - 1; i >= 0 && bytes > PENDING_LEDGER_BUDGET_BYTES; i -= 1) {
+      const entry = working.pendingResumes[i]!;
+      if (entry.origin !== "gate-blocked" || entry.dispatchState !== "pending" || entry.gateUndeliverable) continue;
+      if (!entry.text || !entry.turnId.startsWith("gate:")) continue;
+      const blockedId = entry.turnId.slice("gate:".length);
+      if (blockedId.length === 0 || blockedId.length > 128) continue;
+      const candidate = working.pendingResumes.slice();
+      candidate.splice(i, 1);
+      const nextBytes = Buffer.byteLength(JSON.stringify({ ...working, pendingResumes: candidate }), "utf8");
+      if (nextBytes >= bytes) continue;
+      working.pendingResumes = candidate;
+      bytes = nextBytes;
+      spilled.unshift(entry);
+    }
+    if (bytes > MAX_BYTES || spilled.length === 0) return { state, migrated: false };
+    const dataDir = dirname(this.filePath);
+    for (const entry of spilled) {
+      const blockedId = entry.turnId.slice("gate:".length);
+      const record: BlockedPromptSpoolRecord = {
+        version: 1,
+        blockedId,
+        agentId: entry.agentId,
+        sessionId: entry.nativeIds[0] ?? null,
+        method: "session/prompt",
+        at: entry.createdAt,
+        seq: entry.gateSeq ?? 0,
+        text: entry.text ?? "",
+      };
+      await writeBlockedPromptSpoolRecord(dataDir, record);
+    }
+    this.#emitLog(`检测到历史超限状态账本（${originalBytes} 字节），已将 ${spilled.length} 条待补发消息迁回持久 spool。`);
+    return { state: working, migrated: true };
+  }
+
+  async #writeAtomic(data: PluginState, maxBytes: number = MAX_BYTES): Promise<void> {
     const validated = pluginStateSchema.parse(data);
+    const serialized = JSON.stringify(validated);
+    const actualBytes = Buffer.byteLength(serialized, "utf8");
+    const requestedLimit = Number.isFinite(maxBytes) ? Math.floor(maxBytes) : MAX_BYTES;
+    const limitBytes = Math.max(0, Math.min(requestedLimit, MAX_BYTES));
+    if (actualBytes > limitBytes) throw new StateCapacityError(actualBytes, limitBytes);
     const tmp = `${this.filePath}.${randomUUID()}.tmp`;
     await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
     try {
-      await writeFile(tmp, JSON.stringify(validated), { mode: 0o600, flag: "wx", flush: true });
+      await writeFile(tmp, serialized, { mode: 0o600, flag: "wx", flush: true });
       await renameAtomic(tmp, this.filePath, { renameFn: this.#rename, sleepFn: this.#sleep, ...(this.#platform ? { platform: this.#platform } : {}) });
     } finally {
       await unlink(tmp).catch(() => undefined);

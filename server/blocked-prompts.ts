@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -99,6 +99,29 @@ export async function writeQuotaStopSpool(dataDir: string, record: QuotaStopSpoo
   await mkdir(dir, { recursive: true, mode: 0o700 });
   try {
     await writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
+    await renameAtomic(tmp, full);
+  } catch (error) {
+    await unlink(tmp).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * R114 F1: writes one gate-blocked record back into the same controlled durable spool.
+ * Used only when recovering a legacy state ledger that was persisted above the hard byte
+ * limit by older writers: the overflow tail is spilled here BEFORE state.json is rewritten
+ * smaller, using a deterministic per-(agentId,turnId) name so a crash at any point is idempotent.
+ */
+export async function writeBlockedPromptSpoolRecord(dataDir: string, input: BlockedPromptSpoolRecord): Promise<void> {
+  const record = blockedPromptSpoolRecordSchema.parse(input);
+  const dir = blockedPromptSpoolDir(dataDir);
+  const identity = createHash("sha256").update(record.agentId).update("\0").update(gateBlockedTurnId(record.blockedId)).digest("hex").slice(0, 16);
+  const file = `${String(record.at).padStart(13, "0")}-${String(record.seq).padStart(6, "0")}-recovered-${identity}.json`;
+  const full = join(dir, file);
+  const tmp = `${full}.${randomBytes(4).toString("hex")}.tmp`;
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  try {
+    await writeFile(tmp, JSON.stringify(record), { mode: 0o600, flush: true });
     await renameAtomic(tmp, full);
   } catch (error) {
     await unlink(tmp).catch(() => undefined);

@@ -4,7 +4,7 @@ import type { ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, join, parse, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { spawnProcess as sdkSpawnProcess, terminateProcess as sdkTerminateProcess } from "@getpaseo/plugin/server";
 import { awaitWithAbort } from "./await-with-abort.ts";
@@ -364,13 +364,85 @@ function parseCallbackCode(input: string, grant: BackendAuthorization): string {
   return text;
 }
 
-async function requireSafePath(path: string, directory: boolean) {
-  const info = await lstat(path);
-  const real = await realpath(path);
+type SafePathStat = { isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean; nlink: number; size: number };
+
+interface SafePathOps {
+  lstat(path: string): Promise<SafePathStat>;
+  realpath(path: string): Promise<string>;
+}
+
+const SAFE_PATH_OPS: SafePathOps = { lstat, realpath };
+
+function unsafeManagedToolsPath(): BackendError {
+  return new BackendError("CONFIGURATION", { detail: "unsafe managed-tools path" });
+}
+
+/** Strip Win32 extended-length/device namespaces so `\\?\C:\x` compares equal to `C:\x`. */
+function stripWin32Namespace(value: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(value)) return "\\\\" + value.slice(8);
+  if (value.startsWith("\\\\?\\") || value.startsWith("\\\\.\\")) return value.slice(4);
+  return value;
+}
+
+function win32PathSegments(value: string): string[] {
+  return stripWin32Namespace(value).replace(/\//g, "\\").replace(/\\+$/g, "").split("\\").filter((segment) => segment.length > 0);
+}
+
+/** True only for a syntactically valid DOS 8.3 short component (e.g. `ADMINI~1`, `PROGRA~1.EXE`). */
+function isWin32ShortAliasSegment(segment: string): boolean {
+  const match = /^([^~]{1,6})~(\d+)(?:\.[^.]{1,3})?$/.exec(segment);
+  if (!match) return false;
+  return match[1]!.length + 1 + match[2]!.length <= 8;
+}
+
+/**
+ * R114 F2: decide whether a realpath result is the canonical long-path spelling of the target.
+ * POSIX stays byte-exact. On Windows, every segment must be either case-insensitively equal or
+ * an 8.3 short alias on the target side mapped to its single long-name expansion. This is only
+ * consulted AFTER every component of the target was lstat-verified to be a real (non-reparse)
+ * directory/file, so an alias can never mask a symlink/junction redirect.
+ */
+export function isCanonicalWin32Spelling(target: string, resolved: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "win32") return target === resolved;
+  const targetSegments = win32PathSegments(target);
+  const resolvedSegments = win32PathSegments(resolved);
+  if (targetSegments.length !== resolvedSegments.length) return false;
+  for (let i = 0; i < targetSegments.length; i += 1) {
+    const expected = targetSegments[i]!;
+    const actual = resolvedSegments[i]!;
+    if (expected.toLowerCase() === actual.toLowerCase()) continue;
+    if (actual.length > 0 && isWin32ShortAliasSegment(expected)) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Walk root → target with lstat, rejecting any symlink/junction/reparse-point component. Node's
+ * lstat reports name-surrogate reparse points (symlinks, junctions, mounted-folder links) as
+ * symbolic links; checking each prefix closes the ancestor hole a final-component-only lstat has.
+ */
+async function lstatWin32PathWithoutReparse(norm: string, ops: SafePathOps): Promise<SafePathStat> {
+  const root = parse(norm).root;
+  if (!root) throw unsafeManagedToolsPath();
+  let current = root;
+  let info = await ops.lstat(current);
+  if (info.isSymbolicLink()) throw unsafeManagedToolsPath();
+  for (const segment of norm.slice(root.length).split("\\").filter((part) => part.length > 0)) {
+    current = current.endsWith("\\") ? current + segment : current + "\\" + segment;
+    info = await ops.lstat(current);
+    if (info.isSymbolicLink()) throw unsafeManagedToolsPath();
+  }
+  return info;
+}
+
+async function requireSafePath(path: string, directory: boolean, ops: SafePathOps = SAFE_PATH_OPS) {
   const norm = resolve(path);
-  const same = process.platform === "win32" ? real.toLowerCase() === norm.toLowerCase() : real === norm;
-  if (!same || (directory ? !info.isDirectory() : !info.isFile()) || (!directory && info.nlink !== 1)) {
-    throw new BackendError("CONFIGURATION", { detail: "unsafe managed-tools path" });
+  const info = process.platform === "win32" ? await lstatWin32PathWithoutReparse(norm, ops) : await ops.lstat(norm);
+  const real = await ops.realpath(norm);
+  if (!isCanonicalWin32Spelling(norm, real, process.platform)) throw unsafeManagedToolsPath();
+  if ((directory ? !info.isDirectory() : !info.isFile()) || (!directory && info.nlink !== 1)) {
+    throw unsafeManagedToolsPath();
   }
   return info;
 }
