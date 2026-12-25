@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { renameAtomic } from "./runtime-paths.ts";
@@ -64,4 +64,65 @@ export async function readLedgerTextPayload(dataDir: string, ref: string): Promi
   } catch {
     return null;
   }
+}
+
+/** R114-r3 Z1: crash-left tmp fragments older than this grace period are reclaimed. */
+export const LEDGER_PAYLOAD_STALE_TMP_AGE_MS = 60 * 60_000;
+
+export interface LedgerPayloadGcResult {
+  removedPayloads: number;
+  removedTmp: number;
+}
+
+/**
+ * R114-r3 Z1: best-effort garbage collection for the controlled external text store. Runs only
+ * after a ledger candidate has been durably committed, using the new ledger's complete active
+ * `textRef` set. A content-addressed payload is deleted only when NO remaining pendingResume
+ * references it (shared references are kept until the last one disappears). Expired random
+ * `.tmp` fragments from interrupted writes are removed after a grace period; fresh tmp files are
+ * left alone. Foreign names/non-regular entries are ignored; every failure is swallowed so GC can
+ * never fail or delay delivery/ledger correctness.
+ */
+export async function collectGarbageLedgerPayloads(
+  dataDir: string,
+  activeRefs: Iterable<string>,
+  options?: { now?: number; staleTmpAgeMs?: number },
+): Promise<LedgerPayloadGcResult> {
+  const result: LedgerPayloadGcResult = { removedPayloads: 0, removedTmp: 0 };
+  const dir = ledgerPayloadDir(dataDir);
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return result;
+  }
+  const active = new Set(activeRefs);
+  const now = options?.now ?? Date.now();
+  const staleTmpAgeMs = Math.max(0, options?.staleTmpAgeMs ?? LEDGER_PAYLOAD_STALE_TMP_AGE_MS);
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const name = entry.name;
+    const full = join(dir, name);
+    if (name.endsWith(".tmp")) {
+      try {
+        const info = await lstat(full);
+        if (now - info.mtimeMs >= staleTmpAgeMs) {
+          await unlink(full);
+          result.removedTmp += 1;
+        }
+      } catch {
+        // Already gone or transiently locked: harmless leftover, retry on a later commit.
+      }
+      continue;
+    }
+    const match = /^([a-f0-9]{64})\.json$/.exec(name);
+    if (!match || active.has(match[1]!)) continue;
+    try {
+      await unlink(full);
+      result.removedPayloads += 1;
+    } catch {
+      // Best-effort only: a failed delete must never break the ledger commit or delivery.
+    }
+  }
+  return result;
 }

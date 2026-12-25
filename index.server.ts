@@ -1003,6 +1003,9 @@ export default function contribute(server: PluginServerContext) {
   // 229-3：唯一发布者。只读已提交账本 + 明确显示输入；闸门仅在完整命令变化时应用，writer.update 永远执行。
   const publisher = new SwitchPublisher({
     readCommitted: () => stateStore.isAvailable ? stateStore.current.transaction : null,
+    // R114-r3 R3-R1: quarantine is unknown switch state, not "no transaction"; force closed gate
+    // and never let republish overwrite an active on-disk switch-guard with idle.
+    ledgerQuarantined: () => stateStore.isQuarantined,
     applyGate: (gate) => { broker.setGate(gate.blocked, { allowAgentIds: gate.allowAgentIds }); },
     writer: switchGuard,
     readDisplay: () => ({
@@ -1051,8 +1054,13 @@ export default function contribute(server: PluginServerContext) {
     }));
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
       if (disposed || !launchManaged() || !isAntigravityProvider(agent.provider) || !turnId) return;
-      await engine.settleTurnOutcome(agent.id, turnId, outcome.kind);
-      resetSoftSwitchCooldown();
+      // R114-r3 Z2: routine turn settlement needs a readable ledger. While capacity-quarantined
+      // (or otherwise unavailable) skip it silently; failed quota turns below still fall through
+      // to the durable quota-stop spool, so no operational safety event is dropped.
+      if (stateStore.isAvailable && !stateStore.isQuarantined) {
+        await engine.settleTurnOutcome(agent.id, turnId, outcome.kind);
+        resetSoftSwitchCooldown();
+      }
       if (outcome.kind === "failed" && !isExplicitQuotaFailure(outcome.error) && isQuotaSuspectFailure(outcome.error)) {
         console.warn("[antigravity-accounts] quota-suspect turn failure unmatched " + JSON.stringify({
           code: outcome.error.code?.slice(0, 64),
@@ -1877,6 +1885,7 @@ export default function contribute(server: PluginServerContext) {
       ]);
     }
     const state = stateStore.current;
+    const ledgerQuarantined = stateStore.isQuarantined;
     const tx = state.transaction;
     const bridges = broker.snapshot();
     const bridgeByAgent = new Map(bridges.filter((b) => b.agentId).map((b) => [b.agentId!, b]));
@@ -1887,7 +1896,8 @@ export default function contribute(server: PluginServerContext) {
     const externalLogin = runtimeManaged && !engine.inFlight && tx?.phase !== "recovery" &&
       Boolean(activeEmail) && bridges.some((b) => b.ready && b.email && !sameEmail(b.email, activeEmail));
 
-    const phase = hostProblem ? "unavailable"
+    const phase = ledgerQuarantined ? "unavailable"
+      : hostProblem ? "unavailable"
       : authorization ? "authorizing"
       : externalLogin ? "external-login"
       : hideTxReceipt ? "idle"
@@ -1898,7 +1908,8 @@ export default function contribute(server: PluginServerContext) {
       ? "本机账号服务上游不可达：全部账号连续多轮读取临时失败，已降频为每轮单账号探测；任一账号读取成功即自动恢复，账号可用性结论不受影响。"
       : "";
 
-    const message = hostProblem ||
+    const message = (ledgerQuarantined ? stateStore.loadNotice?.message ?? "状态账本处于容量隔离态，原文件已保留；请人工修复账本后重试。" : "") ||
+      hostProblem ||
       (authorization ? "等待在 Google 完成授权。" : "") ||
       (externalLogin ? "检测到桌面登录已变化，可重新选择目标账号以同步会话。" : "") ||
       (!hideTxReceipt ? tx?.detail : "") ||
@@ -1980,8 +1991,8 @@ export default function contribute(server: PluginServerContext) {
       accounts: quotaStore.toUiAccounts(),
       runtimeManaged,
       activeQuotaGroups,
-      ready: runtimeManaged && !hostProblem && !broker.isBlocked(),
-      switchAllowed: runtimeManaged && !hostProblem && !authorization && !engine.inFlight,
+      ready: runtimeManaged && !hostProblem && !broker.isBlocked() && !ledgerQuarantined,
+      switchAllowed: runtimeManaged && !hostProblem && !authorization && !engine.inFlight && !ledgerQuarantined,
       cancelAllowed: engine.canCancel,
       skipRecoveryAllowed: Boolean(tx?.phase === "recovery" && !engine.inFlight && sameEmail(activeEmail, tx.targetEmail) && !tx.excludedAccountIds?.includes(tx.accountId)),
       operationId: authorization?.id ?? tx?.id ?? null,

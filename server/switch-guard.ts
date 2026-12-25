@@ -80,6 +80,12 @@ export interface GateViewInput {
   tx: CommittedTxView | null;
   /** 仅 recovery 白名单判定；缺省 "unknown"（严格无白名单）。 */
   startupCredential?: StartupCredential;
+  /**
+   * R114-r3 R3-R1: the ledger is capacity-quarantined, so the real switch state is unknown.
+   * This is an explicit third state, never equivalent to "no transaction": force a closed gate
+   * with no allow-list until an operator repairs the ledger and it reloads successfully.
+   */
+  ledgerQuarantined?: boolean;
 }
 
 export interface ProjectionView extends GateViewInput {
@@ -141,6 +147,7 @@ function isRecoveryTrusted(tx: CommittedTxView, startupCredential: StartupCreden
 
 /** 闸门纯函数：只有已提交事务相位（及 recovery 的已提交 verified 证据/凭据信任/排除标记）决定 blocked 与白名单。 */
 export function gateOf(view: GateViewInput): GateCommand {
+  if (view.ledgerQuarantined === true) return { blocked: true, allowAgentIds: [] };
   const tx = view.tx;
   if (!tx) return { blocked: false, allowAgentIds: [] };
   switch (tx.phase) {
@@ -213,6 +220,20 @@ export function deriveSwitchGuardState(input: SwitchGuardStateInput): SwitchGuar
 
 /** 守卫纯投影：active 只由已提交活动事务 / 已提交闸门关闭 / 续跑轮决定；ready/canceled 无续跑轮一律 inactive idle。 */
 export function projectGuard(view: ProjectionView): SwitchGuardState {
+  if (view.ledgerQuarantined === true) {
+    // Conservative fail-closed projection for diagnostics/return value. SwitchPublisher skips
+    // writer.update in this state so an existing on-disk active guard from another generation is
+    // never overwritten with idle; if ever materialized, this still keeps downstream avoidance on.
+    return {
+      active: true,
+      phase: "recovery",
+      gateBlocked: true,
+      allowedAgentIds: [],
+      pendingResumeAgentIds: [],
+      txId: null,
+      quotaWaiting: false,
+    };
+  }
   const tx = view.tx;
   const gate = gateOf({ tx, startupCredential: view.startupCredential });
   return composeGuardState({

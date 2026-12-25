@@ -392,6 +392,14 @@ export class SwitchEngine {
     // write-failure window may have outlived the previous instance).
     await this.ingestQuotaStopSpool().catch(() => undefined);
     if (this.#disposed) return;
+    if (this.#deps.state.isQuarantined) {
+      // R114-r3 R3-R1: capacity quarantine is an explicit third state (real switch state unknown),
+      // never "no transaction". The publisher reads StateStore.isQuarantined directly and forces
+      // gate blocked + preserves any existing active guard; we only report unknown trust here.
+      this.#reportCredentialTrust("unknown");
+      this.#deps.onChanged?.();
+      return;
+    }
     if (!this.#deps.state.isAvailable) {
       // U3：暂不可读累计 30s 后降级开闸（无已提交事务）；只发布空账本 idle/开闸，后台由 StateStore 重读。
       this.#reportCredentialTrust("unknown");
@@ -1699,7 +1707,7 @@ export class SwitchEngine {
    */
   async ingestQuotaStopSpool(): Promise<void> {
     const spool = this.#deps.quotaStopSpool;
-    if (!spool || this.#disposed) return;
+    if (!spool || this.#disposed || this.#deps.state.isQuarantined) return;
     let entries: readonly QuotaStopSpoolEntry[];
     try {
       entries = await spool.read();
@@ -1729,7 +1737,7 @@ export class SwitchEngine {
    */
   async ingestBlockedPrompts(): Promise<void> {
     const spool = this.#deps.blockedPromptSpool;
-    if (!spool || this.#disposed) return;
+    if (!spool || this.#disposed || this.#deps.state.isQuarantined) return;
     let entries: readonly BlockedPromptSpoolEntry[];
     try {
       entries = await spool.read();
@@ -1929,6 +1937,7 @@ export class SwitchEngine {
     // for settlement, and every dispatch path (tick, post-settlement trigger, manual RPC) sees
     // the same unified ledger.
     const run = (async () => {
+      if (this.#disposed || this.#deps.state.isQuarantined) return;
       await this.ingestBlockedPrompts().catch(() => undefined);
       if (this.#disposed || this.#job) return;
       const tx = this.transaction;
@@ -2666,6 +2675,11 @@ export class SwitchEngine {
   }
 
   async settleTurnOutcome(agentId: string, turnId: string, kind: "completed" | "failed" | "canceled"): Promise<void> {
+    // R114-r3 Z2: turn.after is a routine per-turn hook; while the ledger is quarantined or
+    // unavailable there is no readable pendingResumes entry to settle. Early-return silently
+    // instead of rejecting every finished turn with STATE_LEDGER_QUARANTINED (explicit user RPCs
+    // still surface the quarantine error unchanged).
+    if (!this.#deps.state.isAvailable || this.#deps.state.isQuarantined) return;
     await this.#deps.state.update((draft) => {
       const idx = draft.pendingResumes.findIndex((r) => r.agentId === agentId && r.turnId === turnId && r.origin === "switch");
       if (idx === -1) return;

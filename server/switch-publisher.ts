@@ -28,6 +28,11 @@ export interface SwitchPublisherDisplay {
 
 export interface SwitchPublisherOptions {
   readCommitted: () => CommittedTxView | null;
+  /**
+   * R114-r3 R3-R1: true when StateStore is in non-destructive capacity quarantine and the real
+   * committed transaction is unknown. Distinct from readCommitted()===null ("definitely no tx").
+   */
+  ledgerQuarantined?: () => boolean;
   applyGate: (gate: GateCommand) => void;
   writer: SwitchPublisherWriter;
   readDisplay: () => SwitchPublisherDisplay;
@@ -75,6 +80,7 @@ function cloneGate(gate: GateCommand): GateCommand {
 
 export class SwitchPublisher {
   readonly #readCommitted: () => CommittedTxView | null;
+  readonly #ledgerQuarantined?: () => boolean;
   readonly #applyGate: (gate: GateCommand) => void;
   readonly #writer: SwitchPublisherWriter;
   readonly #readDisplay: () => SwitchPublisherDisplay;
@@ -86,6 +92,7 @@ export class SwitchPublisher {
 
   constructor(options: SwitchPublisherOptions) {
     this.#readCommitted = options.readCommitted;
+    this.#ledgerQuarantined = options.ledgerQuarantined;
     this.#applyGate = options.applyGate;
     this.#writer = options.writer;
     this.#readDisplay = options.readDisplay;
@@ -113,6 +120,7 @@ export class SwitchPublisher {
   }
 
   republish(): Publication {
+    if (this.#ledgerQuarantined?.() === true) return this.#republishQuarantined();
     const tx = this.#readCommitted();
     const display = this.#readDisplay();
     const startupCredential = this.#startupCredential;
@@ -152,13 +160,42 @@ export class SwitchPublisher {
     }
     const reported = gateFailure ?? hookFailure;
     if (reported !== null) {
-      if (this.#onError) {
-        try { this.#onError(reported.error); } catch { /* reporting must never break publish */ }
-      } else {
-        const raw = reported.error instanceof Error ? reported.error.message : String(reported.error);
-        console.warn("[antigravity-accounts] switch gate apply failed (non-fatal, guard still updated): " + sanitizeLogText(raw, { maxLength: 200, truncationMarker: "" }));
-      }
+      this.#report(reported.error);
     }
     return { gate: cloneGate(gate), guard };
+  }
+
+  /**
+   * R114-r3 R3-R1: while capacity-quarantined the ledger's real switch state is unknown. Force
+   * the gate closed with an empty allow-list, but never publish idle/gateBlocked:false and never
+   * call writer.update: the pre-existing on-disk guard (possibly another generation's active
+   * draining/recovery record) must stay intact so downstream goal engines keep deferring. Once
+   * the ledger is repaired and retryLoadNow recovers, the normal path above recomputes both gate
+   * and guard from the real committed transaction.
+   */
+  #republishQuarantined(): Publication {
+    const guard = projectGuard({ tx: null, ledgerQuarantined: true });
+    const gate = gateOf({ tx: null, ledgerQuarantined: true, startupCredential: this.#startupCredential });
+    let gateFailure: { error: unknown } | null = null;
+    if (this.#lastAppliedGate === null || !sameGate(this.#lastAppliedGate, gate)) {
+      const command = cloneGate(gate);
+      try {
+        this.#applyGate(command);
+        this.#lastAppliedGate = cloneGate(command);
+      } catch (error) {
+        gateFailure = { error };
+      }
+    }
+    if (gateFailure !== null) this.#report(gateFailure.error);
+    return { gate: cloneGate(gate), guard };
+  }
+
+  #report(error: unknown): void {
+    if (this.#onError) {
+      try { this.#onError(error); } catch { /* reporting must never break publish */ }
+    } else {
+      const raw = error instanceof Error ? error.message : String(error);
+      console.warn("[antigravity-accounts] switch gate apply failed (non-fatal, guard still updated): " + sanitizeLogText(raw, { maxLength: 200, truncationMarker: "" }));
+    }
   }
 }

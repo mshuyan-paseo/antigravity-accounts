@@ -6,7 +6,7 @@ import { z } from "zod";
 import { renameAtomic } from "./runtime-paths.ts";
 import { sanitizeLogText } from "./error-log.ts";
 import { gateBlockedTurnId, writeBlockedPromptSpoolRecord, type BlockedPromptSpoolRecord } from "./blocked-prompts.ts";
-import { LEDGER_TEXT_REF_RE, ledgerTextRef, writeLedgerTextPayload } from "./ledger-payloads.ts";
+import { LEDGER_TEXT_REF_RE, collectGarbageLedgerPayloads, ledgerTextRef, writeLedgerTextPayload } from "./ledger-payloads.ts";
 
 export const QUOTA_NOTICE_TTL_MS = 30 * 60_000;
 const MAX_NOTICES = 64;
@@ -973,5 +973,12 @@ export class StateStore {
     } finally {
       await unlink(tmp).catch(() => undefined);
     }
+    // R114-r3 Z1: the new ledger is now durably on disk — best-effort reclaim unreferenced
+    // external payloads and expired tmp fragments against its complete active textRef set.
+    // collectGarbageLedgerPayloads never throws and a deletion failure never affects the commit.
+    const activeRefs = validated.pendingResumes
+      .map((resume) => resume.textRef)
+      .filter((ref): ref is string => typeof ref === "string");
+    await collectGarbageLedgerPayloads(dirname(this.filePath), activeRefs).catch(() => undefined);
   }
 }
