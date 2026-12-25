@@ -2,6 +2,11 @@
 
 ### Unreleased
 
+#### R98 终审共享私有文本脱敏母版同步与嵌入 runtime 重建（派单 240-H-r4 / R114，随 v0.8.6 发布）
+
+- **权威母版与向量**：R114 经 240-F2 终核放行并入 `dev` 后，经母仓 `node scripts/sync-gates.mjs --apply --repos antigravity-accounts` 仅同步本仓，`shared/private-text-redaction.ts` 对齐经 240-H2 独立终审与 R90 原子晋升的 R98 终审权威母版 **`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`**（`28e5cc78…`，190,312 B）；`tests/fixtures/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）。`sync-gates --check --repos antigravity-accounts` PASS：1 repo aligned。
+- **runtime 资产重建**：在 `antigravity-accounts` 执行 `node scripts/embed-runtime.mjs`（等同 `npm run generate:runtime`）重新生成 `runtime/private-text-redaction.mjs`（SHA-256 `a49468cfc50942b764c2e245ea57cf357b6d2b5699724d5329f2df7963f177a7`，190,414 B）与 `server/runtime-assets.generated.ts`（SHA-256 `feb792ef107bef71f3947e6f5d2b01ff27bd02fc6d38d80230d82d8c73d7b66b`，321,395 B）；`node scripts/embed-runtime.mjs --check` 退出 0，嵌入运行时与权威母版确定性同源。母版仅收紧私有文本脱敏契约，隐私默认零放宽；版本由零绕过 release 流程推进至 `v0.8.6`，R114 全部功能与回归保持不变。
+
 #### 派单 240-F2 r3｜R114 终审 1 修复引入阻断 + 2 建议闪电清零（追加提交于 `1affd6df` 之上，版本保持 `0.8.5`）
 
 - **R3-R1 隔离态 fail-closed，禁止开闸与 idle 覆盖旧 active 守卫（REQ-33）**：`server/switch-guard.ts` 的 `GateViewInput`/`ProjectionView` 新增显式 `ledgerQuarantined?: boolean` 第三态；`gateOf` 对隔离强制返回 `{blocked:true, allowAgentIds:[]}`，`projectGuard` 返回 `active:true, phase:"recovery", gateBlocked:true, allowedAgentIds:[]` 的保守阻塞投影（仅诊断/返回值，绝不等于无事务 idle）。`server/switch-publisher.ts` 新增 `ledgerQuarantined?: () => boolean` 选项：隔离时走专用 `#republishQuarantined()`，不读取普通 `readCommitted/readDisplay`，强制对真实 `RuntimeBroker.setGate(true,{allowAgentIds:[]})` 闭闸（从显式打开态也会被关回），并跳过 `recordSuccessfulSwitch` 与 `writer.update`，保留磁盘原有 `switch-guard.json`（含旧 epoch、active、draining、txId、lastSwitch）逐字节不变；不再存在隔离期间写 `active:false,phase:"idle",gateBlocked:false` 的路径。`SwitchEngine.initialize()` 对 `isQuarantined` 显式分支仅报告 unknown 凭据信任并触发 `onChanged`（与暂不可读 `unavailable-degraded` U3 策略分离，不伪造成无事务）；`index.server.ts` 的发布者接线读取 `stateStore.isQuarantined`。人工修复账本后 `retryLoadNow` 恢复可用，Publisher 回到正常路径按真实已提交事务重算 gate/guard。
