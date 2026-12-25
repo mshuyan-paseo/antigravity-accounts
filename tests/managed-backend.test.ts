@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { isLoopbackPortAvailable, pickLoopbackPort } from "../server/bootstrap-tools.ts";
-import { BackendError, backendAccountUnavailability, ManagedBackend, managedToolsPaths } from "../server/managed-backend.ts";
+import { BackendError, backendAccountUnavailability, isCanonicalWin32Spelling, ManagedBackend, managedToolsPaths } from "../server/managed-backend.ts";
 
 async function seedManagedDeployment(
   pluginDataDir: string,
@@ -637,7 +637,7 @@ test("a crashed managed-server child is respawned on the next request (P2-F blin
   }
 });
 
-test("R114 F2: Windows 8.3 short-path data dir passes safe path validation and ManagedBackend starts", async () => {
+test("R114 F2: deployed data dir passes safe path validation and ManagedBackend starts (real 8.3 alias when the volume provides one, otherwise normal long path)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ag-r114-short-"));
   let backend: ManagedBackend | null = null;
   let fake: ReturnType<typeof createFakeSpawn> | null = null;
@@ -645,11 +645,12 @@ test("R114 F2: Windows 8.3 short-path data dir passes safe path validation and M
     if (process.platform === "win32") {
       const normalized = resolve(dir);
       const canonical = await realpath(dir);
-      assert.notEqual(
-        normalized.toLowerCase(),
-        canonical.toLowerCase(),
-        "the default Windows TEMP fixture must exercise an 8.3 short-name alias",
-      );
+      // W1 portability: never require a volume to generate 8.3 aliases. When the inherited TEMP
+      // really is short (as on the main test PC), this same end-to-end start exercises the alias;
+      // on volumes with 8.3 generation disabled it stays a valid ordinary-long-path start test.
+      if (normalized.toLowerCase() !== canonical.toLowerCase()) {
+        assert.match(normalized.toLowerCase(), /~\d/, "a differing realpath here must be a DOS 8.3 short alias");
+      }
     }
     const preferredPort = await pickLoopbackPort();
     const { adminPassword } = await seedManagedDeployment(dir, preferredPort);
@@ -669,6 +670,21 @@ test("R114 F2: Windows 8.3 short-path data dir passes safe path validation and M
     if (fake) await fake.cleanup();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("R114-r2 F2 W1: canonical spelling predicate covers DOS 8.3 aliases deterministically without relying on host TEMP", () => {
+  const win = "win32" as const;
+  assert.equal(isCanonicalWin32Spelling("C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\ag", "C:\\Users\\Administrator\\AppData\\Local\\Temp\\ag", win), true);
+  assert.equal(isCanonicalWin32Spelling("c:\\users\\administrator\\temp\\AG", "C:\\Users\\ADMINISTRATOR\\Temp\\ag", win), true);
+  assert.equal(isCanonicalWin32Spelling("C:\\PROGRA~1\\Common Files\\TOOL~1.EXE", "C:\\Program Files\\Common Files\\Tool Name.exe", win), true);
+  assert.equal(isCanonicalWin32Spelling("\\\\?\\C:\\Users\\ADMINI~1\\ag", "C:\\Users\\Administrator\\ag", win), true);
+  assert.equal(isCanonicalWin32Spelling("\\\\.\\C:\\Users\\Administrator\\ag", "C:\\Users\\Administrator\\ag", win), true);
+  assert.equal(isCanonicalWin32Spelling("\\\\?\\UNC\\server\\share\\PROGRA~1\\ag", "\\\\server\\share\\Program Files\\ag", win), true);
+  assert.equal(isCanonicalWin32Spelling("C:\\Users\\ADMINI~1\\Evil", "C:\\Users\\Administrator\\Other", win), false);
+  assert.equal(isCanonicalWin32Spelling("C:\\data\\alpha", "D:\\data\\alpha", win), false);
+  assert.equal(isCanonicalWin32Spelling("C:\\data\\alpha", "C:\\data\\beta", win), false);
+  assert.equal(isCanonicalWin32Spelling("/tmp/alpha", "/tmp/ALPHA", "linux"), false);
+  assert.equal(isCanonicalWin32Spelling("/tmp/alpha", "/tmp/alpha", "linux"), true);
 });
 
 test("R114 F2 security: symlinked/junction ancestors and reparse managed-tools dirs are still rejected", async () => {

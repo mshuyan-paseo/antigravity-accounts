@@ -6,6 +6,7 @@ import { z } from "zod";
 import { renameAtomic } from "./runtime-paths.ts";
 import { sanitizeLogText } from "./error-log.ts";
 import { gateBlockedTurnId, writeBlockedPromptSpoolRecord, type BlockedPromptSpoolRecord } from "./blocked-prompts.ts";
+import { LEDGER_TEXT_REF_RE, ledgerTextRef, writeLedgerTextPayload } from "./ledger-payloads.ts";
 
 export const QUOTA_NOTICE_TTL_MS = 30 * 60_000;
 const MAX_NOTICES = 64;
@@ -18,7 +19,7 @@ export const LEDGER_HEADROOM_BYTES = 256 * 1024;
 export const PENDING_LEDGER_BUDGET_BYTES = MAX_BYTES - LEDGER_HEADROOM_BYTES;
 /** R114 F1: ingestion also caps queued resumes by count so a flood of tiny messages cannot starve the ledger. */
 export const PENDING_LEDGER_BUDGET_ENTRIES = 2048;
-/** Legacy ledgers persisted above MAX_BYTES by v0.8.5 are still read and losslessly migrated up to this cap. */
+/** Legacy ledgers persisted above MAX_BYTES by v0.8.5 are read/normalized up to this safety cap; above it they are quarantined, never reset. */
 const LEGACY_RECOVERY_MAX_BYTES = 64 * 1024 * 1024;
 /** v0.7.3: upper bound of a gate-rejected message text kept in state.json (oversized -> needs-user-check). */
 export const GATE_BLOCKED_TEXT_MAX = 262_144;
@@ -41,6 +42,24 @@ export function isStateCapacityError(error: unknown): error is StateCapacityErro
     || (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "STATE_CAPACITY_EXCEEDED");
 }
 
+/** R114-r2 F1: explicit non-destructive quarantine for a valid-looking legacy file that cannot be normalized inside MAX_BYTES (or is above the safe parse cap). */
+export class StateLedgerQuarantinedError extends Error {
+  readonly code = "STATE_LEDGER_QUARANTINED";
+  readonly originalBytes?: number;
+  readonly limitBytes?: number;
+  constructor(message: string, options?: { originalBytes?: number; limitBytes?: number }) {
+    super(message);
+    this.name = "StateLedgerQuarantinedError";
+    this.originalBytes = options?.originalBytes;
+    this.limitBytes = options?.limitBytes;
+  }
+}
+
+export function isStateLedgerQuarantinedError(error: unknown): error is StateLedgerQuarantinedError {
+  return error instanceof StateLedgerQuarantinedError
+    || (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "STATE_LEDGER_QUARANTINED");
+}
+
 export const pendingResumeSchema = z.object({
   agentId: z.string().min(1).max(256),
   turnId: z.string().min(1).max(256),
@@ -60,6 +79,12 @@ export const pendingResumeSchema = z.object({
   lastError: z.string().max(300).optional(),
   /** v0.7.3 gate-blocked: the original rejected message text, redelivered verbatim after settlement. */
   text: z.string().max(GATE_BLOCKED_TEXT_MAX).optional(),
+  /**
+   * R114-r2: bounded SHA-256 reference to an immutable `ledger-payloads/<ref>.json` holding the
+   * verbatim text of an oversized historical entry. Only one of text/textRef is needed; entry
+   * semantics stay in the ledger while the large prose lives in the controlled external store.
+   */
+  textRef: z.string().regex(LEDGER_TEXT_REF_RE).optional(),
   /** v0.7.3 gate-blocked: per-bridge rejection counter — ordering tiebreak within the same millisecond. */
   gateSeq: z.number().int().nonnegative().optional(),
   /**
@@ -260,12 +285,16 @@ export interface TxCommitRequest<T = void> {
 
 export type TxCommitResult<T = void> =
   | { ok: true; tx: SwitchTransaction | null; value: T }
-  | { ok: false; reason: "conflict" | "unavailable" | "io" | "capacity" | "program-error"; error?: unknown };
+  | { ok: false; reason: "conflict" | "unavailable" | "quarantined" | "io" | "capacity" | "program-error"; error?: unknown };
 
 export interface StateLoadNotice {
-  kind: "corrupt-reset" | "unavailable-degraded";
+  kind: "corrupt-reset" | "unavailable-degraded" | "capacity-quarantine";
   message: string;
   backupPath?: string;
+  /** R114-r2 capacity-quarantine diagnostics (never include ledger prose). */
+  originalBytes?: number;
+  limitBytes?: number;
+  remainingBytes?: number;
 }
 
 export interface StateStoreOptions {
@@ -290,6 +319,7 @@ type LedgerRead =
   | { kind: "ok"; state: PluginState; oversized?: boolean }
   | { kind: "missing" }
   | { kind: "corrupt"; reason: string }
+  | { kind: "quarantined"; reason: "irreducible" | "over-parse-limit"; originalBytes: number; remainingBytes?: number }
   | { kind: "unavailable"; error: unknown };
 
 const DEFAULT_MAX_UNAVAILABLE_WAIT_MS = 30_000;
@@ -329,6 +359,7 @@ export class StateStore {
   #loadAttempted = false;
   #disposed = false;
   #degraded = false;
+  #quarantined = false;
   #loadNotice: StateLoadNotice | null = null;
   #recoveryHandler: ((state: PluginState) => void) | null = null;
   #reloadTimer: unknown = null;
@@ -366,6 +397,11 @@ export class StateStore {
     return this.#loadNotice;
   }
 
+  /** R114-r2: true while the on-disk legacy ledger is intentionally left untouched in non-destructive capacity quarantine. */
+  get isQuarantined(): boolean {
+    return this.#quarantined;
+  }
+
   /** 账本在降级开闸期间后台重读成功时回调（参数为刚加载并提交后的内存状态）。 */
   setRecoveryHandler(handler: (state: PluginState) => void): void {
     this.#recoveryHandler = handler;
@@ -384,7 +420,7 @@ export class StateStore {
     return this.#serialize(async () => {
       if (this.#disposed) return this.#state;
       if (this.#loaded && this.#available) return this.#state;
-      if (this.#degraded) return this.#state;
+      if (this.#degraded || this.#quarantined) return this.#state;
       this.#loadAttempted = true;
       await this.#loadWithRetryInLane();
       return this.#state;
@@ -403,6 +439,12 @@ export class StateStore {
     if (!this.#loadAttempted) await this.load();
     return this.#serialize(async () => {
       if (this.#disposed || !this.#loaded || !this.#available) {
+        if (this.#loadNotice?.kind === "capacity-quarantine") {
+          throw new StateLedgerQuarantinedError(this.#loadNotice.message, {
+            originalBytes: this.#loadNotice.originalBytes,
+            limitBytes: this.#loadNotice.limitBytes,
+          });
+        }
         throw Object.assign(new Error("状态账本暂时无法读取，请稍后重试。"), { code: "STATE_UNAVAILABLE" });
       }
       const cloned = structuredClone(this.#state);
@@ -432,7 +474,19 @@ export class StateStore {
   async commitTransaction<T>(req: TxCommitRequest<T>): Promise<TxCommitResult<T>> {
     if (!this.#loadAttempted) await this.load();
     return this.#serialize(async (): Promise<TxCommitResult<T>> => {
-      if (this.#disposed || !this.#loaded || !this.#available) return { ok: false, reason: "unavailable" };
+      if (this.#disposed || !this.#loaded || !this.#available) {
+        if (this.#loadNotice?.kind === "capacity-quarantine") {
+          return {
+            ok: false,
+            reason: "quarantined",
+            error: new StateLedgerQuarantinedError(this.#loadNotice.message, {
+              originalBytes: this.#loadNotice.originalBytes,
+              limitBytes: this.#loadNotice.limitBytes,
+            }),
+          };
+        }
+        return { ok: false, reason: "unavailable" };
+      }
       const cloned = structuredClone(this.#state);
       const current = cloned.transaction ?? null;
       if (req.id !== null && current?.id !== req.id) return { ok: false, reason: "conflict" };
@@ -498,7 +552,7 @@ export class StateStore {
     let attempts = 0;
     for (;;) {
       const result = await this.#tryLoadVariant();
-      if (result === "loaded") {
+      if (result === "loaded" || result === "quarantined") {
         this.#clearReloadTimer();
         this.#degraded = false;
         return;
@@ -523,24 +577,26 @@ export class StateStore {
 
   async #attemptReloadInLane(): Promise<void> {
     const wasDegraded = this.#degraded;
+    const wasQuarantined = this.#quarantined;
     const result = await this.#tryLoadVariant();
     if (this.#disposed) return;
     if (result === "loaded") {
       this.#clearReloadTimer();
       this.#reloadFailures = 0;
-      const recovered = wasDegraded || this.#degraded;
+      const recovered = wasDegraded || this.#degraded || wasQuarantined;
       this.#degraded = false;
       if (recovered) {
-        if (this.#loadNotice?.kind === "unavailable-degraded") this.#loadNotice = null;
+        if (this.#loadNotice?.kind === "unavailable-degraded" || this.#loadNotice?.kind === "capacity-quarantine") this.#loadNotice = null;
         try { this.#recoveryHandler?.(this.#state); } catch { /* handler must not break store */ }
       }
       return;
     }
+    if (result === "quarantined") return;
     if (this.#disposed) return;
     this.#scheduleBackgroundReload();
   }
 
-  async #tryLoadVariant(): Promise<"loaded" | { error: unknown }> {
+  async #tryLoadVariant(): Promise<"loaded" | "quarantined" | { error: unknown }> {
     if (this.#disposed) return this.#disposedReadError();
     const read = await this.#classifyLedger();
     if (this.#disposed) return this.#disposedReadError();
@@ -550,6 +606,9 @@ export class StateStore {
       if (read.oversized) {
         try {
           const recovered = await this.#recoverOversizedLedger(loaded);
+          if (!recovered.ok) {
+            return this.#enterQuarantine("irreducible", recovered.originalBytes, recovered.remainingBytes);
+          }
           loaded = recovered.state;
           migrated = recovered.migrated;
         } catch (error) {
@@ -563,6 +622,7 @@ export class StateStore {
       this.#available = true;
       this.#loadNotice = null;
       this.#degraded = false;
+      this.#quarantined = false;
       this.#pendingResetBackup = null;
       if (changed || migrated) {
         try { await this.#writeAtomic(state); } catch (error) { this.#emitLog("状态账本规范化回写失败（已按内存已读内容运行）: " + errorCode(error)); }
@@ -571,6 +631,7 @@ export class StateStore {
     }
     if (read.kind === "missing") return await this.#handleMissing();
     if (read.kind === "corrupt") return await this.#handleCorrupt(read.reason);
+    if (read.kind === "quarantined") return this.#enterQuarantine(read.reason, read.originalBytes, read.remainingBytes);
     return { error: read.error };
   }
 
@@ -582,7 +643,12 @@ export class StateStore {
       if (errorCode(error) === "ENOENT") return { kind: "missing" };
       return { kind: "unavailable", error };
     }
-    if (!info.isFile() || info.size > LEGACY_RECOVERY_MAX_BYTES) return { kind: "corrupt", reason: "size-or-nonfile" };
+    if (!info.isFile()) return { kind: "corrupt", reason: "size-or-nonfile" };
+    if (info.size > LEGACY_RECOVERY_MAX_BYTES) {
+      // R114-r2: an old writer could persist a valid ledger beyond the safe parse budget. Never
+      // rename/reset it as corrupt; keep the file untouched and surface a non-destructive quarantine.
+      return { kind: "quarantined", reason: "over-parse-limit", originalBytes: info.size };
+    }
     let text: string;
     try {
       text = await this.#readText(this.filePath);
@@ -620,6 +686,7 @@ export class StateStore {
       this.#loaded = true;
       this.#available = true;
       this.#degraded = false;
+      this.#quarantined = false;
       this.#loadNotice = {
         kind: "corrupt-reset",
         message: `状态账本损坏，已备份为 ${basename(backupPath)} 并重置为无事务账本。`,
@@ -635,6 +702,7 @@ export class StateStore {
     this.#loaded = true;
     this.#available = true;
     this.#degraded = false;
+    this.#quarantined = false;
     this.#loadNotice = null;
     try {
       await this.#writeAtomic(state);
@@ -675,6 +743,7 @@ export class StateStore {
     this.#loaded = true;
     this.#available = true;
     this.#degraded = false;
+    this.#quarantined = false;
     this.#loadNotice = {
       kind: "corrupt-reset",
       message: `状态账本损坏（${reason}），已备份为 ${basename(backupPath)} 并重置为无事务账本。`,
@@ -689,12 +758,43 @@ export class StateStore {
     this.#available = false;
     this.#state = emptyState();
     this.#degraded = true;
+    this.#quarantined = false;
     this.#loadNotice = {
       kind: "unavailable-degraded",
       message: "状态账本暂时无法读取，已先恢复消息发送并继续重试。",
     };
     this.#emitLog(`状态账本暂不可读（${errorCode(error)}），累计重试达到上限，已先恢复消息发送并继续后台重试。`);
     this.#scheduleBackgroundReload();
+  }
+
+  /**
+   * R114-r2 F1: explicit, visible, non-destructive capacity quarantine. The original state.json
+   * (valid legacy JSON that cannot be normalized <= MAX_BYTES, or a file above the 64 MiB safe
+   * parse cap) is left exactly where it is; nothing is renamed, reset or overwritten. Writes are
+   * rejected with STATE_LEDGER_QUARANTINED while `isAvailable` stays false and the UI shows the
+   * loadNotice warning until the operator manually repairs/exports the ledger and retries.
+   */
+  #enterQuarantine(reason: "irreducible" | "over-parse-limit", originalBytes: number, remainingBytes?: number): "quarantined" {
+    this.#loaded = false;
+    this.#available = false;
+    this.#degraded = false;
+    this.#quarantined = true;
+    this.#state = emptyState();
+    this.#pendingResetBackup = null;
+    this.#clearReloadTimer();
+    const limitBytes = reason === "over-parse-limit" ? LEGACY_RECOVERY_MAX_BYTES : MAX_BYTES;
+    const message = reason === "over-parse-limit"
+      ? `状态账本文件体积 ${originalBytes} 字节，超过 ${limitBytes} 字节安全解析上限；原文件已完整保留，不会自动重置或覆盖，请人工备份/导出并修复账本后重试。`
+      : `状态账本无法无损外置到 ${limitBytes} 字节安全上限以内（剩余 ${remainingBytes ?? originalBytes} 字节）；原文件已完整保留，不会自动重置或覆盖，请人工备份/导出并修复账本后重试。`;
+    this.#loadNotice = {
+      kind: "capacity-quarantine",
+      message,
+      originalBytes,
+      limitBytes,
+      ...(remainingBytes !== undefined ? { remainingBytes } : {}),
+    };
+    this.#emitLog(message);
+    return "quarantined";
   }
 
   #scheduleBackgroundReload(): void {
@@ -764,20 +864,33 @@ export class StateStore {
   }
 
   /**
-   * R114 F1 legacy recovery: v0.8.5 writers could persist a schema-valid JSON above MAX_BYTES.
-   * Spill the newest deliverable gate-blocked tail back into the controlled durable spool FIRST,
-   * then let the caller atomically rewrite state.json inside the limit. A crash between the two
-   * steps is idempotent (deterministic spool name + pendingResume dedup on replay). If nothing can
-   * be safely spilled the original state is returned untouched (never silently reset).
+   * R114-r2 F1 legacy recovery (extends R114): v0.8.5 writers could persist a schema-valid JSON
+   * above MAX_BYTES. Two lossless, crash-idempotent moves run purely in memory first:
+   *   1. spill the newest auto-deliverable pending gate-blocked tail back into the original
+   *      controlled durable spool (re-ingested/delivered in order once space is available);
+   *   2. externalize the verbatim `text` of every remaining oversized pendingResume — including
+   *      gateUndeliverable / needs-user-check / prepared / dispatched / other origins — into the
+   *      content-addressed `ledger-payloads` store behind a bounded `textRef`, while every
+   *      semantic field (reason, dispatchState, gateUndeliverable, ids, timestamps) stays in the
+   *      ledger and manual-confirmation behaviour is unchanged.
+   * Only if the ledger still exceeds MAX_BYTES after exhausting both moves (irreducible non-text
+   * bulk) does recovery fail non-destructively; nothing is written in that case and the caller
+   * enters capacity quarantine with the original file intact. Side effects (spool/payload files)
+   * happen only after the normalized candidate is proven to fit MAX_BYTES.
    */
-  async #recoverOversizedLedger(state: PluginState): Promise<{ state: PluginState; migrated: boolean }> {
+  async #recoverOversizedLedger(state: PluginState): Promise<
+    | { ok: true; state: PluginState; migrated: boolean; spilled: number; externalized: number }
+    | { ok: false; originalBytes: number; remainingBytes: number }
+  > {
     const originalBytes = Buffer.byteLength(JSON.stringify(state), "utf8");
     // On-disk formatting/whitespace may be what pushed stat.size over the cap; a minified rewrite
     // inside the invariant is then already the complete lossless recovery.
-    if (originalBytes <= MAX_BYTES) return { state, migrated: true };
+    if (originalBytes <= MAX_BYTES) return { ok: true, state, migrated: true, spilled: 0, externalized: 0 };
     const working: PluginState = { ...state, pendingResumes: [...state.pendingResumes] };
     const spilled: PendingResume[] = [];
     let bytes = originalBytes;
+
+    // Phase 1: auto-deliverable pending gate-blocked tail -> original durable spool.
     for (let i = working.pendingResumes.length - 1; i >= 0 && bytes > PENDING_LEDGER_BUDGET_BYTES; i -= 1) {
       const entry = working.pendingResumes[i]!;
       if (entry.origin !== "gate-blocked" || entry.dispatchState !== "pending" || entry.gateUndeliverable) continue;
@@ -792,7 +905,30 @@ export class StateStore {
       bytes = nextBytes;
       spilled.unshift(entry);
     }
-    if (bytes > MAX_BYTES || spilled.length === 0) return { state, migrated: false };
+
+    // Phase 2: externalize verbatim text of any remaining entry (largest first) behind textRef.
+    const externalized: Array<{ text: string; ref: string }> = [];
+    if (bytes > PENDING_LEDGER_BUDGET_BYTES) {
+      const candidates = working.pendingResumes
+        .map((entry, index) => ({ entry, index, textBytes: entry.text ? Buffer.byteLength(entry.text, "utf8") : 0 }))
+        .filter((candidate) => candidate.textBytes > 0 && candidate.entry.textRef === undefined)
+        .sort((a, b) => b.textBytes - a.textBytes || a.index - b.index);
+      for (const { index } of candidates) {
+        if (bytes <= PENDING_LEDGER_BUDGET_BYTES) break;
+        const current = working.pendingResumes[index]!;
+        const text = current.text!;
+        const ref = ledgerTextRef(text);
+        const { text: _externalizedText, ...metadata } = current;
+        working.pendingResumes[index] = { ...metadata, textRef: ref };
+        externalized.push({ text, ref });
+        bytes = Buffer.byteLength(JSON.stringify(working), "utf8");
+      }
+    }
+
+    if (bytes > MAX_BYTES) {
+      return { ok: false, originalBytes, remainingBytes: bytes };
+    }
+
     const dataDir = dirname(this.filePath);
     for (const entry of spilled) {
       const blockedId = entry.turnId.slice("gate:".length);
@@ -808,8 +944,18 @@ export class StateStore {
       };
       await writeBlockedPromptSpoolRecord(dataDir, record);
     }
-    this.#emitLog(`检测到历史超限状态账本（${originalBytes} 字节），已将 ${spilled.length} 条待补发消息迁回持久 spool。`);
-    return { state: working, migrated: true };
+    const writtenRefs = new Set<string>();
+    for (const { text, ref } of externalized) {
+      if (writtenRefs.has(ref)) continue;
+      const actualRef = await writeLedgerTextPayload(dataDir, text);
+      if (actualRef !== ref) throw new Error("ledger payload reference mismatch");
+      writtenRefs.add(ref);
+    }
+    this.#emitLog(
+      `检测到历史超限状态账本（${originalBytes} 字节），已迁回持久 spool ${spilled.length} 条、`
+      + `外置正文 ${writtenRefs.size} 份（${externalized.length} 条引用），账本已无损压缩至 ${bytes} 字节。`,
+    );
+    return { ok: true, state: working, migrated: true, spilled: spilled.length, externalized: externalized.length };
   }
 
   async #writeAtomic(data: PluginState, maxBytes: number = MAX_BYTES): Promise<void> {

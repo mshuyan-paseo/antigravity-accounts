@@ -806,3 +806,47 @@ test("R114 Z1: a failed post-listen start rolls back its listener and the same p
   await provider.dispose();
   await assert.rejects(stat(endpointFile), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
 });
+
+test("R114-r2 Z1: synchronous dispose immediately after start leaves zero live listener or discovery file and the same instance can restart", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "account-provider-r114-r2-z1-"));
+  const accountsDir = join(dir, "accounts");
+  await mkdir(accountsDir, { recursive: true });
+  const logs: string[] = [];
+  const provider = new AccountProvider({
+    dataDir: dir,
+    backend: makeBackend(accountsDir),
+    log: (line) => logs.push(line),
+    warn: (line) => logs.push(line),
+  });
+  t.after(async () => {
+    await provider.dispose().catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const endpointFile = join(dir, "account-provider.json");
+  const [startOutcome, disposeOutcome] = await Promise.allSettled([provider.start(), provider.dispose()]);
+  assert.equal(disposeOutcome.status, "fulfilled", "dispose itself must settle cleanly");
+  assert.ok(startOutcome.status === "fulfilled" || startOutcome.status === "rejected");
+  // Give any late listen callback/microtask continuation ample time to leak a listener or discovery file.
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await assert.rejects(stat(endpointFile), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+  const connected = await new Promise<boolean>((resolve) => {
+    const socket = netConnect(provider.address);
+    socket.once("connect", () => { socket.destroy(); resolve(true); });
+    socket.once("error", () => resolve(false));
+  });
+  assert.equal(connected, false, "a start cancelled by synchronous dispose must not leave a live listener");
+  assert.ok(!logs.join("\n").includes(provider.token), "lifecycle logs never contain the discovery token");
+
+  // Cancellation must not wedge the same instance: a later start publishes and serves normally.
+  await provider.start();
+  const discovery = JSON.parse(await readFile(endpointFile, "utf8")) as Record<string, unknown>;
+  assert.equal(discovery.token, provider.token);
+  assert.equal(discovery.address, provider.address);
+  const socket = await dial(provider.address);
+  const r = reader(socket);
+  const welcomed = await hello(socket, r, provider.token);
+  assert.equal(welcomed.ok, true, "restart after cancelled start serves on the original address");
+  socket.destroy();
+  await provider.dispose();
+  await assert.rejects(stat(endpointFile), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+});

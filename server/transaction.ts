@@ -6,6 +6,7 @@ import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type Nor
 import type { BridgeSnapshot, RuntimeAuthEvidence } from "./runtime-broker.ts";
 import { gateBlockedTurnId, nextQuotaStopSeq, writeQuotaStopSpool, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord, type QuotaStopSpoolEntry, type QuotaStopSpoolRecord } from "./blocked-prompts.ts";
 import { deterministicResumeMessageId, isStateCapacityError, resumeDedupKey, GATE_BLOCKED_TEXT_MAX, PENDING_LEDGER_BUDGET_BYTES, PENDING_LEDGER_BUDGET_ENTRIES, type PendingResume, type PluginState, type StateStore, type SwitchTransaction, type TxCommitRequest, type TxCommitResult, type TxSource } from "./state.ts";
+import { readLedgerTextPayload } from "./ledger-payloads.ts";
 import type { StartupCredential } from "./switch-guard.ts";
 import { WinCredError } from "./wincred.ts";
 import { sanitizeLogText } from "./error-log.ts";
@@ -2007,7 +2008,10 @@ export class SwitchEngine {
       if (r.origin === "gate-blocked") {
         // Synthetic gate turnIds never appear in the timeline; only authoritative redelivery
         // evidence settles them (hasNewActivityAfterTurn would misfire on any active turn).
-        if (timelineHasMessageId(tail, r.messageId) || gateBlockedAlreadyRedelivered(tail, r)) {
+        // r2: an externalized textRef is hydrated for authoritative text matching; a missing
+        // sidecar falls back to id-only evidence and never invents a match.
+        const comparable = r.text === undefined && r.textRef ? await this.#hydrateResumeText(r) : r;
+        if (timelineHasMessageId(tail, r.messageId) || gateBlockedAlreadyRedelivered(tail, comparable ?? r)) {
           await this.#removePending(r.agentId, r.turnId, true);
         }
         continue;
@@ -2986,6 +2990,33 @@ export class SwitchEngine {
     return { email: lastEmail, verified: false, reason: lastReason };
   }
 
+  /**
+   * R114-r2 F1: historical oversized entries externalized by StateStore keep their metadata in
+   * pendingResumes and their verbatim prose in ledger-payloads behind textRef. Only gate-blocked
+   * deliverable paths need the body, so hydrate lazily and fail closed (needs-user-check) when the
+   * content-addressed payload is missing or fails its integrity check.
+   */
+  async #hydrateResumeText(resume: PendingResume): Promise<PendingResume | null> {
+    if (resume.text !== undefined || !resume.textRef) return resume;
+    const text = await readLedgerTextPayload(dirname(this.#deps.state.filePath), resume.textRef);
+    return text === null ? null : { ...resume, text };
+  }
+
+  async #markResumeTextUnavailable(resume: PendingResume): Promise<void> {
+    try {
+      await this.#deps.state.update((draft) => {
+        const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
+        if (!item) return;
+        item.dispatchState = "needs-user-check";
+        item.dispatchedAt = undefined;
+        item.lastError = "闸门拒绝消息的外部正文存储不可读或已损坏，请人工核对原文后补发。";
+      });
+    } catch {
+      // Keep the original metadata untouched if the ledger itself is unavailable/quarantined.
+    }
+    this.#deps.onChanged?.();
+  }
+
   async #processOneResume(
     resume: PendingResume,
     currentEmail: string,
@@ -2993,6 +3024,14 @@ export class SwitchEngine {
     activeQuota: NormalizedAccountQuota | undefined,
     tx: SwitchTransaction | null,
   ): Promise<void> {
+    if (resume.origin === "gate-blocked" && !resume.gateUndeliverable && resume.text === undefined && resume.textRef) {
+      const hydrated = await this.#hydrateResumeText(resume);
+      if (hydrated === null) {
+        await this.#markResumeTextUnavailable(resume);
+        return;
+      }
+      resume = hydrated;
+    }
     // Reconcile previously dispatched or prepared resumes first.
     if (resume.dispatchState === "prepared") {
       await this.#deps.state.update((draft) => {

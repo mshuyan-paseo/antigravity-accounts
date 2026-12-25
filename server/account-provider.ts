@@ -171,6 +171,8 @@ export class AccountProvider {
   readonly #sockets = new Set<Socket>();
   #server: Server | null = null;
   #disposed = false;
+  /** R114-r2 Z1: bumped by every dispose(); an in-flight start from an older generation must never publish. */
+  #generation = 0;
 
   constructor(options: AccountProviderOptions) {
     this.dataDir = options.dataDir;
@@ -197,22 +199,41 @@ export class AccountProvider {
 
   async start(): Promise<void> {
     if (this.#server) throw new Error("account provider already started");
+    const generation = this.#generation;
     this.#disposed = false;
+    const ownsStart = (): boolean => this.#generation === generation && !this.#disposed;
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    if (!ownsStart()) return;
     await this.#clearStaleEndpoint();
+    if (!ownsStart()) return;
     await this.#cleanupStaleSockets();
+    if (!ownsStart()) return;
     const server = createServer((socket) => this.#accept(socket));
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(this.address, () => { server.off("error", reject); resolve(); });
     });
+    if (!ownsStart()) {
+      // dispose() happened while listen was in flight: reclaim the just-bound listener/socket/endpoint.
+      await this.#rollbackFailedStart(server);
+      return;
+    }
     this.#server = server;
     try {
       if (this.transport === "unix") {
         const { chmod } = await import("node:fs/promises");
         await chmod(this.address, 0o600).catch(() => undefined);
+        if (!ownsStart()) {
+          await this.#rollbackFailedStart(server);
+          return;
+        }
       }
       await this.#writeEndpoint();
+      if (!ownsStart()) {
+        // dispose() raced the discovery-file write: remove the file this instance just published.
+        await this.#rollbackFailedStart(server);
+        return;
+      }
     } catch (error) {
       // R114 Z1: any failure after bind (e.g. discovery file blocked by a directory) must not
       // leave a live listener or `#server` set, otherwise the bounded auto-retry forever hits
@@ -242,6 +263,7 @@ export class AccountProvider {
   }
 
   async dispose(): Promise<void> {
+    this.#generation += 1;
     this.#disposed = true;
     const server = this.#server;
     this.#server = null;
