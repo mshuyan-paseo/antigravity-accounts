@@ -1,6 +1,6 @@
 # 更新日志
 
-### Unreleased
+### v0.8.7（2026-12-26）
 
 #### 派单 242-AG-r136 / R136：antigravity-accounts v0.8.6 242 轮深审 3 项一轮根治（AG-1 / AG-2 / AG-3，独立分支 `feat/r136-242-audit-fixes`，版本保持 `0.8.6`）
 
