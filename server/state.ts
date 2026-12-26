@@ -6,7 +6,13 @@ import { z } from "zod";
 import { renameAtomic } from "./runtime-paths.ts";
 import { sanitizeLogText } from "./error-log.ts";
 import { gateBlockedTurnId, writeBlockedPromptSpoolRecord, type BlockedPromptSpoolRecord } from "./blocked-prompts.ts";
-import { LEDGER_TEXT_REF_RE, collectGarbageLedgerPayloads, ledgerTextRef, writeLedgerTextPayload } from "./ledger-payloads.ts";
+import {
+  LEDGER_TEXT_REF_RE,
+  collectCorruptLedgerBackupTextRefs,
+  collectGarbageLedgerPayloads,
+  ledgerTextRef,
+  writeLedgerTextPayload,
+} from "./ledger-payloads.ts";
 
 export const QUOTA_NOTICE_TTL_MS = 30 * 60_000;
 const MAX_NOTICES = 64;
@@ -973,12 +979,26 @@ export class StateStore {
     } finally {
       await unlink(tmp).catch(() => undefined);
     }
-    // R114-r3 Z1: the new ledger is now durably on disk — best-effort reclaim unreferenced
-    // external payloads and expired tmp fragments against its complete active textRef set.
-    // collectGarbageLedgerPayloads never throws and a deletion failure never affects the commit.
-    const activeRefs = validated.pendingResumes
-      .map((resume) => resume.textRef)
-      .filter((ref): ref is string => typeof ref === "string");
-    await collectGarbageLedgerPayloads(dirname(this.filePath), activeRefs).catch(() => undefined);
+    // R114-r3 Z1 + R136 AG-1: the new ledger is now durably on disk — best-effort reclaim
+    // unreferenced external payloads and expired tmp fragments against the COMPLETE protection set:
+    // active ledger refs UNION every legal textRef still present in surviving `.corrupt-*` backups
+    // next to state.json. During corrupt-reset the freshly renamed backup still holds the old
+    // ledger's textRefs, so its externalized prose survives GC; after the backup is removed those
+    // refs drop out of the set and a later commit reclaims the now-orphaned payloads naturally.
+    // If any backup cannot be inspected we fail closed and skip payload collection this round.
+    // GC never throws and a deletion failure never affects the commit.
+    const dataDir = dirname(this.filePath);
+    const protectedRefs = new Set<string>();
+    for (const resume of validated.pendingResumes) {
+      if (typeof resume.textRef === "string") protectedRefs.add(resume.textRef);
+    }
+    try {
+      const backups = await collectCorruptLedgerBackupTextRefs(dataDir);
+      if (!backups.complete) return;
+      for (const ref of backups.refs) protectedRefs.add(ref);
+      await collectGarbageLedgerPayloads(dataDir, protectedRefs);
+    } catch {
+      // Best-effort only: GC must never affect the already-committed ledger or delivery.
+    }
   }
 }

@@ -12,6 +12,8 @@ import { renameAtomic } from "./runtime-paths.ts";
  */
 export const LEDGER_PAYLOAD_DIR = "ledger-payloads";
 export const LEDGER_TEXT_REF_RE = /^[a-f0-9]{64}$/;
+/** R136 AG-1: corrupt-ledger backups live next to state.json and are named with this prefix. */
+export const CORRUPT_LEDGER_BACKUP_PREFIX = "state.json.corrupt-";
 
 const ledgerTextPayloadSchema = z.object({
   version: z.literal(1),
@@ -74,6 +76,60 @@ export interface LedgerPayloadGcResult {
   removedTmp: number;
 }
 
+export interface CorruptLedgerBackupTextRefs {
+  /** Every legal textRef shape extracted from surviving `.corrupt-*` backups in `dataDir`. */
+  refs: Set<string>;
+  /**
+   * False when the directory or any matching backup could not be read. Callers must then treat
+   * the protection set as incomplete and skip payload deletion for this round instead of risking
+   * data loss; GC is best-effort and a later commit retries.
+   */
+  complete: boolean;
+}
+
+/**
+ * R136 AG-1: tolerant extraction of legal `textRef` values from a possibly damaged corrupt-ledger
+ * backup. It deliberately scans the raw JSON text instead of calling JSON.parse/zod: schema-invalid
+ * backups, half-written/truncated JSON (as long as the complete 64-hex value is present), pretty
+ * printed fragments and extra garbage are all handled without throwing. Only exact lowercase
+ * 64-hex values in a `"textRef":"..."` field are protected; everything else is ignored.
+ */
+export function extractLedgerTextRefsFromCorruptBackup(raw: string): Set<string> {
+  const refs = new Set<string>();
+  for (const match of raw.matchAll(/"textRef"\s*:\s*"([a-f0-9]{64})"/g)) refs.add(match[1]!);
+  return refs;
+}
+
+/**
+ * R136 AG-1: scans surviving `state.json.corrupt-*` backups next to the ledger for external
+ * payload references. Never throws for missing/unreadable entries: instead `complete:false` tells
+ * the caller to fail closed and keep every payload for this GC round. Backups are immutable once
+ * renamed, so no lock is needed; a backup removed concurrently simply stops being protected on the
+ * next commit.
+ */
+export async function collectCorruptLedgerBackupTextRefs(dataDir: string): Promise<CorruptLedgerBackupTextRefs> {
+  const refs = new Set<string>();
+  const dir = resolve(dataDir);
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return { refs, complete: false };
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.startsWith(CORRUPT_LEDGER_BACKUP_PREFIX)) continue;
+    let raw: string;
+    try {
+      raw = await readFile(join(dir, entry.name), "utf8");
+    } catch {
+      // A backup we cannot inspect may reference any payload: fail closed (skip payload deletion).
+      return { refs, complete: false };
+    }
+    for (const ref of extractLedgerTextRefsFromCorruptBackup(raw)) refs.add(ref);
+  }
+  return { refs, complete: true };
+}
+
 /**
  * R114-r3 Z1: best-effort garbage collection for the controlled external text store. Runs only
  * after a ledger candidate has been durably committed, using the new ledger's complete active
@@ -82,6 +138,9 @@ export interface LedgerPayloadGcResult {
  * `.tmp` fragments from interrupted writes are removed after a grace period; fresh tmp files are
  * left alone. Foreign names/non-regular entries are ignored; every failure is swallowed so GC can
  * never fail or delay delivery/ledger correctness.
+ * R136 AG-1: `StateStore.#writeAtomic` passes the union of active ledger refs and refs still
+ * referenced by surviving `.corrupt-*` backups, so a corrupt-reset can never delete recoverable
+ * prose; once the backup is removed those refs leave the set and later commits reclaim them.
  */
 export async function collectGarbageLedgerPayloads(
   dataDir: string,

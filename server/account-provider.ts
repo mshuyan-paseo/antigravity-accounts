@@ -45,6 +45,23 @@ export interface AccountProviderBackend {
   accountJsonPath(accountId: string): string;
 }
 
+/**
+ * R136 AG-3: injectable time source for refreshQuota budgets. Production defaults to the real
+ * system clock and timers; tests inject a manual clock so "each account times out at its own
+ * budget, concurrently" is asserted deterministically without load-sensitive wall-clock bounds.
+ */
+export interface AccountProviderClock {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const SYSTEM_CLOCK: AccountProviderClock = {
+  now: () => Date.now(),
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: (handle) => { clearTimeout(handle as ReturnType<typeof setTimeout>); },
+};
+
 export interface AccountProviderOptions {
   dataDir: string;
   backend: AccountProviderBackend;
@@ -54,6 +71,8 @@ export interface AccountProviderOptions {
   warn?: (line: string) => void;
   perAccountBudgetMs?: number;
   totalBudgetMs?: number;
+  /** R136 AG-3: optional controllable clock/timer source; omitted in production (real timers). */
+  clock?: AccountProviderClock;
   /**
    * v0.7.0 single-flight refresh delegate, wired to QuotaStore.fetchAccountQuota by the plugin
    * entry. When present, refreshQuota joins the store's shared read (in-flight dedup, per-account
@@ -143,15 +162,15 @@ function pidExists(pid: number): boolean {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, ms: number, clock: AccountProviderClock, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const timer = clock.setTimeout(() => {
       onTimeout?.();
       reject(new Error("budget exceeded"));
     }, ms);
     promise.then(
-      (value) => { clearTimeout(timer); resolve(value); },
-      (error) => { clearTimeout(timer); reject(error); },
+      (value) => { clock.clearTimeout(timer); resolve(value); },
+      (error) => { clock.clearTimeout(timer); reject(error); },
     );
   });
 }
@@ -167,6 +186,7 @@ export class AccountProvider {
   readonly #refreshQuotaShared: AccountProviderOptions["refreshQuotaShared"];
   readonly #perAccountBudgetMs: number;
   readonly #totalBudgetMs: number;
+  readonly #clock: AccountProviderClock;
   readonly #endpointFile: string;
   readonly #sockets = new Set<Socket>();
   #server: Server | null = null;
@@ -186,6 +206,7 @@ export class AccountProvider {
     this.#refreshQuotaShared = options.refreshQuotaShared;
     this.#perAccountBudgetMs = options.perAccountBudgetMs ?? DEFAULT_PER_ACCOUNT_BUDGET_MS;
     this.#totalBudgetMs = options.totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS;
+    this.#clock = options.clock ?? SYSTEM_CLOCK;
     const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
     if (process.platform === "win32") {
       this.transport = "pipe";
@@ -427,7 +448,7 @@ export class AccountProvider {
           send(errorBody("NOT_FOUND", "账号不存在"));
           return;
         }
-        const deadline = Date.now() + this.#totalBudgetMs;
+        const deadline = this.#clock.now() + this.#totalBudgetMs;
         const requestedIds = ids as string[];
         const refreshed: ProviderAccount[] = new Array(requestedIds.length);
         // AG-06: bounded concurrent fan-out instead of serial await. A slow head can no longer
@@ -438,7 +459,7 @@ export class AccountProvider {
           const account = byId.get(id)!;
           let quota = account.quota ?? null;
           let stale = false;
-          const budget = Math.min(this.#perAccountBudgetMs, deadline - Date.now());
+          const budget = Math.min(this.#perAccountBudgetMs, deadline - this.#clock.now());
           let sharedQuota: NormalizedAccountQuota | null = null;
           if (budget <= 0) {
             stale = true;
@@ -452,6 +473,7 @@ export class AccountProvider {
                   sharedQuota = await withTimeout(
                     this.#refreshQuotaShared(id, budget, readController.signal),
                     budget,
+                    this.#clock,
                     () => readController.abort(),
                   );
                 } catch (error) {
@@ -459,7 +481,7 @@ export class AccountProvider {
                   throw error;
                 }
               } else {
-                quota = await withTimeout(this.#backend.fetchQuota(id, budget), budget);
+                quota = await withTimeout(this.#backend.fetchQuota(id, budget), budget, this.#clock);
               }
             } catch {
               stale = true;

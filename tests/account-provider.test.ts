@@ -83,6 +83,7 @@ async function startProvider(t: any, opts: any = {}) {
     perAccountBudgetMs: opts.perAccountBudgetMs ?? 8000,
     totalBudgetMs: opts.totalBudgetMs ?? 20000,
     refreshQuotaShared: opts.refreshQuotaShared,
+    ...(opts.clock ? { clock: opts.clock } : {}),
   });
   await provider.start();
   t.after(async () => { await provider.dispose(); await rm(dir, { recursive: true, force: true }); });
@@ -719,17 +720,72 @@ test("AG-207C/AG-06: refreshQuota fans out concurrently (cap 5) so a slow head n
   }
 });
 
+/**
+ * R136 AG-3: deterministic manual clock injected into AccountProvider. The old test asserted
+ * real wall-clock elapsed < 190ms while three accounts each injected an 80ms budget; under full
+ * parallel load the event loop could delay timer callbacks past 190ms and produce a false red
+ * (observed ~210ms) that also blocked verify:ui via `&&`. This clock advances only when the test
+ * says so, so the exact per-account budget truncation and parallel completion are deterministic.
+ */
+class ManualProviderClock {
+  #now = 1_000_000;
+  #nextId = 1;
+  readonly #timers = new Map<number, { at: number; callback: () => void }>();
+  readonly now = (): number => this.#now;
+  readonly setTimeout = (callback: () => void, ms: number): unknown => {
+    const id = this.#nextId++;
+    this.#timers.set(id, { at: this.#now + Math.max(0, ms), callback });
+    return id;
+  };
+  readonly clearTimeout = (handle: unknown): void => {
+    this.#timers.delete(handle as number);
+  };
+  pendingTimers(): number {
+    return this.#timers.size;
+  }
+  advance(ms: number): void {
+    const target = this.#now + ms;
+    for (;;) {
+      let dueId: number | null = null;
+      let due: { at: number; callback: () => void } | null = null;
+      for (const [id, timer] of this.#timers) {
+        if (timer.at > target) continue;
+        if (due === null || timer.at < due.at || (timer.at === due.at && id < (dueId ?? Infinity))) {
+          due = timer;
+          dueId = id;
+        }
+      }
+      if (due === null || dueId === null) break;
+      this.#timers.delete(dueId);
+      this.#now = due.at;
+      due.callback();
+    }
+    this.#now = target;
+  }
+}
+
 test("AG-207C/AG-06: refreshQuota gives each account an independent AbortSignal trimmed by the shared deadline; failures and timeouts stay stale independently", { timeout: 8_000 }, async (t) => {
   const ids = [...AG_IDS.slice(0, 5)];
   const [hang1, hang2, hang3, fail, ok] = ids;
   const signals = new Map<string, AbortSignal | undefined>();
+  const clock = new ManualProviderClock();
+  // Deferreds make every ordering deterministic: no real timer or wall-clock reading is involved
+  // in deciding when the provider's per-account budgets expire.
+  let resolveHealthy!: (quota: ReturnType<typeof agNormalizedQuota>) => void;
+  const healthy = new Promise<ReturnType<typeof agNormalizedQuota>>((resolve) => { resolveHealthy = resolve; });
+  let markAllStarted!: () => void;
+  const allStarted = new Promise<void>((resolve) => { markAllStarted = resolve; });
+  let startedCount = 0;
   const { provider } = await startProvider(t, {
     accounts: ids.map((id, i) => accountFixture({ id, isCurrent: i === 0, email: `ag${i}@example.test` })),
     perAccountBudgetMs: 80,
     totalBudgetMs: 220,
+    clock,
     refreshQuotaShared: (id: string, _ms: number, signal?: AbortSignal) => {
       signals.set(id, signal);
-      if (id === ok) return new Promise((resolve) => setTimeout(() => resolve(agNormalizedQuota(0.55)), 15));
+      startedCount += 1;
+      if (startedCount === ids.length) markAllStarted();
+      if (id === ok) return healthy;
       if (id === fail) return Promise.reject(new Error("backend failure"));
       return new Promise((_resolve, reject) => {
         signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
@@ -739,21 +795,44 @@ test("AG-207C/AG-06: refreshQuota gives each account an independent AbortSignal 
   const socket = await dial(provider.address);
   const r = reader(socket);
   await hello(socket, r, provider.token);
-  const started = Date.now();
-  const resp = await call(socket, r, { op: "refreshQuota", ids });
-  const elapsed = Date.now() - started;
-  socket.destroy();
-
-  assert.deepEqual(resp.accounts.map((a: any) => a.id), ids, "original ids order is stable even when failures finish in a different order");
+  const started = clock.now();
+  const pendingResponse = call(socket, r, { op: "refreshQuota", ids });
+  await allStarted;
   assert.equal(signals.size, ids.length, "every account received its own signal and was attempted concurrently");
   const distinct = new Set(ids.map((id) => signals.get(id)));
   assert.equal(distinct.size, ids.length, "each account has an independent AbortSignal instance");
-  for (const id of [hang1!, hang2!, hang3!]) {
-    assert.equal(signals.get(id)?.aborted, true, `timed-out account ${id} signal is aborted at its budget`);
-  }
-  assert.equal(signals.get(ok)?.aborted, false, "healthy account signal is not aborted by other accounts' timeouts");
-  assert.ok(elapsed < 190, `parallel timeouts finish in about one per-account budget, not the serial sum (took ${elapsed}ms)`);
+  assert.equal(clock.now(), started, "virtual time does not advance on its own while the RPC is in flight");
 
+  // The healthy account finishes inside its budget (well before the 80ms deadline), freeing its
+  // own timeout and confirming a healthy signal is not aborted by the other accounts' budgets.
+  resolveHealthy(agNormalizedQuota(0.55));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(signals.get(ok)?.aborted, false, "healthy account completes inside its budget without being aborted");
+  assert.equal(clock.pendingTimers(), 3, "only the three hanging accounts still own a pending timeout");
+
+  // 79ms of virtual time: nobody may have been cut off before the injected 80ms budget.
+  clock.advance(79);
+  for (const id of [hang1!, hang2!, hang3!]) {
+    assert.equal(signals.get(id)?.aborted, false, `timed-out account ${id} must still be inside its 80ms budget at virtual t=79ms`);
+  }
+  assert.equal(clock.now(), started + 79);
+
+  // Exactly one more virtual millisecond reaches every hanging account's own deadline; all three
+  // abort at the same instant rather than waiting for serial 80ms windows (3 * 80 = 240ms).
+  clock.advance(1);
+  assert.equal(clock.now(), started + 80);
+  for (const id of [hang1!, hang2!, hang3!]) {
+    assert.equal(signals.get(id)?.aborted, true, `timed-out account ${id} signal is aborted exactly at its 80ms budget`);
+  }
+  assert.equal(signals.get(ok)?.aborted, false, "the already-completed healthy signal stays un-aborted");
+  assert.equal(clock.pendingTimers(), 0, "no hanging timeout remains scheduled after the shared 80ms deadline");
+
+  const resp = await pendingResponse;
+  const elapsedVirtualMs = clock.now() - started;
+  socket.destroy();
+  assert.equal(elapsedVirtualMs, 80, `parallel timeouts finish in exactly one per-account budget on the injected clock, not the serial sum (virtual elapsed ${elapsedVirtualMs}ms)`);
+
+  assert.deepEqual(resp.accounts.map((a: any) => a.id), ids, "original ids order is stable even when failures finish in a different order");
   const byId = new Map(resp.accounts.map((a: any) => [a.id, a]));
   const okView: any = byId.get(ok);
   assert.equal(okView.quota.stale, undefined);
