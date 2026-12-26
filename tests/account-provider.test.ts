@@ -847,6 +847,120 @@ test("AG-207C/AG-06: refreshQuota gives each account an independent AbortSignal 
   }
 });
 
+test("R136-r2 REV-04: refreshQuota total deadline uses the injected clock epoch, trims per-account budgets to 60ms, and gives later lanes only the remaining virtual budget", { timeout: 8_000 }, async (t) => {
+  const ids = [...AG_IDS];
+  const [early, ...others] = ids;
+  const late = ids[5]!;
+  const clock = new ManualProviderClock();
+  // The manual clock starts at virtual epoch 1_000_000, far away from the real Date.now() epoch.
+  // A deadline accidentally derived from Date.now() would therefore produce huge remaining
+  // budgets (per-account 100ms instead of the 60ms shared total), which this test rejects.
+  assert.ok(Math.abs(Date.now() - clock.now()) > 1_000_000, "injected epoch must be far from the real wall-clock epoch");
+  const signals = new Map<string, AbortSignal | undefined>();
+  const budgetsMs = new Map<string, number>();
+  const callOrder: string[] = [];
+  const seenMsArgs = new Map<string, number>();
+  let releaseEarly!: (quota: ReturnType<typeof agNormalizedQuota>) => void;
+  const earlyResult = new Promise<ReturnType<typeof agNormalizedQuota>>((resolve) => { releaseEarly = resolve; });
+  let markFirstWave!: () => void;
+  const firstWaveStarted = new Promise<void>((resolve) => { markFirstWave = resolve; });
+  let markLateLane!: () => void;
+  const lateLaneStarted = new Promise<void>((resolve) => { markLateLane = resolve; });
+  const { provider } = await startProvider(t, {
+    accounts: ids.map((id, i) => accountFixture({ id, isCurrent: i === 0, email: `rev04-${i}@example.test` })),
+    perAccountBudgetMs: 100,
+    totalBudgetMs: 60,
+    clock,
+    refreshQuotaShared: (id: string, ms: number, signal?: AbortSignal) => {
+      signals.set(id, signal);
+      budgetsMs.set(id, ms);
+      seenMsArgs.set(id, ms);
+      callOrder.push(id);
+      if (callOrder.length === 5) markFirstWave();
+      if (id === early) return earlyResult;
+      if (callOrder.length === ids.length) markLateLane();
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    },
+  });
+  const socket = await dial(provider.address);
+  const r = reader(socket);
+  await hello(socket, r, provider.token);
+  const started = clock.now();
+  assert.equal(started, 1_000_000, "manual virtual epoch is the provider's only time source");
+  const pendingResponse = call(socket, r, { op: "refreshQuota", ids });
+  await firstWaveStarted;
+
+  // Five concurrent lanes start at virtual t=0. Both perAccountBudgetMs=100 and totalBudgetMs=60
+  // were injected, so the shared total must trim every first-wave budget down to exactly 60ms;
+  // using real Date.now() for the deadline would instead leave the budget at 100ms.
+  assert.equal(callOrder.length, 5, "bounded fan-out starts exactly five lanes");
+  for (const id of ids.slice(0, 5)) {
+    assert.equal(budgetsMs.get(id), 60, `first-wave account ${id} must be trimmed by the 60ms total deadline computed from the injected epoch`);
+    assert.equal(seenMsArgs.get(id), 60, `timeoutMs argument passed to the shared reader is the trimmed 60ms budget for ${id}`);
+    assert.equal(signals.get(id)?.aborted, false);
+  }
+  assert.equal(clock.pendingTimers(), 5, "each of the five in-flight lanes owns one virtual budget timer");
+  assert.equal(clock.now(), started);
+
+  // Advance partway: virtual t=35ms. No lane may expire yet (per-account ceiling is 100ms, shared
+  // deadline is 60ms). Then the early lane completes and frees a slot for the sixth account.
+  clock.advance(35);
+  assert.equal(clock.now(), started + 35);
+  for (const id of ids.slice(0, 5)) {
+    assert.equal(signals.get(id)?.aborted, false, `first-wave account ${id} must still be live at virtual t=35ms`);
+  }
+  releaseEarly(agNormalizedQuota(0.75));
+  await lateLaneStarted;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  // The sixth lane enters at virtual t=35ms and gets only the remaining 25ms of the shared 60ms
+  // deadline (min(100, deadline - clock.now())), never a fresh 100ms or 60ms budget.
+  assert.equal(callOrder.length, ids.length);
+  assert.equal(callOrder[5], late);
+  assert.equal(clock.now(), started + 35, "completing the early lane does not advance virtual time");
+  assert.equal(budgetsMs.get(late), 25, "late lane budget is trimmed to the virtual remaining time until the shared deadline");
+  assert.equal(seenMsArgs.get(late), 25);
+  assert.equal(signals.get(late)?.aborted, false);
+  assert.equal(signals.get(early)?.aborted, false, "early completed lane is not aborted");
+  assert.equal(clock.pendingTimers(), 5, "four first-wave hangs plus the late lane remain scheduled; the early lane's timer was cleared");
+
+  // Advance to virtual t=59ms: the late lane (due at t=60) and first-wave hangs (due at t=60) are
+  // all still inside the shared deadline.
+  clock.advance(24);
+  assert.equal(clock.now(), started + 59);
+  for (const id of ids.slice(1)) {
+    assert.equal(signals.get(id)?.aborted, false, `account ${id} must remain live at virtual t=59ms`);
+  }
+  assert.equal(clock.pendingTimers(), 5);
+
+  // One more virtual millisecond reaches the shared total deadline: every remaining lane aborts
+  // together, including the late lane that only had 25ms left when it started.
+  clock.advance(1);
+  assert.equal(clock.now(), started + 60);
+  for (const id of ids.slice(1)) {
+    assert.equal(signals.get(id)?.aborted, true, `account ${id} must be aborted at the shared 60ms virtual deadline`);
+  }
+  assert.equal(signals.get(early)?.aborted, false);
+  assert.equal(clock.pendingTimers(), 0, "no budget timer remains after the shared deadline");
+
+  const resp = await pendingResponse;
+  const elapsedVirtualMs = clock.now() - started;
+  socket.destroy();
+  assert.equal(elapsedVirtualMs, 60, `total refreshQuota budget finishes at exactly 60 virtual ms, not the 100ms per-account ceiling (virtual elapsed ${elapsedVirtualMs}ms)`);
+  assert.deepEqual(resp.accounts.map((a: any) => a.id), ids, "response keeps original ids order across the early lane and late lane");
+  const byId = new Map(resp.accounts.map((a: any) => [a.id, a]));
+  const earlyView: any = byId.get(early);
+  assert.equal(earlyView.quota.stale, undefined);
+  assert.equal(earlyView.quota.groups[0].windows[0].remainingFraction, 0.75, "early lane keeps its refreshed quota");
+  for (const id of ids.slice(1)) {
+    const view: any = byId.get(id);
+    assert.equal(view.quota.stale, true, `timed-out account ${id} is independently stale at the shared total deadline`);
+    assert.equal(view.quota.groups[0].windows[0].remainingFraction, 0.9, `timed-out account ${id} keeps its old quota`);
+  }
+});
+
 test("R114 Z1: a failed post-listen start rolls back its listener and the same provider starts again once the obstacle is removed", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "account-provider-r114-z1-"));
   const accountsDir = join(dir, "accounts");

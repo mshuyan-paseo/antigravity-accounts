@@ -9,7 +9,7 @@
  *   B. 半截 JSON 语法损坏：写盘字节被截断，完整 textRef 仍可从损坏备份容错提取。
  */
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
@@ -32,6 +32,8 @@ import {
 
 const BASE = Date.UTC(2026, 11, 26, 3, 0, 0);
 const LEDGER_LIMIT = 8 * 1024 * 1024;
+/** R136-r2 REV-06: default per-backup scan ceiling exposed by server/ledger-payloads.ts. */
+const REV06_BACKUP_SCAN_LIMIT_BYTES = 64 * 1024 * 1024;
 const OVERLONG_ERROR = "闸门拒绝的消息超出自动补发长度上限，请人工核对原文后补发。";
 
 function largeText(index: number): string {
@@ -274,6 +276,146 @@ test("R136 AG-1: tolerant textRef extraction scans legal sha256 forms in schema-
   const missing = await collectCorruptLedgerBackupTextRefs(join(dir, "does-not-exist"));
   assert.equal(missing.complete, false);
   assert.deepEqual([...missing.refs], []);
+});
+
+test("R136-r2 REV-01: tolerant extraction protects a complete 64-hex textRef truncated at EOF or a non-hex boundary before the closing quote, while still rejecting longer hex runs", () => {
+  const refA = ledgerTextRef("R136-r2 REV-01：完整 64hex 落盘后、闭合引号前截断的正文 A。");
+  const refB = ledgerTextRef("R136-r2 REV-01：完整 64hex 落盘后、闭合引号前截断的正文 B。");
+  const refsOf = (raw: string): string[] => [...extractLedgerTextRefsFromCorruptBackup(raw)].sort();
+
+  assert.deepEqual(refsOf(`{"pendingResumes":[{"textRef":"${refA}"}]}`), [refA], "normal quoted textRef still extracts");
+  assert.deepEqual(refsOf(`{"pendingResumes":[{"textRef":"${refA}`), [refA], "complete 64-hex value followed by EOF before its closing quote must be protected");
+  assert.deepEqual(refsOf(`"textRef":"${refA}`), [refA], "bare truncated field at EOF must be protected");
+  assert.deepEqual(refsOf(`{"pendingResumes":[{"textRef":"${refA}\n"text":"half-written`), [refA], "newline non-hex truncation boundary must be protected");
+  assert.deepEqual(refsOf(`"textRef":"${refA}}garbage`), [refA], "non-hex brace truncation boundary must be protected");
+  assert.deepEqual(refsOf(`"textRef":"${refA}Z"`), [refA], "non-hex ASCII boundary must be protected");
+  assert.deepEqual(refsOf(`{"pendingResumes":[{"textRef":"${refB}"},{"textRef":"${refA}`), [refA, refB].sort(), "every complete ref including the EOF-truncated last one is protected");
+
+  assert.deepEqual(refsOf(`"textRef":"${refA.slice(0, 63)}`), [], "only 63 hex digits written is not a complete ref");
+  for (const suffix of ["0", "a", "f", "A", "F"]) {
+    assert.deepEqual(refsOf(`"textRef":"${refA}${suffix}`), [], `65-hex run ending in ${suffix} at EOF is not a legal 64-hex ref`);
+    assert.deepEqual(refsOf(`"textRef":"${refA}${suffix}"`), [], `65-hex run ending in ${suffix} before a quote is not a legal 64-hex ref`);
+    assert.deepEqual(refsOf(`"textRef":"${refA}${suffix} trailing`), [], `65-hex run ending in ${suffix} before a non-hex boundary is not a legal 64-hex ref`);
+  }
+});
+
+test("R136-r2 REV-02: collectCorruptLedgerBackupTextRefs fails closed on symlinked or non-regular entries named state.json.corrupt-* and never follows them", async (t) => {
+  const dir = await tempDir(t, "r136-r2-rev02-");
+  const ref = ledgerTextRef("R136-r2 REV-02：符号链接目标里的正文引用绝不能被跟随读取。");
+  const target = join(dir, "symlink-target.json");
+  await writeFile(target, JSON.stringify({ version: 2, pendingResumes: [{ textRef: ref }] }), { mode: 0o600 });
+  const link = join(dir, "state.json.corrupt-rev02-symlink");
+  await symlink(target, link, "file");
+
+  const viaSymlink = await collectCorruptLedgerBackupTextRefs(dir);
+  assert.equal(viaSymlink.complete, false, "a symlink named state.json.corrupt-* must fail closed instead of being silently skipped");
+  assert.deepEqual([...viaSymlink.refs], [], "the symlink target must not be followed or read for protection refs");
+
+  await unlink(link);
+  const anomalousDirectory = join(dir, "state.json.corrupt-rev02-directory");
+  await mkdir(anomalousDirectory);
+  const viaDirectory = await collectCorruptLedgerBackupTextRefs(dir);
+  assert.equal(viaDirectory.complete, false, "a non-regular directory entry named state.json.corrupt-* must fail closed");
+  assert.deepEqual([...viaDirectory.refs], []);
+
+  await rm(anomalousDirectory, { recursive: true, force: true });
+  const restored = await collectCorruptLedgerBackupTextRefs(dir);
+  assert.equal(restored.complete, true, "removing anomalous matching entries restores a complete scan");
+  assert.deepEqual([...restored.refs], [], "the non-backup target file itself is ignored");
+});
+
+test("R136-r2 REV-03: real StateStore.#writeAtomic never garbage-collects payloads while a corrupt backup entry makes protection scanning incomplete (M2 kill)", async (t) => {
+  const dir = await tempDir(t, "r136-r2-rev03-");
+  const state = new StateStore(dir, { now: () => BASE });
+  try {
+    await state.load();
+    const text = "R136-r2 REV-03 外置正文：只要损坏备份保护扫描不完整，真实落盘后的 GC 必须整体跳过删除。";
+    const ref = await writeLedgerTextPayload(dir, text);
+    const payloadPath = join(ledgerPayloadDir(dir), `${ref}.json`);
+    assert.equal(await exists(payloadPath), true);
+
+    // An anomalous matching entry makes collectCorruptLedgerBackupTextRefs return complete:false.
+    // This is the real trigger for the caller's fail-closed short-circuit in #writeAtomic.
+    const incompleteTrigger = join(dir, "state.json.corrupt-rev03-incomplete");
+    await mkdir(incompleteTrigger);
+
+    // Real #writeAtomic runs after this ordinary update. Under the M2 mutation (the complete:false
+    // short-circuit deleted from server/state.ts) the empty active set would delete payloadPath.
+    await state.update((draft) => { draft.autoSwitchEnabled = true; });
+    assert.equal(state.current.autoSwitchEnabled, true, "the ledger commit itself still succeeds");
+    assert.equal(await exists(payloadPath), true, "payload must never be GC-deleted while backup protection scanning is incomplete (M2)");
+    assert.equal(await readLedgerTextPayload(dir, ref), text, "the protected payload stays verbatim readable");
+
+    // A second distinct commit must keep failing closed too.
+    await state.update((draft) => { draft.sentKeys.push("r136-r2-rev03-while-incomplete"); });
+    assert.equal(await exists(payloadPath), true);
+    assert.equal(await readLedgerTextPayload(dir, ref), text);
+
+    // Once the obstacle is removed the scan is complete again and the orphan is normally reclaimed.
+    await rm(incompleteTrigger, { recursive: true, force: true });
+    const completeScan = await collectCorruptLedgerBackupTextRefs(dir);
+    assert.equal(completeScan.complete, true);
+    await state.update((draft) => { draft.sentKeys.push("r136-r2-rev03-after-obstacle-removed"); });
+    assert.equal(await exists(payloadPath), false, "orphan payload is naturally reclaimed once the protection scan is complete");
+    assert.equal(await readLedgerTextPayload(dir, ref), null);
+  } finally {
+    state.dispose();
+  }
+});
+
+test("R136-r2 REV-06: corrupt backup scan caps per-file bytes, fails closed on oversized backups without reading them, and still extracts refs from normal multi-MB backups", async (t) => {
+  const dir = await tempDir(t, "r136-r2-rev06-");
+  const ref = ledgerTextRef("R136-r2 REV-06：正常数 MB 备份末尾的引用仍须完整提取。");
+  const normalName = "state.json.corrupt-rev06-normal-multimb";
+  const normalPath = join(dir, normalName);
+  const filler = "x".repeat(6 * 1024 * 1024);
+  await writeFile(normalPath, `{"padding":"${filler}","pendingResumes":[{"textRef":"${ref}"}]}`, { mode: 0o600 });
+  assert.ok((await stat(normalPath)).size > 6 * 1024 * 1024);
+  const normal = await collectCorruptLedgerBackupTextRefs(dir);
+  assert.equal(normal.complete, true, "a normal multi-MB corrupt backup is read and scanned completely");
+  assert.deepEqual([...normal.refs], [ref], "a textRef near the end of a multi-MB backup is extracted");
+  await unlink(normalPath);
+
+  const hugePath = join(dir, "state.json.corrupt-rev06-oversized");
+  await writeFile(hugePath, "", { mode: 0o600 });
+  await truncate(hugePath, REV06_BACKUP_SCAN_LIMIT_BYTES + 1);
+  assert.equal((await stat(hugePath)).size, REV06_BACKUP_SCAN_LIMIT_BYTES + 1, "oversized sparse backup exceeds the 64 MiB per-file ceiling");
+  const oversized = await collectCorruptLedgerBackupTextRefs(dir);
+  assert.equal(oversized.complete, false, "an oversized corrupt backup must fail closed so payloads are never GC-deleted from an unscanned backup");
+  assert.deepEqual([...oversized.refs], [], "an oversized backup is rejected as a whole and never yields partial protection refs");
+});
+
+test("R136 AG-2 / REV-05: OVERVIEW full text is free of stale 0.8.3 / 487 / 353 / unreleased delivery rollups and older delivery notes are explicitly historical", async () => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const overview = await readFile(join(repoRoot, "OVERVIEW.md"), "utf8");
+
+  // Full-document guard: these legacy rollups must not survive anywhere in OVERVIEW.md, not only
+  // in the paragraphs audited previously. Match whole numeric tokens to avoid coincidental hashes.
+  const checks: Array<{ label: string; pattern: RegExp }> = [
+    { label: "legacy 0.8.3 version rollup", pattern: /(?<![\d.])0\.8\.3(?![\d.])/g },
+    { label: "legacy 487-vector rollup", pattern: /(?<!\d)487(?!\d)/g },
+    { label: "legacy 353-vector rollup", pattern: /(?<!\d)353(?!\d)/g },
+    { label: "legacy 未发版 delivery wording", pattern: /未发版/g },
+  ];
+  const hits: string[] = [];
+  for (const { label, pattern } of checks) {
+    for (const match of overview.matchAll(pattern)) {
+      const at = match.index ?? 0;
+      const snippet = overview.slice(Math.max(0, at - 36), at + 48).replace(/\s+/g, " ");
+      hits.push(`${label} @${at}: …${snippet}…`);
+    }
+  }
+  assert.deepEqual(hits, [], `OVERVIEW.md full text still carries stale legacy delivery rollups:\n${hits.join("\n")}`);
+
+  // Previously audited stale tokens remain forbidden across the whole document as well.
+  for (const stale of ["475 条", "224-M", ">=0.21.5", "版本保持 `0.8.5`", "版本仍 `0.8.5`"]) {
+    assert.equal(overview.includes(stale), false, `OVERVIEW.md full text still carries stale token: ${stale}`);
+  }
+  // The old delivery notes stay present but are explicitly marked as historical, pointing at the
+  // current released state instead of claiming their then-current version/vector counts.
+  assert.ok((overview.match(/历史交付记录/g) ?? []).length >= 5, "older delivery notes are explicitly labelled as historical records");
+  assert.ok(overview.includes("当前发布 `v0.8.6`") && overview.includes("与 560 条共享向量"), "current released version and 560-vector count remain the present-tense source of truth");
+  assert.ok(overview.includes("派单 228-A 阶段二") && overview.includes("派单 207-C") && overview.includes("派单 218-A"), "the historical delivery notes are retained rather than silently dropped");
 });
 
 test("R136 AG-2: OVERVIEW present-tense narrative reports v0.8.6, R98 560 shared vectors and host floor >=0.22.4 while unpublished notes live only in CHANGELOG Unreleased", async () => {

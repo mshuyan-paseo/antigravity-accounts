@@ -14,6 +14,12 @@ export const LEDGER_PAYLOAD_DIR = "ledger-payloads";
 export const LEDGER_TEXT_REF_RE = /^[a-f0-9]{64}$/;
 /** R136 AG-1: corrupt-ledger backups live next to state.json and are named with this prefix. */
 export const CORRUPT_LEDGER_BACKUP_PREFIX = "state.json.corrupt-";
+/**
+ * R136-r2 REV-06: per-backup byte ceiling for protection scanning. Corrupt backups come from
+ * ledgers under the 64 MiB legacy parse cap, so any normal multi-MB backup is scanned in full;
+ * larger or anomalous files fail closed without ever being loaded into memory by readFile.
+ */
+export const CORRUPT_LEDGER_BACKUP_SCAN_MAX_BYTES = 64 * 1024 * 1024;
 
 const ledgerTextPayloadSchema = z.object({
   version: z.literal(1),
@@ -87,16 +93,24 @@ export interface CorruptLedgerBackupTextRefs {
   complete: boolean;
 }
 
+export interface CollectCorruptLedgerBackupOptions {
+  /** Per-file scan ceiling; defaults to CORRUPT_LEDGER_BACKUP_SCAN_MAX_BYTES. */
+  maxBackupBytes?: number;
+}
+
 /**
  * R136 AG-1: tolerant extraction of legal `textRef` values from a possibly damaged corrupt-ledger
  * backup. It deliberately scans the raw JSON text instead of calling JSON.parse/zod: schema-invalid
  * backups, half-written/truncated JSON (as long as the complete 64-hex value is present), pretty
  * printed fragments and extra garbage are all handled without throwing. Only exact lowercase
  * 64-hex values in a `"textRef":"..."` field are protected; everything else is ignored.
+ * R136-r2 REV-01: a complete 64-hex value written just before truncation (EOF or any non-hex
+ * boundary, even when the closing quote was never persisted) is protected as well. The negative
+ * lookahead for any following hex digit keeps longer 65+-hex runs from being partially accepted.
  */
 export function extractLedgerTextRefsFromCorruptBackup(raw: string): Set<string> {
   const refs = new Set<string>();
-  for (const match of raw.matchAll(/"textRef"\s*:\s*"([a-f0-9]{64})"/g)) refs.add(match[1]!);
+  for (const match of raw.matchAll(/"textRef"\s*:\s*"([a-f0-9]{64})(?![0-9a-fA-F])/g)) refs.add(match[1]!);
   return refs;
 }
 
@@ -106,10 +120,21 @@ export function extractLedgerTextRefsFromCorruptBackup(raw: string): Set<string>
  * the caller to fail closed and keep every payload for this GC round. Backups are immutable once
  * renamed, so no lock is needed; a backup removed concurrently simply stops being protected on the
  * next commit.
+ * R136-r2 REV-02/REV-06: any matching name that is a symlink or any other non-regular entry
+ * (directory, junction, socket, ...) fails closed immediately and is never opened or followed.
+ * Regular backups are lstat-checked before reading: a non-regular swapped entry, unreadable file
+ * or one larger than the per-file byte ceiling also returns `complete:false` without readFile.
  */
-export async function collectCorruptLedgerBackupTextRefs(dataDir: string): Promise<CorruptLedgerBackupTextRefs> {
+export async function collectCorruptLedgerBackupTextRefs(
+  dataDir: string,
+  options?: CollectCorruptLedgerBackupOptions,
+): Promise<CorruptLedgerBackupTextRefs> {
   const refs = new Set<string>();
   const dir = resolve(dataDir);
+  const requestedLimit = options?.maxBackupBytes;
+  const maxBackupBytes = typeof requestedLimit === "number" && Number.isFinite(requestedLimit) && requestedLimit >= 0
+    ? Math.floor(requestedLimit)
+    : CORRUPT_LEDGER_BACKUP_SCAN_MAX_BYTES;
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
@@ -117,10 +142,22 @@ export async function collectCorruptLedgerBackupTextRefs(dataDir: string): Promi
     return { refs, complete: false };
   }
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.startsWith(CORRUPT_LEDGER_BACKUP_PREFIX)) continue;
+    if (!entry.name.startsWith(CORRUPT_LEDGER_BACKUP_PREFIX)) continue;
+    // A matching name must be a regular file. Symlinks are never followed; directories/junctions
+    // and unknown dirent types are anomalous protection state -> fail closed instead of skipping.
+    if (entry.isSymbolicLink() || !entry.isFile()) return { refs, complete: false };
+    const full = join(dir, entry.name);
+    let info;
+    try {
+      info = await lstat(full);
+    } catch {
+      return { refs, complete: false };
+    }
+    if (info.isSymbolicLink() || !info.isFile()) return { refs, complete: false };
+    if (info.size > maxBackupBytes) return { refs, complete: false };
     let raw: string;
     try {
-      raw = await readFile(join(dir, entry.name), "utf8");
+      raw = await readFile(full, "utf8");
     } catch {
       // A backup we cannot inspect may reference any payload: fail closed (skip payload deletion).
       return { refs, complete: false };
