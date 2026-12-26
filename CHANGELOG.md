@@ -1,6 +1,6 @@
 # 更新日志
 
-### Unreleased
+### v0.8.8（2026-12-26）
 
 #### 派单 242-AG-r150 / R150：生成错误自动续跑支持 `INVALID_ARGUMENT (code 400)`（独立分支 `feat/r150-auto-continue-invalid-arg-400`，版本保持 `0.8.7`，预发布 `v0.8.8`）
 
