@@ -26,6 +26,13 @@ const genErrorTail = (sessionId) => [
   { method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ agent executor error: generating and executing: A response attempt was discarded due to a generation error\n' } } } },
   { method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Output retries exhausted after 4 attempts' } } } },
 ];
+// R150: agy may surface an API validation error as ordinary assistant text with a normal
+// end_turn. TEST_RUNTIME_INNER_ERROR_TAIL=invalid-argument-400 makes every failing inner
+// "继续" round replay that real stream shape (leading blank line + warning emoji + exact tail).
+const invalidArgumentTail = (sessionId) => [
+  { method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n\n⚠️ INVALID_ARGUMENT (code 400): Request contains an invalid argument.' } } } },
+];
+const innerErrorTailKind = process.env.TEST_RUNTIME_INNER_ERROR_TAIL === 'invalid-argument-400' ? 'invalid-argument-400' : 'gen-retry-exhausted';
 let markedPromptCount = 0;
 const innerErrorRounds = Number(process.env.TEST_RUNTIME_INNER_ERROR_ROUNDS ?? '0') || 0;
 const innerDelayMs = Number(process.env.TEST_RUNTIME_INNER_DELAY_MS ?? '0') || 0;
@@ -73,7 +80,10 @@ input.on('line', (line) => {
     const respond = () => {
       if (runningPrompt !== message.id) return; // cancelled meanwhile
       if (markedPromptCount <= innerErrorRounds) {
-        for (const frame of genErrorTail(message.params?.sessionId ?? 'preserved-native-id')) output({ jsonrpc: '2.0', ...frame });
+        const tailFrames = innerErrorTailKind === 'invalid-argument-400'
+          ? invalidArgumentTail(message.params?.sessionId ?? 'preserved-native-id')
+          : genErrorTail(message.params?.sessionId ?? 'preserved-native-id');
+        for (const frame of tailFrames) output({ jsonrpc: '2.0', ...frame });
       } else if (innerQuotaNotice) {
         output({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: message.params?.sessionId ?? 'preserved-native-id', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: "继续尝试。\n\nYou've reached your quota limit. Resets in 2h3m4s." } } } });
       } else {

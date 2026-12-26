@@ -512,10 +512,22 @@ async function runAcp(resolvedPath) {
   // JSON-RPC id 向同一 sessionId 发内层 session/prompt（"继续"+固定标记）；内层 update
   // 透传进同一外层回合，内层结果结算外层请求。额度/鉴权优先级始终高于续跑；切号闸门
   // 关闭时续跑停靠（不结算、不发内层），中断与续上统一走事务 interrupt 权威路径（v0.7.5）。
+  // R150（预发布 v0.8.8）：同一状态机同时覆盖 agy 把 API 校验错误当作普通助手文本输出的
+  // 情形——`INVALID_ARGUMENT (code 400): Request contains an invalid argument.` 单行尾文本，
+  // 或上游折成“INVALID_ARGUMENT (code 400):” + “Request contains an invalid argument.”
+  // 两行尾文本。判定统一收敛到 classifyAutoContinueError，只返回固定类别标识用于结构化观测。
   const AUTO_CONTINUE_MARKER = '<!-- paseo-agy-auto-continue:v1 -->';
   const AUTO_CONTINUE_INNER_TEXT = `继续\n${AUTO_CONTINUE_MARKER}`;
   const GEN_RETRY_LINE1 = /^(?:\u26a0\uFE0F?\s*)?agent executor error: generating and executing: A response attempt was discarded due to a generation error\.?$/i;
   const GEN_RETRY_LINE2 = /^Output retries exhausted after \d+ attempts\.?$/i;
+  const AUTO_CONTINUE_CATEGORY_GEN_RETRY = 'gen-retry-exhausted';
+  const AUTO_CONTINUE_CATEGORY_INVALID_ARGUMENT = 'invalid-argument-400';
+  // R150 新增尾文本特征（均锚定整行、大小写不敏感、可选 ⚠/⚠️ 与紧随空白）：
+  // 单行：INVALID_ARGUMENT (code 400): Request contains an invalid argument.
+  // 折行：上一非空行 INVALID_ARGUMENT (code 400):? + 末非空行 Request contains an invalid argument.?
+  const INVALID_ARGUMENT_LINE_400 = /^(?:\u26a0\uFE0F?\s*)?INVALID_ARGUMENT\s*\(code\s+400\)\s*:\s*Request contains an invalid argument\.?$/iu;
+  const INVALID_ARGUMENT_HEAD_400 = /^(?:\u26a0\uFE0F?\s*)?INVALID_ARGUMENT\s*\(code\s+400\)\s*:?$/iu;
+  const INVALID_ARGUMENT_BODY_400 = /^Request contains an invalid argument\.?$/iu;
   function clampInt(raw, fallback, min, max) {
     // 空值/空白串先回退：Number('') === 0、Number(null) === 0 会把所有 min === 0 的
     // 整数环境变量误解析为 0（与退避空串过滤同一纪律）。
@@ -551,12 +563,20 @@ async function runAcp(resolvedPath) {
     sendControl({ type: 'auto-continue-event', ...payload });
   }
 
-  // G1：与 isQuotaNotice 相同的代码块围栏纪律。末尾两个非空行（围栏外、原文精确匹配）
-  // 必须依次为 executor 错误行与重试耗尽行；围栏内引用、"> " 前缀、正文中部讨论、
-  // 其后还有任何文本，一律不触发。
-  function isGenRetryExhausted(text) {
-    if (!text) return false;
+  // G1：统一的“可自动续跑的生成/API 尾文本错误”判定。返回固定类别标识
+  // （AUTO_CONTINUE_CATEGORY_*）或 null；绝不返回或记录原文。
+  // 护栏与 isQuotaNotice 相同：未闭合代码块围栏内引用、"> " 前缀、正文中部讨论、其后还有
+  // 任何非空文本，一律不触发。
+  //  - 原两行 GEN_RETRY_LINE1 + GEN_RETRY_LINE2 语义完整保留：最后两个非空行依次匹配即命中
+  //    （与重构前一致，不受中间空行影响）。
+  //  - 新增 INVALID_ARGUMENT (code 400)：必须位于文本最末尾；单行形态的整行必须是最后
+  //    非空行，折行形态的最后两个非空行必须依次为 head + body；且该错误块之前必须是文本
+  //    开头或一个空行——正常回复后空行紧跟错误（真机形态）命中，与前文同段无空行粘连的
+  //    普通散文、正文中引用讨论一律不误触发。
+  function classifyAutoContinueError(text) {
+    if (!text) return null;
     const lines = text.trimEnd().split(/\r?\n/u);
+    // G1 代码块围栏纪律（与 isQuotaNotice 相同）：结尾仍处于未闭合围栏内则整段不判定。
     let fence = null;
     for (const line of lines) {
       const match = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
@@ -564,16 +584,33 @@ async function runAcp(resolvedPath) {
       if (!fence) fence = match[1];
       else if (match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) fence = null;
     }
-    if (fence) return false;
-    let last = null;
-    let prev = null;
+    if (fence) return null;
+    // 取最后两个非空行（保留物理行号，供空行边界检查）。
+    let lastIdx = -1;
+    let prevIdx = -1;
     for (let i = lines.length - 1; i >= 0; i--) {
       if (!lines[i].trim()) continue;
-      if (last === null) { last = lines[i]; continue; }
-      prev = lines[i];
+      if (lastIdx === -1) { lastIdx = i; continue; }
+      prevIdx = i;
       break;
     }
-    return last !== null && prev !== null && GEN_RETRY_LINE2.test(last) && GEN_RETRY_LINE1.test(prev);
+    if (lastIdx === -1) return null;
+    const last = lines[lastIdx];
+    const prev = prevIdx === -1 ? null : lines[prevIdx];
+    // 既有两行特征：匹配语义逐字保持。
+    if (prev !== null && GEN_RETRY_LINE2.test(last) && GEN_RETRY_LINE1.test(prev)) return AUTO_CONTINUE_CATEGORY_GEN_RETRY;
+    // 错误块起始行之前必须是文本开头或空行，拒绝与前文同段无空行粘连的散文。
+    const startsAtBlankBoundary = (index) => index === 0 || !lines[index - 1].trim();
+    if (INVALID_ARGUMENT_LINE_400.test(last) && startsAtBlankBoundary(lastIdx)) return AUTO_CONTINUE_CATEGORY_INVALID_ARGUMENT;
+    if (prev !== null && INVALID_ARGUMENT_HEAD_400.test(prev) && INVALID_ARGUMENT_BODY_400.test(last) && startsAtBlankBoundary(prevIdx)) {
+      return AUTO_CONTINUE_CATEGORY_INVALID_ARGUMENT;
+    }
+    return null;
+  }
+
+  // 兼容既有内部命名/调用语义：命中任一可自动续跑的生成/API 尾文本特征即返回 true。
+  function isGenRetryExhausted(text) {
+    return classifyAutoContinueError(text) !== null;
   }
 
   function injectNotice(sessionId, text) {
@@ -607,7 +644,7 @@ async function runAcp(resolvedPath) {
   function abortContinuation(sid, reason) {
     const ctx = continuations.get(sid);
     if (!ctx || ctx.settled) return;
-    autoContinueLog('abort', { sessionId: sid, count: ctx.count, phase: ctx.phase, reason });
+    autoContinueLog('abort', { sessionId: sid, count: ctx.count, phase: ctx.phase, reason, category: ctx.category });
     if (ctx.phase === 'inner' && !ended && !closing) {
       ctx.aborted = true;
       writeChild(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } })}\n`);
@@ -626,7 +663,7 @@ async function runAcp(resolvedPath) {
     ctx.phase = 'backoff';
     const delay = autoContinueConfig.backoffMs[Math.min(ctx.count - 1, autoContinueConfig.backoffMs.length - 1)];
     injectNotice(sid, `\n\n> [自动续跑 ${ctx.count}/${autoContinueConfig.maxPerTurn}] 检测到生成重试耗尽，${Math.round(delay / 1000)} 秒后自动继续…\n`);
-    autoContinueLog('backoff', { sessionId: sid, count: ctx.count, backoffMs: delay });
+    autoContinueLog('backoff', { sessionId: sid, count: ctx.count, backoffMs: delay, category: ctx.category });
     ctx.timer = setTimeout(() => {
       ctx.timer = null;
       if (ctx.settled) return;
@@ -649,7 +686,7 @@ async function runAcp(resolvedPath) {
   function enterDocked(ctx) {
     ctx.phase = 'docked';
     injectNotice(ctx.sessionId, `\n\n> [自动续跑 ${ctx.count}/${autoContinueConfig.maxPerTurn}] 检测到生成重试耗尽，切号闸门关闭中，已停靠等待事务中断或闸门重开…\n`);
-    autoContinueLog('dock', { sessionId: ctx.sessionId, count: ctx.count, reason: 'gate-blocked' });
+    autoContinueLog('dock', { sessionId: ctx.sessionId, count: ctx.count, reason: 'gate-blocked', category: ctx.category });
   }
 
   function resumeDockedContinuations() {
@@ -677,7 +714,7 @@ async function runAcp(resolvedPath) {
       isInner: true,
     });
     writeChild(`${JSON.stringify({ jsonrpc: '2.0', id: ctx.innerId, method: 'session/prompt', params: { sessionId: sid, prompt: [{ type: 'text', text: AUTO_CONTINUE_INNER_TEXT }] } })}\n`);
-    autoContinueLog('inner', { sessionId: sid, count: ctx.count });
+    autoContinueLog('inner', { sessionId: sid, count: ctx.count, category: ctx.category });
     publish();
   }
 
@@ -690,17 +727,18 @@ async function runAcp(resolvedPath) {
     if (!autoContinueConfig.enabled || closing || ended) return false;
     if (req.noticeExcluded || req.noticeOverflow) return false;
     if (isQuotaError(frame) || isQuotaNotice(frame, req)) return false;
-    if (!isGenRetryExhausted(req.noticeText)) return false;
+    const category = classifyAutoContinueError(req.noticeText);
+    if (!category) return false;
     if (continuations.has(sid)) return false;
     const now = Date.now();
     if (!windowAllows(sid, now)) {
       injectNotice(sid, '\n\n> [自动续跑] 已停止自动续跑（10 分钟内续跑次数超过熔断阈值），请手动处理。\n');
-      autoContinueLog('breaker', { sessionId: sid });
+      autoContinueLog('breaker', { sessionId: sid, category });
       return false;
     }
     const ctx = {
       sessionId: sid, outerKey: reqKey, outerId: frame.id,
-      count: 1, phase: 'backoff', timer: null, abortTimer: null,
+      count: 1, phase: 'backoff', timer: null, abortTimer: null, category,
       innerKey: null, innerId: null, settled: false, aborted: false,
     };
     continuationWindow.get(sid).push(now);
@@ -721,32 +759,34 @@ async function runAcp(resolvedPath) {
     }
     if (frame.error) {
       // 内层额度/鉴权错误：原样以错误结算外层，额度机制（v0.7.3）接管。
-      autoContinueLog('settle', { sessionId: ctx.sessionId, count: ctx.count, result: 'error' });
+      autoContinueLog('settle', { sessionId: ctx.sessionId, count: ctx.count, result: 'error', category: ctx.category });
       settleOuter(ctx, frame);
       return;
     }
     const stopReason = frame.result?.stopReason;
+    const innerCategory = classifyAutoContinueError(req.noticeText);
     if (stopReason === 'end_turn' && !req.noticeExcluded && !blocked && !closing &&
-        isGenRetryExhausted(req.noticeText)) {
+        innerCategory) {
       if (ctx.count >= autoContinueConfig.maxPerTurn) {
         injectNotice(ctx.sessionId, `\n\n> [自动续跑] 已停止自动续跑（已达单回合上限 ${autoContinueConfig.maxPerTurn} 次），请手动处理。\n`);
-        autoContinueLog('stop', { sessionId: ctx.sessionId, count: ctx.count, reason: 'max-per-turn' });
+        autoContinueLog('stop', { sessionId: ctx.sessionId, count: ctx.count, reason: 'max-per-turn', category: innerCategory });
         settleOuter(ctx, frame);
         return;
       }
       if (!windowAllows(ctx.sessionId, Date.now())) {
         injectNotice(ctx.sessionId, '\n\n> [自动续跑] 已停止自动续跑（10 分钟内续跑次数超过熔断阈值），请手动处理。\n');
-        autoContinueLog('stop', { sessionId: ctx.sessionId, count: ctx.count, reason: 'breaker' });
+        autoContinueLog('stop', { sessionId: ctx.sessionId, count: ctx.count, reason: 'breaker', category: innerCategory });
         settleOuter(ctx, frame);
         return;
       }
+      ctx.category = innerCategory;
       ctx.count += 1;
       continuationWindow.get(ctx.sessionId).push(Date.now());
       if (blocked) enterDocked(ctx);
       else startBackoff(ctx, ctx.sessionId);
       return;
     }
-    autoContinueLog('settle', { sessionId: ctx.sessionId, count: ctx.count, result: stopReason ?? 'unknown' });
+    autoContinueLog('settle', { sessionId: ctx.sessionId, count: ctx.count, result: stopReason ?? 'unknown', category: ctx.category });
     settleOuter(ctx, frame);
   }
 

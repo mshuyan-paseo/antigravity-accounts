@@ -522,3 +522,51 @@ test('R59/R60: WinCred 1312 结构化凭据提示——桌面与 390 宽移动�
     await page.close();
   }
 });
+
+test('R150: 自动续跑开关文案在 390 宽真实布局中完整展示 INVALID_ARGUMENT (code 400) 等可重试生成/请求错误', { timeout: 60000 }, async () => {
+  const { page, errors } = await openPage('settings', { width: 390, height: 844 });
+  const snapshot = (enabled, revision) => ({
+    ...liveSnapshot(),
+    revision,
+    quotaAutomation: { enabled: true, status: 'watching', checkedAt: new Date().toISOString() },
+    autoContinue: { enabled, maxPerTurn: 3, breakerMax: 6 },
+  });
+  const enabledCopy = '生成重试耗尽、INVALID_ARGUMENT (code 400) 等可重试生成/请求错误时在回合内自动继续（每回合最多 3 次，10 分钟超 6 次熔断）';
+  const disabledCopy = '开启后生成重试耗尽、INVALID_ARGUMENT (code 400) 等可重试生成/请求错误会自动继续，无需手动发“继续”';
+  const geometry = (el) => {
+    const rect = el.getBoundingClientRect();
+    return {
+      width: rect.width, height: rect.height, left: rect.left, right: rect.right,
+      scrollHeight: el.scrollHeight, clientHeight: el.clientHeight,
+    };
+  };
+
+  await seed(page, snapshot(true, 20));
+  await mount(page);
+  await page.getByText('生成错误自动续跑', { exact: true }).waitFor({ state: 'visible' });
+  const enabled = page.getByText(enabledCopy, { exact: true });
+  await enabled.waitFor({ state: 'visible' });
+  await enabled.scrollIntoViewIfNeeded();
+  const enabledGeo = await enabled.evaluate(geometry);
+  assert.ok(enabledGeo.width > 0 && enabledGeo.height > 0, `enabled auto-continue copy is pixel-visible: ${JSON.stringify(enabledGeo)}`);
+  assert.ok(enabledGeo.left >= 0 && enabledGeo.right <= 390.5, `enabled auto-continue copy stays inside the 390 viewport: ${JSON.stringify(enabledGeo)}`);
+  assert.ok(enabledGeo.scrollHeight <= enabledGeo.clientHeight + 1, `enabled auto-continue copy is not clipped by the line clamp: ${JSON.stringify(enabledGeo)}`);
+  const enabledOverflow = await page.evaluate(() => ({
+    docScrollWidth: document.documentElement.scrollWidth,
+    docClientWidth: document.documentElement.clientWidth,
+  }));
+  assert.ok(enabledOverflow.docScrollWidth <= enabledOverflow.docClientWidth + 1, `enabled state has no horizontal overflow: ${JSON.stringify(enabledOverflow)}`);
+  await shot(page, 'r150-auto-continue-enabled-copy-390.png');
+
+  await page.evaluate((next) => window.fixture.pushStatus(next), snapshot(false, 21));
+  const disabled = page.getByText(disabledCopy, { exact: true });
+  await disabled.waitFor({ state: 'visible' });
+  await disabled.scrollIntoViewIfNeeded();
+  const disabledGeo = await disabled.evaluate(geometry);
+  assert.ok(disabledGeo.width > 0 && disabledGeo.height > 0, `disabled auto-continue copy is pixel-visible: ${JSON.stringify(disabledGeo)}`);
+  assert.ok(disabledGeo.left >= 0 && disabledGeo.right <= 390.5, `disabled auto-continue copy stays inside the 390 viewport: ${JSON.stringify(disabledGeo)}`);
+  assert.ok(disabledGeo.scrollHeight <= disabledGeo.clientHeight + 1, `disabled auto-continue copy is not clipped by the line clamp: ${JSON.stringify(disabledGeo)}`);
+  await shot(page, 'r150-auto-continue-disabled-copy-390.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});

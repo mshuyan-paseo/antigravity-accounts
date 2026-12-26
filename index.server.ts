@@ -687,7 +687,8 @@ export default function contribute(server: PluginServerContext) {
     },
     onAutoContinueEvent: (event) => {
       // v0.7.4 G5：provider stderr 不被宿主捕获，续跑可观测性经控制通道落到插件日志。
-      // 字段仅 agentId/native sessionId/次数/退避/结果/原因，不含凭据与邮箱。
+      // 字段仅 agentId/native sessionId/次数/退避/结果/原因，以及 R150 的固定错误类别 category
+      // （gen-retry-exhausted / invalid-argument-400），不含助手原文、凭据与邮箱。
       // AG-07：成功/中性进度走 stdout info，仅 abort/breaker/error 走 warn/error。
       emitPluginLog(autoContinueLogChannel(event), "[antigravity-accounts] auto-continue " + JSON.stringify(event));
     },

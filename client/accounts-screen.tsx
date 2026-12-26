@@ -1095,10 +1095,10 @@ function ActiveHeroCard({
                   <View style={[styles.dot, { backgroundColor: autoContinue.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted }]} />
                   <Text style={styles.autoTitle}>生成错误自动续跑</Text>
                 </View>
-                <Text style={styles.muted} numberOfLines={2}>
+                <Text style={styles.muted} numberOfLines={4}>
                   {autoContinue.enabled
-                    ? `生成重试耗尽时在回合内自动继续（每回合最多 ${autoContinue.maxPerTurn} 次，10 分钟超 ${autoContinue.breakerMax} 次熔断）`
-                    : "开启后生成重试耗尽将自动继续，无需手动发“继续”"}
+                    ? `生成重试耗尽、INVALID_ARGUMENT (code 400) 等可重试生成/请求错误时在回合内自动继续（每回合最多 ${autoContinue.maxPerTurn} 次，10 分钟超 ${autoContinue.breakerMax} 次熔断）`
+                    : "开启后生成重试耗尽、INVALID_ARGUMENT (code 400) 等可重试生成/请求错误会自动继续，无需手动发“继续”"}
                 </Text>
               </View>
               <Pressable

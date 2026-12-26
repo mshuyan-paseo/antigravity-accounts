@@ -425,10 +425,12 @@ test("R136 AG-2: OVERVIEW present-tense narrative reports v0.8.6, R98 560 shared
   const manifest = JSON.parse(await readFile(join(repoRoot, "paseo-plugin.json"), "utf8")) as { description: string; requirements: { paseo: string } };
   const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8")) as { version: string };
 
-  // Released/current state: version and host floor remain v0.8.6 / >=0.22.4.
-  assert.equal(pkg.version, "0.8.6", "R136 never bumps the package version");
+  // Released/current state: package.json is the released-version authority and the manifest
+  // description tracks it. v0.8.7 shipped after R136, so pinning the literal 0.8.6 here drifted;
+  // keep the released-version contract without hard-coding a superseded release number.
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, "package version is a stable released version");
   assert.equal(manifest.requirements.paseo, ">=0.22.4");
-  assert.match(manifest.description, /^v0\.8\.6\b/);
+  assert.ok(manifest.description.startsWith(`v${pkg.version} `), "manifest description tracks the released package version");
   assert.ok(overview.includes("当前发布 `v0.8.6`"), "OVERVIEW opens with the present released version");
   assert.ok(overview.includes("`requirements.paseo` 现时态底线为 `>=0.22.4`"), "OVERVIEW current host floor is >=0.22.4");
 
@@ -443,16 +445,20 @@ test("R136 AG-2: OVERVIEW present-tense narrative reports v0.8.6, R98 560 shared
   assert.equal(overview.includes("版本仍 `0.8.5`"), false, "OVERVIEW no longer claims the current version is still 0.8.5");
   assert.ok(overview.includes("历史交付记录：交付时版本为 `0.8.5`，相关修复已随 `v0.8.6` 发布"), "R114 paragraphs are explicitly historical and released in v0.8.6");
 
-  // Single version-history source: root CHANGELOG owns the top Unreleased section; OVERVIEW has no such heading.
+  // Single version-history source: root CHANGELOG owns the version history; OVERVIEW has no such heading.
   const overviewLines = overview.split(/\r?\n/);
   assert.deepEqual(overviewLines.filter((line) => /^#{2,3}\s+Unreleased\b/i.test(line)), [], "OVERVIEW must not keep a heading-based Unreleased section");
   const changelogLines = changelog.split(/\r?\n/);
-  const firstUnreleased = changelogLines.findIndex((line) => /^### Unreleased\s*$/.test(line));
-  const firstReleased = changelogLines.findIndex((line) => /^### v\d+\.\d+\.\d+/.test(line));
-  assert.ok(firstUnreleased >= 0, "CHANGELOG records R136 unpublished changes under ### Unreleased");
-  assert.ok(firstReleased > firstUnreleased, "### Unreleased sits at the top of CHANGELOG before released sections");
-  assert.ok(changelogLines.indexOf("# 更新日志") < firstUnreleased);
-  const unreleasedSection = changelogLines.slice(firstUnreleased, firstReleased).join("\n");
-  for (const tag of ["AG-1", "AG-2", "AG-3"]) assert.ok(unreleasedSection.includes(tag), `Unreleased section documents ${tag}`);
-  assert.ok(unreleasedSection.includes("242-AG-r136"), "Unreleased section names this dispatch");
+  const isVersionHeading = (line: string) => /^### (?:Unreleased\s*$|v\d+\.\d+\.\d+)/.test(line);
+  const firstVersionSection = changelogLines.findIndex(isVersionHeading);
+  assert.ok(firstVersionSection > 0, "CHANGELOG keeps its version sections after the title");
+  assert.ok(changelogLines.indexOf("# 更新日志") < firstVersionSection);
+  // R136 originally landed under ### Unreleased; release v0.8.7 promoted that heading to v0.8.7.
+  // Look up the R136 section by content so the regression stays valid in either pre- or post-release state.
+  const r136Start = changelogLines.findIndex((line) => line.includes("派单 242-AG-r136 / R136"));
+  assert.ok(r136Start >= 0, "CHANGELOG retains the R136 delivery section");
+  const nextSection = changelogLines.findIndex((line, index) => index > r136Start && isVersionHeading(line));
+  const r136Section = changelogLines.slice(r136Start, nextSection === -1 ? undefined : nextSection).join("\n");
+  for (const tag of ["AG-1", "AG-2", "AG-3"]) assert.ok(r136Section.includes(tag), `R136 section documents ${tag}`);
+  assert.ok(r136Section.includes("242-AG-r136"), "R136 section names this dispatch");
 });

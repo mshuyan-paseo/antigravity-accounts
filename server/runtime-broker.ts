@@ -62,6 +62,8 @@ export interface AutoContinueEvent {
   phase?: string;
   reason?: string;
   result?: string;
+  /** R150: static error-family id (e.g. "invalid-argument-400"), never raw assistant text. */
+  category?: string;
 }
 
 /**
@@ -543,6 +545,7 @@ export class RuntimeBroker {
             ...(typeof msg.phase === "string" && msg.phase.length <= 16 ? { phase: msg.phase } : {}),
             ...(typeof msg.reason === "string" && msg.reason.length <= 64 ? { reason: msg.reason } : {}),
             ...(typeof msg.result === "string" && msg.result.length <= 32 ? { result: msg.result } : {}),
+            ...(typeof msg.category === "string" && /^[a-z0-9-]{1,32}$/.test(msg.category) ? { category: msg.category } : {}),
           });
         }
         return;
