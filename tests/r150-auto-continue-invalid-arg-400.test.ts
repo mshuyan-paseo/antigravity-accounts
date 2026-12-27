@@ -355,13 +355,25 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   // release.mjs promotes only a bare `### Unreleased` line; G1-MASTER-02 forbids that heading in OVERVIEW.md.
   const changelogLines = changelog.split(/\r?\n/);
   const firstHeading = changelogLines.findIndex((line) => line.startsWith("### "));
-  assert.equal(changelogLines[firstHeading], "### Unreleased", "CHANGELOG opens with a strict bare Unreleased heading");
-  assert.equal(/^### Unreleased$/.test(changelogLines[firstHeading]!), true, "no trailing parenthetical or annotation after Unreleased");
-  const releasedIndex = changelogLines.findIndex((line) => /^### v\d+\.\d+\.\d+/.test(line));
-  assert.ok(firstHeading >= 0 && releasedIndex > firstHeading, "Unreleased sits before released version sections");
-  const unreleased = changelogLines.slice(firstHeading, releasedIndex).join("\n");
-  assert.ok(unreleased.includes("R150") && unreleased.includes("INVALID_ARGUMENT (code 400)"), "Unreleased records the R150 change");
-  assert.deepEqual(overview.split(/\r?\n/).filter((line) => /^#{2,3}\s+Unreleased\b/i.test(line)), [], "OVERVIEW keeps no heading-based Unreleased section");
+  assert.ok(firstHeading >= 0, "CHANGELOG has a version heading");
+  assert.ok(/^### (?:Unreleased|v\d+\.\d+\.\d+)$/.test(changelogLines[firstHeading]!), "CHANGELOG opens with a strict bare Unreleased or released version heading");
+  const sectionHeads = changelogLines.map((line, index) => ({ line, index })).filter(({ line }) => /^### (?:Unreleased|v\d+\.\d+\.\d+)/.test(line));
+  assert.ok(sectionHeads.length > 0, "CHANGELOG carries version history sections");
+  const unreleasedHead = sectionHeads.find(({ line }) => line === "### Unreleased");
+  const releasedHeads = sectionHeads.filter(({ line }) => /^### v\d+\.\d+\.\d+/.test(line));
+  assert.ok(releasedHeads.length > 0, "CHANGELOG carries released version sections");
+  if (unreleasedHead) assert.ok(unreleasedHead.index < releasedHeads[0]!.index, "Unreleased sits before released version sections");
+  // R150 shipped in v0.8.8. Accept the change record in a reopened Unreleased section or in the released
+  // v0.8.8 section that promoted it, without weakening the requirement that the single history source records it.
+  const r150Section = sectionHeads.find(({ index } ) => {
+    const next = sectionHeads.find((h) => h.index > index);
+    const body = changelogLines.slice(index, next ? next.index : undefined).join("\n");
+    return body.includes("R150") && body.includes("INVALID_ARGUMENT (code 400)");
+  });
+  assert.ok(r150Section, "Unreleased or the released v0.8.8 section records the R150 change");
+  const overviewHasNoUnreleased = overview.split(/\r?\n/).filter((line) => /^#{2,3}\s+Unreleased\b/i.test(line));
+  assert.deepEqual(overviewHasNoUnreleased, [], "OVERVIEW keeps no heading-based Unreleased section");
   assert.ok(requirements.includes("### REQ-36："), "REQUIREMENTS records the R150 requirement entry");
+
   assert.ok(requirements.includes("INVALID_ARGUMENT (code 400)"), "REQUIREMENTS describes the new matched error");
 });

@@ -1,5 +1,13 @@
 # 更新日志
 
+### Unreleased
+
+#### 派单 242-R141 / R141：r15 共享脱敏母版、统一向量与发布门禁同步（分支 `chore/r141-sync-gates`，基于 `main` `19f07569`，2026-12-27，不升版本号、不发版）
+
+- **权威母版与统一向量**：经母仓 `node scripts/sync-gates.mjs --apply --repos antigravity-accounts` 精准同步，`shared/private-text-redaction.ts` 对齐 R141 r15 晋升母版（`8f8986c1`，LF 287,019 B，SHA-256 `b3781963ebe1a7f1499e0ac3f20822ee302c7f64422faff2eb8635321c5b7646`），修复 URL 密码脱敏泄漏等，隐私默认零放宽；`tests/fixtures/path-redaction-vectors.json` 对齐 1,892 条统一向量（LF 619,511 B，SHA-256 `32d41b4f0b0aaafaa7ffbdff4da8b608f526ac70a7a36cb358a4187ab6884264`）。
+- **发布门禁模板**：`scripts/release.mjs`（22,541 B，SHA-256 `e9030585addf208c9697b5cc21351a64438b8be6285352a2e2c8894af4ad9ccb`）与 `scripts/release-selftest.mjs`（35,833 B，SHA-256 `23353302b15008be1c13ee1ec34a5a3ebb95c3febaa7385b337a4be484e162d6`）同步到 `8f8986c1` 模板（发布脚本补齐目标版本树检查等发布前校验）。
+- **桥接折行固定点与嵌入 runtime 重建**：R141 r15 新向量暴露 `runtime/agy-bridge.mjs` 在脱敏后折叠换行/空白时可能形成首遍未见的新 `"@host"` 提及，导致 `redactDiagnostic`/`sanitizeLogText` 二次调用继续变化；两漏斗改为先按母版脱敏并折叠为单行，再对折叠结果走同一幂等共享漏斗一遍，恢复显示/日志幂等并采用更严格的 fail-closed 遮蔽（既有单行日志/正常输出不变，受影响仅为空白折行新形成的提及；新增测试逐条固定更强输出）。`npm run generate:runtime`（`node scripts/embed-runtime.mjs`）重建 `runtime/private-text-redaction.mjs`（287,121 B，SHA-256 `e99081f118c6316d316f351a9dd08ff3fc816ffcea36e7c1dbaa70893d9da6b0`）、`runtime/agy-bridge.mjs`（84,979 B，SHA-256 `ca33bada6ea64f52529233381596df8d540823c39233630b679df9d4a678595b`）与 `server/runtime-assets.generated.ts`（424,838 B，SHA-256 `184c0a307935839c14dd3f3ebb1916e016faee01a005bd868fd9f87abbb13e4d`）；`node scripts/embed-runtime.mjs --check` 退出 0。运行时代码随母版及桥接折行固定点处理改变，需随下一次正式发版生效。
+
 ### v0.8.8（2026-12-26）
 
 #### 派单 242-AG-r150 / R150：生成错误自动续跑支持 `INVALID_ARGUMENT (code 400)`（独立分支 `feat/r150-auto-continue-invalid-arg-400`，版本保持 `0.8.7`，预发布 `v0.8.8`）
