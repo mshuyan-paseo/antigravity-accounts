@@ -345,13 +345,14 @@ test("R198-v5 ②: k 默认 14、钳位 [4,25]，同一连续清洁段内自段�
   assert.equal(afterRebound.changed, true);
   assert.ok(Math.abs(afterRebound.samples[0]!.sample - 9.0) < 1e-9, "0.18/0.02=9.0 from rebased 0.90/0.78");
 
-  // Unclean reading breaks the segment; out-of-order clean reading rebases immediately.
+  // Unclean reading breaks the segment; out-of-order reading drops key conservatively (next fresh reading starts new segment).
   const calBreak = new KCalibrator();
   calBreak.observe("acct-u", q(0.80, 0.70, t0));
   assert.equal(calBreak.observe("acct-u", makeQuota(0.79, 0.69, { fetchedAt: t0 + 5 * MINUTE, r5h: null, rWeekly: NOW + 48 * HOUR })).changed, false);
   assert.equal(calBreak.observe("acct-u", q(0.50, 0.68, t0 + 10 * MINUTE)).changed, false, "first clean reading after unclean break becomes baseline");
-  assert.equal(calBreak.observe("acct-u", q(0.60, 0.66, t0 + 8 * MINUTE)).changed, false, "out-of-order clean reading rebases");
-  const afterOOO = calBreak.observe("acct-u", q(0.45, 0.64, t0 + 15 * MINUTE));
+  assert.equal(calBreak.observe("acct-u", q(0.60, 0.66, t0 + 8 * MINUTE)).changed, false, "out-of-order reading drops segment key");
+  assert.equal(calBreak.observe("acct-u", q(0.45, 0.64, t0 + 15 * MINUTE)).changed, false, "first fresh reading after out-of-order drop becomes new segmentStart");
+  const afterOOO = calBreak.observe("acct-u", q(0.30, 0.62, t0 + 20 * MINUTE));
   assert.equal(afterOOO.changed, true);
   assert.ok(Math.abs(afterOOO.samples[0]!.sample - 7.5) < 1e-9);
 

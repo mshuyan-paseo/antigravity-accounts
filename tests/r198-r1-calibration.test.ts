@@ -95,15 +95,21 @@ test("R198-r1 必修-1: 不清洁读数断段并清除旧基线，下一清洁�
   assert.equal(calF.snapshot()[KEY], undefined);
 });
 
-test("R198-r1 必修-1: 乱序（observedAt 不晚于基线）立即以该清洁读数为新基线重启计量", () => {
+test("R198-r1 必修-1: 乱序（observedAt 不晚于 lastObserved）保守断段删除 key 且不作基线，后续新鲜读数起新段", () => {
   const cal = new KCalibrator();
   cal.observe("acct", q(0.80, 0.70, NOW + 10 * MIN));
-  // Older clean reading arrives late: baseline must become this reading (0.60/0.66), not stay 0.80/0.70.
+  // Older clean reading arrives late: conservative policy drops segment key and does NOT use stale reading as baseline.
   const outOfOrder = cal.observe("acct", q(0.60, 0.66, NOW + 5 * MIN));
   assert.equal(outOfOrder.changed, false);
-  const next = cal.observe("acct", q(0.45, 0.64, NOW + 15 * MIN));
-  assert.equal(next.changed, true, "later clean reading measures from the out-of-order rebased reading");
-  assert.ok(Math.abs(next.samples[0]!.sample - 7.5) < 1e-9, `expected 0.15/0.02=7.5 from 0.60/0.66, got ${next.samples[0]?.sample}`);
+  assert.equal(cal.snapshot()[KEY], undefined);
+  // First fresh reading after drop establishes new segmentStart (no sampling against the stale out-of-order reading).
+  const freshStart = cal.observe("acct", q(0.55, 0.65, NOW + 15 * MIN));
+  assert.equal(freshStart.changed, false);
+  assert.equal(cal.snapshot()[KEY], undefined);
+  // Next clean decline measures strictly from freshStart (0.55/0.65 -> 0.40/0.63 => 0.15/0.02 = 7.5).
+  const next = cal.observe("acct", q(0.40, 0.63, NOW + 20 * MIN));
+  assert.equal(next.changed, true, "subsequent clean decline measures from the fresh post-drop segmentStart");
+  assert.ok(Math.abs(next.samples[0]!.sample - 7.5) < 1e-9, `expected 0.15/0.02=7.5 from 0.55/0.65, got ${next.samples[0]?.sample}`);
 });
 
 test("R198-r1 必修-1: 仅单窗达到阈值时不采样也不丢基线，两窗同段累计同时达阈值才采样一次", () => {

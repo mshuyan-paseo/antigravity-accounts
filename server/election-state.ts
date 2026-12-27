@@ -26,6 +26,16 @@ export class ExternalBurnTracker {
   readonly #lastBurn = new Map<string, number>();
 
   observe(accountId: string, quota: NormalizedAccountQuota, now: number, activeAccountId: string | null | undefined): void {
+    if (activeAccountId && accountId === activeAccountId) {
+      // R198 r2 建议-1：本机活跃期间不把本地消耗写进滚动样本，并清空该账号旧滚动样本与旧外部烧号标记，
+      // 避免切走后小幅变化借本地活跃期峰值被误标为外部烧号。
+      const prefix = `${accountId}\0`;
+      for (const key of [...this.#windows.keys()]) {
+        if (key.startsWith(prefix)) this.#windows.delete(key);
+      }
+      this.#lastBurn.delete(accountId);
+      return;
+    }
     if (quota.forbidden || quota.restricted) return;
     for (const group of quota.groups) {
       const s = group.w5h?.remaining;
@@ -46,8 +56,7 @@ export class ExternalBurnTracker {
       const dropFromRecentMax = samples.length ? maxShort - s : 0;
       const realDecline = lastShort !== undefined && s < lastShort - 1e-9;
       if (realDecline && dropFromRecentMax >= EXTERNAL_BURN_SHORT_DROP - 1e-12) {
-        // Only non-local-active accounts count as external burn; local activity is expected.
-        if (!activeAccountId || accountId !== activeAccountId) this.#lastBurn.set(accountId, now);
+        this.#lastBurn.set(accountId, now);
       }
       samples.push({ at: now, short: s });
       prev.samples = samples;

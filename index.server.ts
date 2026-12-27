@@ -602,6 +602,15 @@ export default function contribute(server: PluginServerContext) {
   let lastManualSwitchRuntime: number | null = null;
   // Monotonic epoch bumped by real turn end / manual switch / cold toggle; in-flight cold decisions carry it.
   let coldIdleGeneration = 0;
+  // R198 r2 建议-2：回退路径 target-fallback 的 switch 审计暂存，仅在最终提交 ready 后记一次。
+  let pendingFallbackAudit: {
+    targetAccountId: string;
+    decision: ElectionDecision;
+    currentAccountId: string;
+    currentQuota: NormalizedAccountQuota | undefined;
+    excludedAccountIds: string[];
+  } | null = null;
+  let lastAuditedFallbackTxId: string | null = null;
   let lastColdProbeAt = 0;
   let lastCandidateSampleAt = 0;
   let lastActivePollAt = 0;
@@ -1076,10 +1085,24 @@ export default function contribute(server: PluginServerContext) {
       emitElectionLog(excludeBaseId, sampleSummary ?? electionExitSummary(cachedCandidates, "fast-path"), decision.reasonCode, decision);
       emitDecisionAudit(decision, excludeBaseId, priorAuditQuota);
 
-      await recordElectionAudit(decision, excludeBaseId, priorAuditQuota, "target-fallback", excludedAccountIds);
-      if (decision.action !== "switch" || !decision.targetAccountId) return null;
+      if (decision.action !== "switch" || !decision.targetAccountId) {
+        pendingFallbackAudit = null;
+        await recordElectionAudit(decision, excludeBaseId, priorAuditQuota, "target-fallback", excludedAccountIds);
+        return null;
+      }
       const target = quotaStore.getAccount(decision.targetAccountId);
-      if (!target || quotaStore.getUnavailability(target.id)) return null;
+      if (!target || quotaStore.getUnavailability(target.id)) {
+        pendingFallbackAudit = null;
+        return null;
+      }
+      // R198 r2 建议-2：可用性检查通过后仅暂存，待事务最终提交 ready 后再记一次 target-fallback 审计。
+      pendingFallbackAudit = {
+        targetAccountId: target.id,
+        decision,
+        currentAccountId: excludeBaseId,
+        currentQuota: priorAuditQuota,
+        excludedAccountIds: [...excludedAccountIds],
+      };
       return {
         accountId: target.id,
         email: target.email,
@@ -1102,6 +1125,22 @@ export default function contribute(server: PluginServerContext) {
       notifySubscribers();
       // 229-3：唯一发布者从已提交账本投影闸门/守卫/lastSwitch。
       publisher.republish();
+      const settledTx = engine.transaction;
+      if (
+        settledTx &&
+        settledTx.phase === "ready" &&
+        pendingFallbackAudit &&
+        settledTx.accountId === pendingFallbackAudit.targetAccountId &&
+        settledTx.id !== lastAuditedFallbackTxId
+      ) {
+        const staged = pendingFallbackAudit;
+        pendingFallbackAudit = null;
+        lastAuditedFallbackTxId = settledTx.id;
+        void recordElectionAudit(staged.decision, staged.currentAccountId, staged.currentQuota, "target-fallback", staged.excludedAccountIds)
+          .catch((error) => logAsyncFailure("fallback audit failed", error));
+      } else if (settledTx && settledTx.phase === "canceled") {
+        pendingFallbackAudit = null;
+      }
     },
     onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
   });
