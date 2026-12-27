@@ -356,7 +356,9 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   const changelogLines = changelog.split(/\r?\n/);
   const firstHeading = changelogLines.findIndex((line) => line.startsWith("### "));
   assert.ok(firstHeading >= 0, "CHANGELOG has a version heading");
-  assert.ok(/^### (?:Unreleased|v\d+\.\d+\.\d+)$/.test(changelogLines[firstHeading]!), "CHANGELOG opens with a strict bare Unreleased or released version heading");
+  // release.mjs promotes a bare `### Unreleased` to `### vX.Y.Z（YYYY-MM-DD）` on the target tree; accept the
+  // exact pre-release or promoted-release heading shapes while still rejecting annotations/trailing text.
+  assert.ok(/^### (?:Unreleased|v\d+\.\d+\.\d+（\d{4}-\d{2}-\d{2}）)$/.test(changelogLines[firstHeading]!), "CHANGELOG opens with a strict bare Unreleased or release-promoted dated version heading");
   const sectionHeads = changelogLines.map((line, index) => ({ line, index })).filter(({ line }) => /^### (?:Unreleased|v\d+\.\d+\.\d+)/.test(line));
   assert.ok(sectionHeads.length > 0, "CHANGELOG carries version history sections");
   const unreleasedHead = sectionHeads.find(({ line }) => line === "### Unreleased");
