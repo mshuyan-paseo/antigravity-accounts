@@ -1,14 +1,22 @@
 # 更新日志
 
-## Unreleased
+### v0.9.0（2026-12-27）
 
-#### R198 · antigravity-accounts v5 通用无分档公式改造（分支 `feat/r198-ag-formula-v5`，基线 `19f0756915be2871890d577d7e1facc92f58dc95` / v0.8.8，版本保持 `0.8.8`）
+#### R198 · antigravity-accounts v5 通用无分档公式改造（分支 `feat/r198-ag-formula-v5`，已合入 `origin/main` v0.8.9（`3f510ead8ca5679408178069e614002c501f8eca`，保留 v0.8.9 全部功能/测试），版本升至 `0.9.0`）
 
 - **职责拆分**：新增纯计算模块 `server/election-scoring.ts`（唯一公式 `Score(i)=max(0,1-c/R_eff)*(1/(T_eff+T0))*(1+β·u)`，`c=0.10`、`T0=5h`、`β=0.5`；`k_g` 量纲统一、木桶合成、第一/第二/第三池与避让/稳定主机槽位哈希排序）、`server/election-calibration.ts`（`KCalibrator` 抗噪自校准量纲比：默认 14、钳位 [4,25]、同账号相邻清洁读数双窗重置变化 ≤60s 且 Δs≥0.15、Δw≥0.005 时采样 Δs/Δw，最近 5 条滚动中位数）、`server/election-state.ts`（15 分钟外部烧号 `Δs≥5%` 追踪、非额度故障 `5m→15m→45m` 退避、60 分钟冷归位计时谓词、稳定主机标识）、`server/election-audit.ts`（仅匿名 `accountId/score/R_eff/T_eff/u/k/reasonCode` 的脱敏决策审计行）、`server/election-target-verify.ts`（切前单目标活体核验：新鲜读数回灌重排、跌至 0 分/不再优于次优/冷归位跌破 1.5x 自动改选或放弃，最多 3 次有界重验）。`server/election.ts` 收敛为压力/冷却判定与决策组装，`previewStandbyCandidate`、`idle-soft`、`hard`、`cold-idle-reclaim` 四处共用 `scoreAndRankAccounts`；零固定天数分档、无旧 48h 临期/旧三梯队/旧 `weekly<=1%` 软切/旧裸百分比比较。
 - **铁律 1（何时切号）**：硬耗尽（`-32042`/任一必选窗口 0%）强切；空闲收尾 `idle-soft` 统一按 `R_cur<=0.05`（`R=min_g min(s,k_g·w)`，不再以 `weekly<=1%` 提前浪费约 14% 管热缓存）；新增可一键开关的 `cold-idle-reclaim`（默认开启，`StateStore` 持久化 `coldIdleReclaimEnabled`；仅真实 AG 回合结束与用户手动切号更新 `lastRealAgTurnEndAt`/`lastManualSwitchAt`，后台额度轮询绝不重置；需连续空闲 ≥60 分钟、无运行中回合、目标 `Score>=1.5×Score(cur)`，且绝不开封未开封 100% 新号或抢占已有余量号）。冷归位与空闲预切仍 100% 保持事务前空闲核验、失败/取消不回滚。
 - **铁律 2（选哪个号）**：硬排除受限/未授权/非 Pro（保持 `preferProOnly`）；非额度连续故障指数退避持久化于 `failureBackoff`，退避期内跳过候选，首次健康完成回合或用户手动切入成功后清零，并使第三池残血兜底失效；第一池按物理评分降序，与最高分差距 `<15%` 的近档优先避开近 15 分钟被外部（非本机活跃号）`Δs≥5%` 消耗的号，均静止/全燃烧时按 `sha256(稳定主机标识 + accountId)` 错峰；第二池（`w>=1 && weeklyResetAt==null`）仅第一池为空时由硬切/空闲收尾启用，冷归位不启用；第三池仅硬切及对应预览且前两池均空、无非额度失败排除时启用，门槛统一 `R_i>=0.01`（每组双窗仍 >0）按 `R_i` 降序，人话原因如「更早周重置 · 满血 5h 长跑」「可无缝跨过 5h 刷新」「同紧迫档 · 周清理压力更高」「已跳过不足缓存回本线的残血号」「未开封满血保鲜启用」。
 - **铁律 3（单一真相/审计/界面/文档）**：`server/quota-store.ts` 新增 `onFreshQuota` 观测钩子接入 `KCalibrator` 与 `ExternalBurnTracker`；`index.server.ts` 在每次实际硬切/空闲软切/冷归位/耗尽等待落一行 `[antigravity-accounts] decision-audit {...}` 结构化脱敏审计（无邮箱/token/凭据），切前双阶段核验接入 `verifyAndReselectSwitchTarget`；`shared/contracts.ts` 新增 `snapshot.coldIdleReclaimEnabled` 与 `control.action="set-cold-idle-reclaim"`；`client/accounts-screen.tsx` 在自动切号面板提供「冷缓存空闲归位」清晰两态开关与确认弹窗新文案。`REQUIREMENTS.md` 登记 REQ-37 与测试绑定，`OVERVIEW.md` 现时态选号叙事同步 v5。
 - **先红后绿/测试**：新增 `tests/r198-ag-formula-v5.test.ts` 13 条（红基线：未改生产代码时 `ERR_MODULE_NOT_FOUND server/election-scoring.ts`，`tests 1 / pass 0 / fail 1`；修复后 13/13 绿），含 104,832 组合全网格穷举（另有 26,856 次单调比较、9,120+ 冷归位正反向配对及避让/哈希组合）不变量、k 双重置/滚动中位数抗离群、多组木桶、`R_cur<=0.05` 与 60 分钟冷归位/手动切号保护/后台轮询不重置/开关、15 分钟外部 `Δs≥5%` 避让、切前活体跌落重排有界、5m/15m/45m 退避、四处入口单一真相与零敏感审计；既有 `tests/election.test.ts` 保留 47 条测试数量并逐条按 v5 更新旧规则断言（旧 48h/三梯队/weekly≤1%/2% 容差/裸百分比等冲突项），`election-log-dedup` 调用点计数 5/7→7/9 与 `election-observability` 原因码更新；新增 UI 结构测试（`tests/ui-structure/antigravity-accounts.structure.test.tsx`）与真实无头浏览器点击测试（`tests/browser/ui.test.mjs`）覆盖冷归位开关两态文案与 `set-cold-idle-reclaim` 派发。
+
+### v0.8.9（2026-12-27）
+
+#### 派单 242-R141 / R141：r15 共享脱敏母版、统一向量与发布门禁同步（分支 `chore/r141-sync-gates`，基于 `main` `19f07569`，2026-12-27，不升版本号、不发版）
+
+- **权威母版与统一向量**：经母仓 `node scripts/sync-gates.mjs --apply --repos antigravity-accounts` 精准同步，`shared/private-text-redaction.ts` 对齐 R141 r15 晋升母版（`8f8986c1`，LF 287,019 B，SHA-256 `b3781963ebe1a7f1499e0ac3f20822ee302c7f64422faff2eb8635321c5b7646`），修复 URL 密码脱敏泄漏等，隐私默认零放宽；`tests/fixtures/path-redaction-vectors.json` 对齐 1,892 条统一向量（LF 619,511 B，SHA-256 `32d41b4f0b0aaafaa7ffbdff4da8b608f526ac70a7a36cb358a4187ab6884264`）。
+- **发布门禁模板**：`scripts/release.mjs`（22,541 B，SHA-256 `e9030585addf208c9697b5cc21351a64438b8be6285352a2e2c8894af4ad9ccb`）与 `scripts/release-selftest.mjs`（35,833 B，SHA-256 `23353302b15008be1c13ee1ec34a5a3ebb95c3febaa7385b337a4be484e162d6`）同步到 `8f8986c1` 模板（发布脚本补齐目标版本树检查等发布前校验）。
+- **桥接折行固定点与嵌入 runtime 重建**：R141 r15 新向量暴露 `runtime/agy-bridge.mjs` 在脱敏后折叠换行/空白时可能形成首遍未见的新 `"@host"` 提及，导致 `redactDiagnostic`/`sanitizeLogText` 二次调用继续变化；两漏斗改为先按母版脱敏并折叠为单行，再对折叠结果走同一幂等共享漏斗一遍，恢复显示/日志幂等并采用更严格的 fail-closed 遮蔽（既有单行日志/正常输出不变，受影响仅为空白折行新形成的提及；新增测试逐条固定更强输出）。`npm run generate:runtime`（`node scripts/embed-runtime.mjs`）重建 `runtime/private-text-redaction.mjs`（287,121 B，SHA-256 `e99081f118c6316d316f351a9dd08ff3fc816ffcea36e7c1dbaa70893d9da6b0`）、`runtime/agy-bridge.mjs`（84,979 B，SHA-256 `ca33bada6ea64f52529233381596df8d540823c39233630b679df9d4a678595b`）与 `server/runtime-assets.generated.ts`（424,838 B，SHA-256 `184c0a307935839c14dd3f3ebb1916e016faee01a005bd868fd9f87abbb13e4d`）；`node scripts/embed-runtime.mjs --check` 退出 0。运行时代码随母版及桥接折行固定点处理改变，需随下一次正式发版生效。
 
 ### v0.8.8（2026-12-26）
 

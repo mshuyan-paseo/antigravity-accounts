@@ -341,7 +341,7 @@ test("R150 G1: fenced, quoted, mid-body, trailing-text, prose-glued and other 40
   assert.equal((await h.spoolFiles()).length, 0);
 });
 
-test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 400) retryable generation/request errors; v0.8.8 released history keeps the R150 record while the top bare Unreleased section records new work", async () => {
+test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 400) retryable generation/request errors and the version record promotes from a bare Unreleased heading in the single history source", async () => {
   const client = await readFile(join(repoRoot, "client", "accounts-screen.tsx"), "utf8");
   const overview = await readFile(join(repoRoot, "OVERVIEW.md"), "utf8");
   const changelog = await readFile(join(repoRoot, "CHANGELOG.md"), "utf8");
@@ -352,20 +352,59 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   assert.ok(overview.includes("INVALID_ARGUMENT (code 400)"), "OVERVIEW present-tense auto-continue narrative covers INVALID_ARGUMENT (code 400)");
   assert.ok(overview.includes("可重试生成/请求错误"), "OVERVIEW describes the unified retryable generation/request error detection");
   // Root CHANGELOG.md is the tracked single history source (release.mjs and check-docs.mjs both read it).
-  // Baseline v0.8.8 already promoted R150 into the released history; new unreleased work sits above it
-  // under a bare heading (R198 uses `## Unreleased`), and G1-MASTER-02 forbids that heading in OVERVIEW.md.
+  // release.mjs promotes only a bare `### Unreleased` line; G1-MASTER-02 forbids that heading in OVERVIEW.md.
   const changelogLines = changelog.split(/\r?\n/);
-  const unreleasedIndex = changelogLines.findIndex((line) => /^#{2,3} Unreleased$/.test(line));
-  const releasedIndex = changelogLines.findIndex((line) => /^### v0\.8\.8/.test(line));
-  assert.ok(unreleasedIndex >= 0 && releasedIndex > unreleasedIndex, "a strict bare Unreleased section sits above released version sections");
-  assert.equal(/^#{2,3} Unreleased$/.test(changelogLines[unreleasedIndex]!), true, "no trailing parenthetical or annotation after Unreleased");
-  const unreleased = changelogLines.slice(unreleasedIndex, releasedIndex).join("\n");
-  assert.ok(unreleased.includes("R198"), "top Unreleased records the current R198 work");
-  const nextReleasedIndex = changelogLines.findIndex((line, i) => i > releasedIndex && /^### v\d+\.\d+\.\d+/.test(line));
-  const releasedV088 = changelogLines.slice(releasedIndex, nextReleasedIndex === -1 ? undefined : nextReleasedIndex).join("\n");
-  assert.ok(releasedV088.includes("R150") && releasedV088.includes("INVALID_ARGUMENT (code 400)"), "released v0.8.8 history records the R150 change");
-  assert.equal(changelogLines.filter((line) => /^#{2,3} Unreleased$/.test(line)).length, 1, "single bare Unreleased heading");
-  assert.deepEqual(overview.split(/\r?\n/).filter((line) => /^#{2,3}\s+Unreleased\b/i.test(line)), [], "OVERVIEW keeps no heading-based Unreleased section");
+  const documentTitleIndex = changelogLines.findIndex((line) => line === "# 更新日志");
+  assert.equal(documentTitleIndex, 0, "CHANGELOG must start with the exact '# 更新日志' document title");
+  // Anchor to the first non-blank line after the H1, never to the first line that happens to start with
+  // "### ": malformed or missing top headings must fail instead of falling through to historical releases.
+  const topHeadingIndex = changelogLines.findIndex((line, index) => index > documentTitleIndex && line.trim() !== "");
+  assert.ok(topHeadingIndex > documentTitleIndex, "CHANGELOG must carry a top version heading after its document title");
+  const topHeading = changelogLines[topHeadingIndex]!;
+  const releasedHeading = /^### v(\d+\.\d+\.\d+)（(\d{4})-(\d{2})-(\d{2})）$/;
+  // release.mjs promotes a bare `### Unreleased` to `### v<package.json.version>（YYYY-MM-DD）` on the
+  // target tree. Development accepts only the exact bare heading; a promoted/released heading must name
+  // the current package version exactly and carry a real calendar date (not merely a matching shape).
+  if (topHeading !== "### Unreleased") {
+    const released = releasedHeading.exec(topHeading);
+    assert.ok(released, "released history must open with strict ### vX.Y.Z（YYYY-MM-DD） and no annotation or trailing text");
+    const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8")) as { version: string };
+    assert.equal(released[1], pkg.version, "promoted release heading version must equal package.json.version exactly");
+    const year = Number(released[2]);
+    const month = Number(released[3]);
+    const day = Number(released[4]);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    assert.ok(
+      date.getUTCFullYear() === year && date.getUTCMonth() + 1 === month && date.getUTCDate() === day,
+      `promoted release heading date must be a real calendar date, got ${released[2]}-${released[3]}-${released[4]}`,
+    );
+  }
+  const versionBlocks = changelogLines
+    .map((line, index) => ({ line, index }))
+    .filter(({ line }) => line === "### Unreleased" || releasedHeading.test(line));
+  assert.ok(versionBlocks.length > 0, "CHANGELOG carries version history sections");
+  assert.equal(versionBlocks[0]!.index, topHeadingIndex, "the top heading must be the first strict version block");
+  const unreleasedHead = versionBlocks.find(({ line }) => line === "### Unreleased");
+  const releasedHeads = versionBlocks.filter(({ line }) => releasedHeading.test(line));
+  assert.ok(releasedHeads.length > 0, "CHANGELOG carries released version sections");
+  if (unreleasedHead) assert.ok(unreleasedHead.index < releasedHeads[0]!.index, "Unreleased sits before released version sections");
+  // R150 shipped in v0.8.8. The change record must be inside one strict version block (a reopened
+  // Unreleased block or a released block). A block ends at the earlier of the next strict version
+  // heading and any next level 1-3 structural heading (`#`/`##`/`###` followed by whitespace or EOL):
+  // #### subheadings remain inside their parent block, while old `##` releases, malformed `###`
+  // headings and trailing text below them cannot be swallowed by the last strict block up to EOF.
+  const structuralHeading = /^\s*#{1,3}(?:\s|$)/;
+  const r150Block = versionBlocks.find(({ index }) => {
+    const nextStrict = versionBlocks.find((block) => block.index > index)?.index ?? changelogLines.length;
+    const nextStructural = changelogLines.findIndex((line, lineIndex) => lineIndex > index && structuralHeading.test(line));
+    const blockEnd = Math.min(nextStrict, nextStructural >= 0 ? nextStructural : changelogLines.length);
+    const body = changelogLines.slice(index + 1, blockEnd).join("\n");
+    return body.includes("R150") && body.includes("INVALID_ARGUMENT (code 400)");
+  });
+  assert.ok(r150Block, "R150 and INVALID_ARGUMENT (code 400) must both be recorded inside one strict version block bounded by the next strict version heading or any next level 1-3 structural heading");
+  const overviewHasNoUnreleased = overview.split(/\r?\n/).filter((line) => /^#{2,3}\s+Unreleased\b/i.test(line));
+  assert.deepEqual(overviewHasNoUnreleased, [], "OVERVIEW keeps no heading-based Unreleased section");
   assert.ok(requirements.includes("### REQ-36："), "REQUIREMENTS records the R150 requirement entry");
+
   assert.ok(requirements.includes("INVALID_ARGUMENT (code 400)"), "REQUIREMENTS describes the new matched error");
 });

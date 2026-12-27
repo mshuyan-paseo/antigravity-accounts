@@ -30,7 +30,9 @@ test("229-1/U3 free text via master whole-mask: short locals and sentence punctu
 test("229-1/U3 free text via master whole-mask: quoted local with space, internal @ and escaped quote; atext punctuation", () => {
   assert.equal(
     maskEmails('引号一 "alice ops"@example.com 与 "a@b"@example.com 与 "al\\"ice"@example.org 结束。'),
-    `引号一 ${WHOLE} 与 ${WHOLE} 与 ${WHOLE} 结束。`,
+    // R141 r15：连续的引号本地部/内嵌 @/转义引号提及按 fail-closed 合并为整段遮蔽，
+    // 不再保留夹在提及之间的中文连接词；末尾句号仍保留，隐私零泄露断言不变。
+    `${WHOLE} 结束。`,
   );
   assert.equal(
     maskEmails("atext: a&b@example.com / alice&bob@example.com / alice!@example.com"),

@@ -301,7 +301,7 @@ function redactDiagnostic(text, maxLength = 180) {
   // 213-M 母版（dispatch 215-A 重新生成 runtime/private-text-redaction.mjs）：邮箱线性
   // 扫描先裁出尾部 `.`/`-` 再做 TLD 校验，整封邮箱先于长秘密串遮罩，资产倍率/版本坐标
   // （icon@2x.webp、left-pad@1.3.0-rc）不被误伤；桥接层不再保留任何本地邮箱补偿正则。
-  return redactPrivateText(String(text ?? ''), {
+  const options = {
     mode: 'all',
     homeDirs: [homedir()],
     homePlaceholder: '~',
@@ -311,9 +311,12 @@ function redactDiagnostic(text, maxLength = 180) {
     credentialPlaceholder: '<redacted>',
     maxLength,
     truncationMarker: '',
-  })
-    .replace(/\s+/g, ' ')
-    .trim();
+  };
+  // R141 r15: 折行折叠可能把原本跨行的引号提及变成单行新形态（`"@host"`），首遍（看到换行）
+  // 按母版保留、折叠后却应遮蔽。对折叠后的单行结果再走同一幂等共享漏斗一次，使显示级输出
+  // 成为固定点（幂等、fail-closed），不再出现二次脱敏继续变化。
+  const folded = redactPrivateText(String(text ?? ''), options).replace(/\s+/g, ' ').trim();
+  return redactPrivateText(folded, options).replace(/\s+/g, ' ').trim();
 }
 
 // 派单 100-C AG-2 / AG-R1：bridge 顶层 catch stderr 日志级漏斗，委托同一共享模块：
@@ -322,7 +325,7 @@ function redactDiagnostic(text, maxLength = 180) {
 function sanitizeLogText(text, cap = 200) {
   // 与 redactDiagnostic 同一 213-M 生成模块；先完整脱敏（含句末标点邮箱、长本地部/
   // 长域名标签）再按既有 200 字+省略号契约截断，绝不先截断后补救。
-  const clean = redactPrivateText(String(text ?? ''), {
+  const options = {
     mode: 'home',
     homeDirs: [homedir()],
     homePlaceholder: '~',
@@ -331,10 +334,10 @@ function sanitizeLogText(text, cap = 200) {
     credentialPlaceholder: '[REDACTED]',
     maxLength: cap,
     truncationMarker: '…',
-  })
-    .replace(/\s+/g, ' ')
-    .trim();
-  return clean;
+  };
+  // R141 r15: 与显示级同一折行固定点处理——折叠后的单行结果再过一次幂等共享漏斗。
+  const folded = redactPrivateText(String(text ?? ''), options).replace(/\s+/g, ' ').trim();
+  return redactPrivateText(folded, options).replace(/\s+/g, ' ').trim();
 }
 const MODEL_CONFIG_FAILURE_PATTERNS = [
   /failed to get model config:\s*(.+)/,

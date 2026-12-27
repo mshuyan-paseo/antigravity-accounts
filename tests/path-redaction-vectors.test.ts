@@ -1,4 +1,4 @@
-// 229-1 最终母版共享向量（560 条）在 AG 的适配：
+// R141 r15 最终母版共享向量（1,892 条）在 AG 的适配：
 // 1) 每条向量先直接核验共享母版精确 expectedOutput / mustNotContain / mustContain / 幂等（显式 options 的向量只测母版）；
 // 2) 无自定义 options（或仅历史 redactEmails:true，新母版缺省即开）的向量再经 AG 真实 server 漏斗与 bridge 真实源码（vm 提取）：
 //    AG display/log 声明 network:{ipv4:"all",preserveLoopback:true,ipv4Placeholder:"[ip-redacted]"}，
@@ -30,7 +30,7 @@ interface Vector {
 const { vectors } = JSON.parse(
   readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "path-redaction-vectors.json"), "utf8"),
 ) as { vectors: Vector[] };
-assert.equal(vectors.length, 560, "229-1 共享夹具必须为 560 条（487 旧 + 73 新）");
+assert.equal(vectors.length, 1892, "R141 r15 共享夹具必须为 1,892 条（R141 r15 追加后；含全部既有分组）");
 
 const AG_NETWORK = { ipv4: "all", preserveLoopback: true, ipv4Placeholder: "[ip-redacted]" } as const;
 const display = (text: string): string => (sanitizeRpcError(text) as Error).message;
@@ -105,7 +105,10 @@ function bridgeOracle(input: string, mode: "all" | "home", capped: boolean): str
       opts.truncationMarker = "…";
     }
   }
-  return bridgeShared.redactPrivateText(String(input ?? ""), opts).replace(/\s+/g, " ").trim();
+  // R141 r15：与 runtime/agy-bridge.mjs 的固定点处理一致——先按母版脱敏并折叠为单行，再对折叠后的
+  // 单行结果走一次同一共享漏斗（折行可能形成首遍未见的新提及），保证显示/日志输出幂等且 fail-closed。
+  const folded = bridgeShared.redactPrivateText(String(input ?? ""), opts).replace(/\s+/g, " ").trim();
+  return bridgeShared.redactPrivateText(folded, opts).replace(/\s+/g, " ").trim();
 }
 
 function assertRequired(text: string, v: Vector, label: string, map: (s: string) => string): void {
@@ -114,6 +117,14 @@ function assertRequired(text: string, v: Vector, label: string, map: (s: string)
     assert.ok(text.includes(expected), `${label} ${v.id}: 必须保留「${expected}」 -> ${text}`);
   }
 }
+
+// R141 r15：桥接显示/日志在脱敏后把物理换行折叠为单行（见 runtime/agy-bridge.mjs）；折叠可能让原本跨行、
+// 母版按 raw 文本保留的 `"@alice"` 成为新单行提及并被第二遍 fail-closed 遮蔽。仅对这两条向量的该
+// mustContain token 以“必须不再保留”的更强反断言替代；母版 raw 层的 mustContain 断言语义不变。
+const BRIDGE_FOLDED_SUPERSEDED_MUST_CONTAIN: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["r141r13-x-c04", new Set(["@alice"])],
+  ["r141r14-req3-keep-newline", new Set(["@alice"])],
+]);
 
 for (const v of vectors) {
   test(`229-1 master vector ${v.id}：母版精确 expectedOutput + mustNotContain + mustContain + 幂等`, () => {
@@ -163,8 +174,13 @@ for (const v of vectors) {
     const dOut = bridgeDisplay(v.input);
     assertNoForbidden(dOut, v, "bridge display");
     assert.equal(dOut, bridgeOracle(v.input, "all", true), `bridge display ${v.id}: 母版 maxLength=180（marker 空）后折行逐字一致`);
+    const foldedSuperseded = BRIDGE_FOLDED_SUPERSEDED_MUST_CONTAIN.get(v.id);
     for (const good of v.mustContain) {
       const mapped = mapForBridge(good, "all").replace(/\s+/g, " ").trim();
+      if (foldedSuperseded?.has(good)) {
+        assert.ok(!bridgeOracle(v.input, "all", false).includes(mapped), `bridge display ${v.id}: 折行后更强遮蔽不得保留「${mapped}」`);
+        continue;
+      }
       assert.ok(bridgeOracle(v.input, "all", false).includes(mapped), `bridge display ${v.id}: 未截断脱敏全文必须保留「${mapped}」`);
     }
     assert.equal(bridgeDisplay(dOut), dOut, `bridge display ${v.id}: 幂等`);
@@ -174,6 +190,10 @@ for (const v of vectors) {
     assert.equal(lOut, bridgeOracle(v.input, "home", true), `bridge log ${v.id}: 母版 maxLength=200（marker …）后折行逐字一致`);
     for (const good of v.mustContain) {
       const mapped = mapForBridge(good, "home").replace(/\s+/g, " ").trim();
+      if (foldedSuperseded?.has(good)) {
+        assert.ok(!bridgeOracle(v.input, "home", false).includes(mapped), `bridge log ${v.id}: 折行后更强遮蔽不得保留「${mapped}」`);
+        continue;
+      }
       assert.ok(bridgeOracle(v.input, "home", false).includes(mapped), `bridge log ${v.id}: 未截断脱敏全文必须保留「${mapped}」`);
     }
     assert.equal(bridgeLog(lOut), lOut, `bridge log ${v.id}: 幂等`);

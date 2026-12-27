@@ -112,13 +112,16 @@ test("218-A (217-M master): generated runtime module carries the same 217-M emai
 test("229-1 master sync: AG repo fixtures carry all 560 vectors (217-M/220-M/224-M/228-M/229-1 groups)", () => {
   const fixture = JSON.parse(readFileSync(join(here, "fixtures", "path-redaction-vectors.json"), "utf8")) as { vectors: Array<{ id: string }> };
   const vectors = fixture.vectors;
-  assert.equal(vectors.length, 560, "synced shared vector fixture must hold all 560 entries of the 229-1 master");
-  assert.equal(new Set(vectors.map((v) => v.id)).size, 560, "vector ids must be unique");
+  assert.equal(vectors.length, 1892, "synced shared vector fixture must hold all 1,892 entries of the R141 r15 master");
+  assert.equal(new Set(vectors.map((v) => v.id)).size, 1892, "vector ids must be unique");
   for (const id of ["d217-email-hyphen-suffix-please", "d217-email-idn-ascii-label-cn", "d217-email-atext-ampersand", "d217-email-quoted-local-ops"]) {
     assert.ok(vectors.some((v) => v.id === id), `missing 217-M vector ${id}`);
   }
   assert.ok(vectors.some((v) => v.id === "d229-network-default-off"), "missing 229-1 network declarative vector");
-  assert.ok(vectors.length > 487, "229-1 additions over the 228-M 487-entry set are present");
+  assert.ok(vectors.length > 560, "R141 r15 additions over the 229-1 560-entry set are present");
+  for (const id of ["r141-matrix-https-space", "r141r15-fix14-w5"]) {
+    assert.ok(vectors.some((v) => v.id === id), `missing R141 vector ${id}`);
+  }
 });
 
 test("220-M regressions under the 560-vector 229-1 master: AG every exit masks quoted-@, domain-literal, Chinese-glued suffix and .mov/clip@2x.mov whole", () => {
