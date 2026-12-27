@@ -389,15 +389,19 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   assert.ok(releasedHeads.length > 0, "CHANGELOG carries released version sections");
   if (unreleasedHead) assert.ok(unreleasedHead.index < releasedHeads[0]!.index, "Unreleased sits before released version sections");
   // R150 shipped in v0.8.8. The change record must be inside one strict version block (a reopened
-  // Unreleased block or a released block), using only that heading's following lines up to the next
-  // strict version heading. Loose text before the top heading or orphaned between/misattributed to
-  // historical headings cannot satisfy this boundary.
-  const r150Block = versionBlocks.find(({ index }, blockIndex) => {
-    const next = versionBlocks[blockIndex + 1];
-    const body = changelogLines.slice(index + 1, next ? next.index : changelogLines.length).join("\n");
+  // Unreleased block or a released block). A block ends at the earlier of the next strict version
+  // heading and any next level 1-3 structural heading (`#`/`##`/`###` followed by whitespace or EOL):
+  // #### subheadings remain inside their parent block, while old `##` releases, malformed `###`
+  // headings and trailing text below them cannot be swallowed by the last strict block up to EOF.
+  const structuralHeading = /^\s*#{1,3}(?:\s|$)/;
+  const r150Block = versionBlocks.find(({ index }) => {
+    const nextStrict = versionBlocks.find((block) => block.index > index)?.index ?? changelogLines.length;
+    const nextStructural = changelogLines.findIndex((line, lineIndex) => lineIndex > index && structuralHeading.test(line));
+    const blockEnd = Math.min(nextStrict, nextStructural >= 0 ? nextStructural : changelogLines.length);
+    const body = changelogLines.slice(index + 1, blockEnd).join("\n");
     return body.includes("R150") && body.includes("INVALID_ARGUMENT (code 400)");
   });
-  assert.ok(r150Block, "R150 and INVALID_ARGUMENT (code 400) must both be recorded inside one strict version block bounded by its heading and the next version heading");
+  assert.ok(r150Block, "R150 and INVALID_ARGUMENT (code 400) must both be recorded inside one strict version block bounded by the next strict version heading or any next level 1-3 structural heading");
   const overviewHasNoUnreleased = overview.split(/\r?\n/).filter((line) => /^#{2,3}\s+Unreleased\b/i.test(line));
   assert.deepEqual(overviewHasNoUnreleased, [], "OVERVIEW keeps no heading-based Unreleased section");
   assert.ok(requirements.includes("### REQ-36："), "REQUIREMENTS records the R150 requirement entry");
