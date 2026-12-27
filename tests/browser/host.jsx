@@ -80,6 +80,9 @@ async function hostRpc(contract, input) {
       const target = next.accounts.find((account) => account.id === parsedInput.accountId);
       if (target) next.activeEmail = target.email;
     }
+    if (parsedInput.action === 'set-cold-idle-reclaim' && typeof parsedInput.enabled === 'boolean') {
+      next.coldIdleReclaimEnabled = parsedInput.enabled;
+    }
     controls.snapshot = next;
     bump();
     return contract.output.parse({ snapshot: next });

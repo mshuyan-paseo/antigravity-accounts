@@ -570,3 +570,45 @@ test('R150: 自动续跑开关文案在 390 宽真实布局中完整展示 INVAL
   assert.deepEqual(errors, []);
   await page.close();
 });
+
+test('R198 v5: 冷缓存空闲归位开关在 390 宽真实布局可见，真实点击派发 set-cold-idle-reclaim 并持久化两态文案', { timeout: 60000 }, async () => {
+  const { page, errors } = await openPage('settings', { width: 390, height: 844 });
+  const snapshot = (enabled, revision) => ({
+    ...liveSnapshot(),
+    revision,
+    quotaAutomation: { enabled: true, status: 'watching', checkedAt: new Date().toISOString() },
+    coldIdleReclaimEnabled: enabled,
+  });
+  const enabledCopy = '所有会话空闲且距离上次真实对话或手动切号满 60 分钟后，备用账号续航明显更优时静默归位（未开封新号不抢占已有余量号）';
+  const disabledCopy = '开启后长时间空闲且备用账号续航明显更优时自动静默归位，避免热缓存被白白冷却';
+  await seed(page, snapshot(true, 30));
+  await mount(page);
+  await page.getByText('冷缓存空闲归位', { exact: true }).waitFor({ state: 'visible' });
+  const enabled = page.getByText(enabledCopy, { exact: true });
+  await enabled.waitFor({ state: 'visible' });
+  await enabled.scrollIntoViewIfNeeded();
+  const enabledGeo = await enabled.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return { width: rect.width, height: rect.height, left: rect.left, right: rect.right, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+  });
+  assert.ok(enabledGeo.width > 0 && enabledGeo.height > 0, `cold reclaim enabled copy pixel-visible: ${JSON.stringify(enabledGeo)}`);
+  assert.ok(enabledGeo.left >= 0 && enabledGeo.right <= 390.5, `cold reclaim copy stays inside 390 viewport: ${JSON.stringify(enabledGeo)}`);
+  assert.ok(enabledGeo.scrollHeight <= enabledGeo.clientHeight + 1, `cold reclaim enabled copy is not clipped: ${JSON.stringify(enabledGeo)}`);
+  await shot(page, 'r198-cold-idle-reclaim-enabled-390.png');
+  // The cold-reclaim toggle is the last "已开启" control (auto-switch row comes first, auto-continue is omitted).
+  await page.getByText('已开启', { exact: true }).last().click();
+  const disabled = page.getByText(disabledCopy, { exact: true });
+  await disabled.waitFor({ state: 'visible' });
+  const calls = await page.evaluate(() => window.fixture.controlCalls);
+  assert.ok(calls.some((c) => c.action === 'set-cold-idle-reclaim' && c.enabled === false), `control call persists disable: ${JSON.stringify(calls)}`);
+  await disabled.scrollIntoViewIfNeeded();
+  const disabledGeo = await disabled.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return { width: rect.width, height: rect.height, left: rect.left, right: rect.right, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+  });
+  assert.ok(disabledGeo.width > 0 && disabledGeo.height > 0 && disabledGeo.left >= 0 && disabledGeo.right <= 390.5, `cold reclaim disabled copy visible inside viewport: ${JSON.stringify(disabledGeo)}`);
+  assert.ok(disabledGeo.scrollHeight <= disabledGeo.clientHeight + 1, `cold reclaim disabled copy is not clipped: ${JSON.stringify(disabledGeo)}`);
+  await shot(page, 'r198-cold-idle-reclaim-disabled-390.png');
+  assert.deepEqual(errors, []);
+  await page.close();
+});

@@ -607,3 +607,39 @@ test("桌面全屏路由：AccountsScreen 保留自身 ScrollView（有界路由
   assert.equal(rootStyle.flex, 1, "全屏路由 ScrollView 保持 flex:1（有界容器）");
   await unmountStructure(renderer);
 });
+
+test("R198 v5：账号页提供冷缓存空闲归位清晰开关，文案区分开关两态并真实派发 set-cold-idle-reclaim", async () => {
+  const enabled = snapshotSchema.parse({
+    ...liveSnapshot(),
+    revision: 5,
+    coldIdleReclaimEnabled: true,
+    quotaAutomation: { enabled: true, status: "watching", checkedAt: new Date().toISOString() },
+  });
+  const controlCalls: any[] = [];
+  harness.rpcImpls[getSnapshot.name] = async () => enabled;
+  harness.rpcImpls[control.name] = async (input: any) => {
+    controlCalls.push(input);
+    return { snapshot: snapshotSchema.parse({ ...enabled, revision: 6, coldIdleReclaimEnabled: false }) };
+  };
+  const renderer = await renderStructure(h(AccountsScreen, screenProps()));
+  assertHygiene(renderer);
+  const enabledTexts = textsOf(renderer.toJSON());
+  assert.ok(enabledTexts.includes("冷缓存空闲归位"), "冷缓存空闲归位开关标题像素可见");
+  assert.ok(enabledTexts.some((t) => t.includes("满 60 分钟") && t.includes("未开封新号不抢占")), "开启态说明清晰可读");
+  const titleNode = renderer.root.findAll((n: any) => n.type === "Text" && n.props.children === "冷缓存空闲归位")[0];
+  let coldRow = titleNode.parent;
+  while (coldRow && coldRow.findAll((n: any) => n.type === "Pressable").length === 0) coldRow = coldRow.parent;
+  const coldToggle = coldRow?.findAll((n: any) => n.type === "Pressable" && typeof n.props.onPress === "function")[0];
+  assert.ok(coldToggle, "冷缓存空闲归位行内含可点击开关");
+  await act(async () => {
+    coldToggle.props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  assert.equal(controlCalls.length, 1);
+  assert.equal(controlCalls[0].action, "set-cold-idle-reclaim");
+  assert.equal(controlCalls[0].enabled, false);
+  await pushSnapshot(snapshotSchema.parse({ ...enabled, revision: 7, coldIdleReclaimEnabled: false }));
+  assert.ok(textsOf(renderer.toJSON()).some((t) => t.includes("避免热缓存被白白冷却")));
+  assert.ok(textsOf(renderer.toJSON()).includes("已关闭"), "关闭态文案与按钮状态可见");
+  await unmountStructure(renderer);
+});

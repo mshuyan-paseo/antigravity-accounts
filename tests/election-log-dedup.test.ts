@@ -195,14 +195,15 @@ test("wiring: no ungated direct console line for electionLogLine remains anywher
   assert.doesNotMatch(withoutFunnel, /console\.(?:warn|info|error|log)\(\s*electionLogLine/);
 });
 
-test("wiring: evaluateAutoSwitch routes all five exits through emitElectionLog and resets on early ok/cooldown/unverified return", () => {
+test("wiring: evaluateAutoSwitch routes all seven exits through emitElectionLog and resets on early ok/cooldown/unverified return", () => {
   const start = source.indexOf("async function evaluateAutoSwitch(");
   assert.ok(start >= 0, "evaluateAutoSwitch must exist");
   const end = source.indexOf("void initialized.then", start);
   assert.ok(end > start);
   const body = source.slice(start, end);
   assert.doesNotMatch(body, /console\.warn/, "no direct console.warn may bypass the gate inside evaluateAutoSwitch");
-  assert.equal((body.match(/emitElectionLog\(/g) ?? []).length, 5, "all five election exits use the single funnel");
+  // R198 v5 adds two cold-idle-reclaim exits (cached probe + live probe) to the legacy five.
+  assert.equal((body.match(/emitElectionLog\(/g) ?? []).length, 7, "all seven election exits use the single funnel");
   assert.match(body, /electionLogGate\.reset\(\)/, "the ok/cooldown/current-state-unverified early return resets the gate");
 });
 
@@ -223,7 +224,7 @@ test("wiring: background live prefetch and target-fallback share the same funnel
   );
 });
 
-test("wiring: emitElectionLog is the single gate-controlled funnel for all seven call sites", () => {
+test("wiring: emitElectionLog is the single gate-controlled funnel for all nine call sites", () => {
   assert.match(source, /import \{ createElectionLogGate \} from "\.\/server\/election-log-gate\.ts";/);
   const start = source.indexOf("function emitElectionLog(");
   assert.ok(start >= 0, "emitElectionLog must be defined");
@@ -233,6 +234,6 @@ test("wiring: emitElectionLog is the single gate-controlled funnel for all seven
   assert.match(body, /electionLogGate\.shouldEmit\(/, "the funnel consults the gate");
   assert.match(body, /emitPluginLog\(electionLogChannel\(decision\), electionLogLine\(summary, reasonCode\)\)/, "the funnel keeps the legacy line format but routes it through the graded stdout/stderr helper");
   assert.doesNotMatch(body, /console\.warn\(/, "neutral election telemetry must not be sent to stderr");
-  // 7 call sites (5 evaluateAutoSwitch exits + prefetch + target-fallback) + 1 definition.
-  assert.equal((source.match(/emitElectionLog\(/g) ?? []).length, 8);
+  // 9 call sites (7 evaluateAutoSwitch exits incl. cold reclaim + prefetch + target-fallback) + 1 definition.
+  assert.equal((source.match(/emitElectionLog\(/g) ?? []).length, 10);
 });

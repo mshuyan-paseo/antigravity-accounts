@@ -1,0 +1,128 @@
+/**
+ * R198 v5 · 轻量选举状态辅助（纯计算/内存追踪）：外部烧号 15 分钟避让、非额度故障退避、
+ * 冷缓存归位空闲计时与稳定主机标识。不接触网络与凭据。
+ */
+import os from "node:os";
+import {
+  COLD_IDLE_RECLAIM_IDLE_MS, EXTERNAL_BURN_SHORT_DROP, EXTERNAL_BURN_WINDOW_MS, K_RESET_TOLERANCE_MS,
+} from "./election-scoring.ts";
+import type { NormalizedAccountQuota } from "./quota-store.ts";
+
+// ---------------------------------------------------------------------------
+// External burn tracker: another host/machine is consuming a standby account.
+// ---------------------------------------------------------------------------
+interface ShortWindow {
+  resetAt: number;
+  windowStartAt: number;
+  maxShort: number;
+  lastShort: number;
+}
+
+export class ExternalBurnTracker {
+  readonly #windows = new Map<string, ShortWindow>();
+  readonly #lastBurn = new Map<string, number>();
+
+  observe(accountId: string, quota: NormalizedAccountQuota, now: number, activeAccountId: string | null | undefined): void {
+    if (quota.forbidden || quota.restricted) return;
+    for (const group of quota.groups) {
+      const s = group.w5h?.remaining;
+      const resetAt = group.w5h?.resetAt;
+      if (typeof s !== "number" || !Number.isFinite(s)) continue;
+      if (typeof resetAt !== "number" || !Number.isFinite(resetAt) || resetAt <= now) continue;
+      const key = `${accountId}\0${group.groupId}`;
+      const prev = this.#windows.get(key);
+      const sameReset = prev && Math.abs(prev.resetAt - resetAt) <= K_RESET_TOLERANCE_MS;
+      if (!prev || !sameReset || now - prev.windowStartAt > EXTERNAL_BURN_WINDOW_MS) {
+        this.#windows.set(key, { resetAt, windowStartAt: now, maxShort: s, lastShort: s });
+        continue;
+      }
+      const dropFromRecentMax = prev.maxShort - s;
+      const realDecline = s < prev.lastShort - 1e-9;
+      if (realDecline && dropFromRecentMax >= EXTERNAL_BURN_SHORT_DROP - 1e-12) {
+        // Only non-local-active accounts count as external burn; local activity is expected.
+        if (!activeAccountId || accountId !== activeAccountId) this.#lastBurn.set(accountId, now);
+      }
+      prev.maxShort = Math.max(prev.maxShort, s);
+      prev.lastShort = s;
+    }
+  }
+
+  burningAccountIds(now: number): string[] {
+    const out: string[] = [];
+    for (const [accountId, at] of this.#lastBurn) {
+      if (now - at >= EXTERNAL_BURN_WINDOW_MS) {
+        this.#lastBurn.delete(accountId);
+        continue;
+      }
+      out.push(accountId);
+    }
+    return out.sort();
+  }
+
+  lastBurnAt(accountId: string): number | undefined {
+    return this.#lastBurn.get(accountId);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Non-quota consecutive failure exponential backoff: 5m -> 15m -> 45m (capped).
+// ---------------------------------------------------------------------------
+export interface FailureBackoffEntry {
+  streak: number;
+  until: number;
+}
+
+export const FAILURE_BACKOFF_DELAYS_MS = [5 * 60_000, 15 * 60_000, 45 * 60_000] as const;
+
+export function failureBackoffDelayMs(streak: number): number {
+  if (!Number.isFinite(streak) || streak <= 0) return 0;
+  const index = Math.min(FAILURE_BACKOFF_DELAYS_MS.length - 1, Math.max(0, Math.floor(streak) - 1));
+  return FAILURE_BACKOFF_DELAYS_MS[index]!;
+}
+
+export function nextFailureBackoff(prev: FailureBackoffEntry | undefined, now: number): FailureBackoffEntry {
+  const streak = Math.max(0, Math.floor(prev?.streak ?? 0)) + 1;
+  return { streak, until: now + failureBackoffDelayMs(streak) };
+}
+
+export function isFailureBackoffActive(entry: FailureBackoffEntry | undefined, now: number): boolean {
+  return Boolean(entry && entry.until > now);
+}
+
+// ---------------------------------------------------------------------------
+// Cold-idle reclaim clock: only real AG turn end / user manual switch move the anchor;
+// background quota polling never calls this module, so it cannot reset the idle timer.
+// ---------------------------------------------------------------------------
+export interface ColdIdleReclaimClockInput {
+  now: number;
+  enabled: boolean;
+  lastRealTurnEndAt: number | null | undefined;
+  lastManualSwitchAt: number | null | undefined;
+  baselineAt: number;
+  allAgIdle: boolean;
+  hasRunningTurn: boolean;
+}
+
+export function isColdIdleReclaimDue(input: ColdIdleReclaimClockInput): boolean {
+  if (!input.enabled || !input.allAgIdle || input.hasRunningTurn) return false;
+  const turnAnchor = typeof input.lastRealTurnEndAt === "number" && Number.isFinite(input.lastRealTurnEndAt)
+    ? input.lastRealTurnEndAt
+    : input.baselineAt;
+  const manualAnchor = typeof input.lastManualSwitchAt === "number" && Number.isFinite(input.lastManualSwitchAt)
+    ? input.lastManualSwitchAt
+    : -Infinity;
+  const anchor = Math.max(turnAnchor, manualAnchor);
+  return input.now - anchor >= COLD_IDLE_RECLAIM_IDLE_MS;
+}
+
+/** Stable per-machine identity for host-slot staggering (hostname+platform+arch; env override for controlled hosts). */
+export function stableHostIdentity(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  hostname: string = os.hostname(),
+  platform: string = os.platform(),
+  arch: string = os.arch(),
+): string {
+  const override = env.ANTIGRAVITY_ACCOUNTS_HOST_ID?.trim();
+  if (override) return override;
+  return `${hostname}:${platform}:${arch}`;
+}

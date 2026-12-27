@@ -160,7 +160,7 @@ export const electionAuditSchema = z.object({
   action: z.enum(["keep", "switch", "wait"]),
   targetAccountId: z.string().optional(),
   requiredGroups: z.array(z.string()).optional(),
-  triggerSource: z.enum(["quota-zero", "quota-error", "quota-notice", "target-fallback", "idle-low"]).optional(),
+  triggerSource: z.enum(["quota-zero", "quota-error", "quota-notice", "target-fallback", "idle-low", "cold-idle-reclaim"]).optional(),
   currentAccountQuota: z.array(z.object({
     groupId: z.string(),
     w5hRemaining: z.number().nullable(),
@@ -188,6 +188,24 @@ export const pluginStateSchema = z.object({
   version: z.literal(2),
   autoSwitchEnabled: z.boolean(),
   /**
+   * R198 v5：冷缓存空闲归位开关（默认开启）。仅真实 AG 回合结束/用户手动切号重置空闲计时。
+   */
+  coldIdleReclaimEnabled: z.boolean().default(true),
+  /** R198 v5：按 (subscriptionTier, groupId) 持久化的 k_g 滚动 5 样本窗口与当前中位数（钳位 [4,25]）。 */
+  kCalibration: z.record(z.string(), z.object({
+    samples: z.array(z.number()).max(5),
+    k: z.number(),
+  })).default({}),
+  /** R198 v5：上次真实 AG 对话回合结束时间（unix ms；从未观察为 null）。后台额度轮询绝不更新。 */
+  lastRealAgTurnEndAt: z.number().nonnegative().nullable().default(null),
+  /** R198 v5：上次用户手动切号时间（unix ms；从未手动切号为 null）。 */
+  lastManualSwitchAt: z.number().nonnegative().nullable().default(null),
+  /** R198 v5：非额度连续故障指数退避 5m→15m→45m。 */
+  failureBackoff: z.record(z.string(), z.object({
+    streak: z.number().int().positive(),
+    until: z.number().nonnegative(),
+  })).default({}),
+  /**
    * v0.7.4 方案 A：生成重试耗尽自动续跑配置。默认开启；maxPerTurn 为单外层回合上限，
    * breakerMax 为每会话 10 分钟滑动窗口熔断阈值。旧 state 缺省该字段时按默认值解析。
    */
@@ -213,6 +231,11 @@ export function emptyState(): PluginState {
   return {
     version: 2,
     autoSwitchEnabled: false,
+    coldIdleReclaimEnabled: true,
+    kCalibration: {},
+    lastRealAgTurnEndAt: null,
+    lastManualSwitchAt: null,
+    failureBackoff: {},
     autoContinue: { enabled: true, maxPerTurn: 3, breakerMax: 6 },
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},

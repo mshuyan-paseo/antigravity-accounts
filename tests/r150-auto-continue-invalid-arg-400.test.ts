@@ -341,7 +341,7 @@ test("R150 G1: fenced, quoted, mid-body, trailing-text, prose-glued and other 40
   assert.equal((await h.spoolFiles()).length, 0);
 });
 
-test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 400) retryable generation/request errors and the version record promotes from a bare Unreleased heading in the single history source", async () => {
+test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 400) retryable generation/request errors; v0.8.8 released history keeps the R150 record while the top bare Unreleased section records new work", async () => {
   const client = await readFile(join(repoRoot, "client", "accounts-screen.tsx"), "utf8");
   const overview = await readFile(join(repoRoot, "OVERVIEW.md"), "utf8");
   const changelog = await readFile(join(repoRoot, "CHANGELOG.md"), "utf8");
@@ -352,15 +352,19 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   assert.ok(overview.includes("INVALID_ARGUMENT (code 400)"), "OVERVIEW present-tense auto-continue narrative covers INVALID_ARGUMENT (code 400)");
   assert.ok(overview.includes("可重试生成/请求错误"), "OVERVIEW describes the unified retryable generation/request error detection");
   // Root CHANGELOG.md is the tracked single history source (release.mjs and check-docs.mjs both read it).
-  // release.mjs promotes only a bare `### Unreleased` line; G1-MASTER-02 forbids that heading in OVERVIEW.md.
+  // Baseline v0.8.8 already promoted R150 into the released history; new unreleased work sits above it
+  // under a bare heading (R198 uses `## Unreleased`), and G1-MASTER-02 forbids that heading in OVERVIEW.md.
   const changelogLines = changelog.split(/\r?\n/);
-  const firstHeading = changelogLines.findIndex((line) => line.startsWith("### "));
-  assert.equal(changelogLines[firstHeading], "### Unreleased", "CHANGELOG opens with a strict bare Unreleased heading");
-  assert.equal(/^### Unreleased$/.test(changelogLines[firstHeading]!), true, "no trailing parenthetical or annotation after Unreleased");
-  const releasedIndex = changelogLines.findIndex((line) => /^### v\d+\.\d+\.\d+/.test(line));
-  assert.ok(firstHeading >= 0 && releasedIndex > firstHeading, "Unreleased sits before released version sections");
-  const unreleased = changelogLines.slice(firstHeading, releasedIndex).join("\n");
-  assert.ok(unreleased.includes("R150") && unreleased.includes("INVALID_ARGUMENT (code 400)"), "Unreleased records the R150 change");
+  const unreleasedIndex = changelogLines.findIndex((line) => /^#{2,3} Unreleased$/.test(line));
+  const releasedIndex = changelogLines.findIndex((line) => /^### v0\.8\.8/.test(line));
+  assert.ok(unreleasedIndex >= 0 && releasedIndex > unreleasedIndex, "a strict bare Unreleased section sits above released version sections");
+  assert.equal(/^#{2,3} Unreleased$/.test(changelogLines[unreleasedIndex]!), true, "no trailing parenthetical or annotation after Unreleased");
+  const unreleased = changelogLines.slice(unreleasedIndex, releasedIndex).join("\n");
+  assert.ok(unreleased.includes("R198"), "top Unreleased records the current R198 work");
+  const nextReleasedIndex = changelogLines.findIndex((line, i) => i > releasedIndex && /^### v\d+\.\d+\.\d+/.test(line));
+  const releasedV088 = changelogLines.slice(releasedIndex, nextReleasedIndex === -1 ? undefined : nextReleasedIndex).join("\n");
+  assert.ok(releasedV088.includes("R150") && releasedV088.includes("INVALID_ARGUMENT (code 400)"), "released v0.8.8 history records the R150 change");
+  assert.equal(changelogLines.filter((line) => /^#{2,3} Unreleased$/.test(line)).length, 1, "single bare Unreleased heading");
   assert.deepEqual(overview.split(/\r?\n/).filter((line) => /^#{2,3}\s+Unreleased\b/i.test(line)), [], "OVERVIEW keeps no heading-based Unreleased section");
   assert.ok(requirements.includes("### REQ-36："), "REQUIREMENTS records the R150 requirement entry");
   assert.ok(requirements.includes("INVALID_ARGUMENT (code 400)"), "REQUIREMENTS describes the new matched error");

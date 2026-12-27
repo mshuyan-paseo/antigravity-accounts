@@ -4,9 +4,13 @@ import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   canUseFastPathSwitch, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS,
-  hasSoftSwitchCandidateHeadroom,
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
+import { KCalibrator } from "./server/election-calibration.ts";
+import { ExternalBurnTracker, isColdIdleReclaimDue, nextFailureBackoff, stableHostIdentity } from "./server/election-state.ts";
+import { decisionAuditLine, decisionAuditRecord } from "./server/election-audit.ts";
+import { verifyAndReselectSwitchTarget } from "./server/election-target-verify.ts";
+import { scoreQuotaPhysics, type KResolver } from "./server/election-scoring.ts";
 import { AccountProvider } from "./server/account-provider.ts";
 import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
@@ -57,6 +61,7 @@ const UNCONFIRMED_NOTICE_POLL_MS = 3_000;
 const UNCONFIRMED_NOTICE_FAST_WINDOW_MS = 45_000;
 const POST_TURN_CHECK_THRESHOLD = 0.15;
 const SOFT_SWITCH_ABORT_COOLDOWN_MS = 30_000;
+const COLD_PROBE_COOLDOWN_MS = 5 * 60_000;
 const TARGET_FRESH_FETCH_TIMEOUT_MS = 12_000;
 /** AG-04：runTick 主动轮询有界超时（避免 EMPTY_QUOTA 慢失败阻塞串行控制面 54.5–95s）。 */
 export const ACTIVE_POLL_TIMEOUT_MS = 18_000;
@@ -533,13 +538,38 @@ export default function contribute(server: PluginServerContext) {
   const readActiveEmailForTick = createTickReadEmailReader((options) => wincred.readEmail(options));
   const backend = new ManagedBackend(dataDir);
   const quotaReadLogger = createQuotaReadLogger();
+  const stateStore = new StateStore(dataDir);
+  const pluginStartedAt = Date.now();
+  const stableHostId = stableHostIdentity();
+  const externalBurnTracker = new ExternalBurnTracker();
+  let kCalibrator: KCalibrator | null = null;
+  const calibratorFor = (): KCalibrator => (kCalibrator ??= new KCalibrator(stateStore.current.kCalibration));
+  const currentKResolver = (): KResolver => {
+    const calibrator = calibratorFor();
+    return (tier, groupId) => calibrator.getK(tier, groupId);
+  };
   const quotaStore = new QuotaStore(backend, {
     onProgress: notifySubscribers,
     onRead: (event) => quotaReadLogger.record(event),
+    onFreshQuota: (accountId, quota, account) => {
+      // R198 v5: calibrate k_g from clean fresh readings (persisted rolling window) and track external burn.
+      try {
+        const calibrator = calibratorFor();
+        const observed = calibrator.observe(accountId, quota, (account as { subscriptionTier?: string | null } | undefined)?.subscriptionTier ?? null);
+        if (observed.changed && stateStore.isAvailable && !stateStore.isQuarantined) {
+          const snapshot = calibrator.snapshot();
+          void stateStore.update((draft) => { draft.kCalibration = snapshot; })
+            .catch((error) => logAsyncFailure("k calibration persist failed", error));
+        }
+        const activeId = activeEmail ? quotaStore.findAccountByEmail(activeEmail)?.id ?? null : null;
+        externalBurnTracker.observe(accountId, quota, Date.now(), activeId);
+      } catch (error) {
+        logAsyncFailure("fresh quota observation failed", error);
+      }
+    },
     // One daemon log line when the host enters / leaves host-degraded (state change only).
     onHostHealthChange: (event) => emitPluginLog(hostHealthLogChannel(event), hostHealthLogLine(event)),
   });
-  const stateStore = new StateStore(dataDir);
   const epoch = randomUUID();
   // Instance-level cancellation for election sampling: dispose aborts in-flight rounds immediately
   // instead of waiting for the backend subprocess teardown to fail the pending requests.
@@ -567,6 +597,10 @@ export default function contribute(server: PluginServerContext) {
   let sessionsCache: Awaited<ReturnType<PaseoLocalClient["listAntigravitySessions"]>> = [];
   let lastDecision: ElectionDecision | null = null;
   let lastDecisionAccountId: string | null = null;
+  // R198 v5 cold-idle reclaim clock anchors: only real AG turn end / user manual switch (persisted).
+  let lastRealTurnEndRuntime: number | null = null;
+  let lastManualSwitchRuntime: number | null = null;
+  let lastColdProbeAt = 0;
   let lastCandidateSampleAt = 0;
   let lastActivePollAt = 0;
   let lastActivePollAccountId: string | null = null;
@@ -652,6 +686,70 @@ export default function contribute(server: PluginServerContext) {
     softSwitchCooldownUntil =
       Date.now() + Math.min(5 * 60_000, SOFT_SWITCH_ABORT_COOLDOWN_MS * (2 ** (softSwitchAbortStreak - 1)));
   };
+
+  // R198 v5: non-quota consecutive failure backoff (5m → 15m → 45m), persisted in the ledger.
+  async function recordAccountFailure(accountId: string, reasonCode: string): Promise<void> {
+    if (reasonCode === "target-not-fresh") return; // quota drift is not a runtime fault
+    try {
+      if (!stateStore.isAvailable || stateStore.isQuarantined) return;
+      const now = Date.now();
+      await stateStore.update((draft) => {
+        draft.failureBackoff[accountId] = nextFailureBackoff(draft.failureBackoff[accountId], now);
+      });
+    } catch (error) {
+      logAsyncFailure("account failure backoff persist failed", error);
+    }
+  }
+
+  async function clearAccountFailure(accountId: string): Promise<void> {
+    try {
+      if (!stateStore.isAvailable || stateStore.isQuarantined) return;
+      if (!stateStore.current.failureBackoff[accountId]) return;
+      await stateStore.update((draft) => { delete draft.failureBackoff[accountId]; });
+    } catch (error) {
+      logAsyncFailure("account failure backoff clear failed", error);
+    }
+  }
+
+  function markRealTurnEnded(now = Date.now()): void {
+    lastRealTurnEndRuntime = now;
+    if (stateStore.isAvailable && !stateStore.isQuarantined) {
+      void stateStore.update((draft) => { draft.lastRealAgTurnEndAt = now; })
+        .catch((error) => logAsyncFailure("turn idle timestamp persist failed", error));
+    }
+  }
+
+  function markManualSwitch(now = Date.now()): void {
+    lastManualSwitchRuntime = now;
+    if (stateStore.isAvailable && !stateStore.isQuarantined) {
+      void stateStore.update((draft) => { draft.lastManualSwitchAt = now; })
+        .catch((error) => logAsyncFailure("manual switch timestamp persist failed", error));
+    }
+  }
+
+  const rankingExtras = (now: number) => ({
+    kResolver: currentKResolver(),
+    hostId: stableHostId,
+    burningAccountIds: externalBurnTracker.burningAccountIds(now),
+    failureBackoff: stateStore.current.failureBackoff ?? {},
+  });
+
+  /** R198 v5: one sanitized structured decision audit line per actual election/reclaim (no emails/tokens). */
+  function emitDecisionAudit(decision: ElectionDecision | null | undefined, currentAccountId: string, currentQuota: NormalizedAccountQuota | undefined): void {
+    if (!decision) return;
+    const isActualDecision = decision.action === "switch" || (decision.action === "wait" && decision.pressure === "exhausted");
+    if (!isActualDecision) return;
+    const targetAudit = decision.targetAccountId
+      ? decision.audits.find((a) => a.accountId === decision.targetAccountId)
+      : undefined;
+    let accountId = targetAudit?.accountId ?? currentAccountId;
+    let physics = targetAudit?.physics;
+    if (!physics && currentQuota && decision.requiredGroups.length) {
+      physics = scoreQuotaPhysics(currentQuota, decision.requiredGroups, Date.now(), currentKResolver());
+    }
+    if (!physics) return;
+    emitPluginLog("info", decisionAuditLine(decisionAuditRecord({ accountId, physics, reasonCode: decision.reasonCode })));
+  }
 
   const cachedStandbySamples = (excludeAccountId: string): StandbySample[] =>
     quotaStore.accounts()
@@ -825,17 +923,21 @@ export default function contribute(server: PluginServerContext) {
     if (!q || q.forbidden || q.restricted || quotaStore.getUnavailability(accountId)) return false;
     const now = Date.now();
     const groupsToCheck = requiredGroups?.length ? requiredGroups : q.groups.map((g) => g.groupId);
-    return groupsToCheck.length > 0 && groupsToCheck.every((gid) => {
+    const windowsOk = groupsToCheck.length > 0 && groupsToCheck.every((gid) => {
       const g = q.groups.find((x) => x.groupId === gid);
       if (!g || !isWindowUsable(g.w5h, now, ACTIVE_FRESH_MAX_AGE_MS) || !isWindowUsable(g.weekly, now, ACTIVE_FRESH_MAX_AGE_MS)) {
         return false;
       }
-      // R10 方案 2：软切活体核验与选举软切过滤共用唯一余量权威（5h >= 20%、weekly 严格 > 5%）；
-      // 硬切保持 > 0% 的 eligible 底线（含第三梯队残血兜底目标）。
-      return options?.softSwitch
-        ? hasSoftSwitchCandidateHeadroom(g.w5h.remaining, g.weekly.remaining)
-        : g.w5h.remaining > 0 && g.weekly.remaining > 0;
+      return g.w5h.remaining > 0 && g.weekly.remaining > 0;
     });
+    if (!windowsOk) return false;
+    if (options?.softSwitch) {
+      // R198 v5 quiet switch target: still in first pool (Score > 0) or an unopened sealed reserve
+      // (only idle-soft may open it). Residual score-0 accounts are never quiet-switch targets.
+      const physics = scoreQuotaPhysics(q, groupsToCheck, now, currentKResolver());
+      return physics.sealed || physics.score > 0;
+    }
+    return true;
   }
 
   const engine = new SwitchEngine({
@@ -867,6 +969,7 @@ export default function contribute(server: PluginServerContext) {
     getCachedQuota: (accountId) => quotaStore.getQuota(accountId),
     isTargetFreshForSwitch: (accountId, requiredGroups, options) =>
       checkTargetFreshForSwitch(accountId, requiredGroups, options),
+    recordAccountFailure: (accountId, reasonCode) => recordAccountFailure(accountId, reasonCode),
     electFallbackTarget: async ({ priorAccountId, excludedAccountIds, exclusionReasons, requiredGroups }) => {
       await quotaStore.syncAccounts().catch(() => undefined);
       const excludeBaseId = priorAccountId ?? "__none__";
@@ -935,6 +1038,7 @@ export default function contribute(server: PluginServerContext) {
         lastUsedAt: stateStore.current.lastUsedAt,
         excludedAccountIds,
         ...(exclusionReasons ? { excludedAccountReasons: exclusionReasons } : {}),
+        ...rankingExtras(now),
         forceZeroSwitch: true,
       });
 
@@ -958,6 +1062,7 @@ export default function contribute(server: PluginServerContext) {
           lastUsedAt: stateStore.current.lastUsedAt,
           excludedAccountIds,
           ...(exclusionReasons ? { excludedAccountReasons: exclusionReasons } : {}),
+          ...rankingExtras(sampleNow),
           forceZeroSwitch: true,
         });
       }
@@ -965,6 +1070,7 @@ export default function contribute(server: PluginServerContext) {
       // sampling summary, or a synthesized fast-path summary when the 5min cache fast path skipped
       // sampling. A confirmed fast-path switch always emits.
       emitElectionLog(excludeBaseId, sampleSummary ?? electionExitSummary(cachedCandidates, "fast-path"), decision.reasonCode, decision);
+      emitDecisionAudit(decision, excludeBaseId, priorAuditQuota);
 
       await recordElectionAudit(decision, excludeBaseId, priorAuditQuota, "target-fallback", excludedAccountIds);
       if (decision.action !== "switch" || !decision.targetAccountId) return null;
@@ -1055,12 +1161,19 @@ export default function contribute(server: PluginServerContext) {
     }));
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
       if (disposed || !launchManaged() || !isAntigravityProvider(agent.provider) || !turnId) return;
+      // R198 v5: only a real AG turn ending moves the cold-idle clock; quota polling never does.
+      markRealTurnEnded(Date.now());
       // R114-r3 Z2: routine turn settlement needs a readable ledger. While capacity-quarantined
       // (or otherwise unavailable) skip it silently; failed quota turns below still fall through
       // to the durable quota-stop spool, so no operational safety event is dropped.
       if (stateStore.isAvailable && !stateStore.isQuarantined) {
         await engine.settleTurnOutcome(agent.id, turnId, outcome.kind);
         resetSoftSwitchCooldown();
+      }
+      if (outcome.kind === "completed") {
+        // R198 v5: the first healthy completed turn clears non-quota failure backoff for this account.
+        const activeId = quotaStore.findAccountByEmail(activeEmail)?.id;
+        if (activeId) await clearAccountFailure(activeId);
       }
       if (outcome.kind === "failed" && !isExplicitQuotaFailure(outcome.error) && isQuotaSuspectFailure(outcome.error)) {
         console.warn("[antigravity-accounts] quota-suspect turn failure unmatched " + JSON.stringify({
@@ -1251,6 +1364,10 @@ export default function contribute(server: PluginServerContext) {
     // independent bounded retry (the tick picks it up) instead of being swallowed forever.
     await attemptAccountProviderStart(providerRetry, () => accountProvider.start(), Date.now(), warnProviderStartFailure);
     await engine.initialize();
+    // R198 v5: restore persisted calibration / cold-idle clock anchors after the ledger is loaded.
+    kCalibrator = new KCalibrator(stateStore.current.kCalibration);
+    if (lastRealTurnEndRuntime === null) lastRealTurnEndRuntime = stateStore.current.lastRealAgTurnEndAt;
+    if (lastManualSwitchRuntime === null) lastManualSwitchRuntime = stateStore.current.lastManualSwitchAt;
     // v0.7.4 G5：把持久化的自动续跑配置同步给已连接/将重连的桥接层。
     broker.setAutoContinueConfig(stateStore.current.autoContinue);
     await reconcileLaunchMode();
@@ -1565,7 +1682,63 @@ export default function contribute(server: PluginServerContext) {
               }
               const currentLiveSessions = sessionsCache.filter((s) => !s.archived && s.status !== "closed");
               const currentRunningSessions = currentLiveSessions.filter((s) => isSessionBusy(s));
-              const decision = await evaluateAutoSwitch(activeAccount.id, currentLiveSessions);
+              let decision = await evaluateAutoSwitch(activeAccount.id, currentLiveSessions);
+              if (decision?.action === "switch" && decision.targetAccountId) {
+                // R198 v5: single-target live verification before commit. Fresh reading is fed back
+                // into scoreAndRankAccounts; a drifted target is replaced by the true fresh winner
+                // with bounded re-verification (never an infinite loop, never a stale commit).
+                const baseCandidates = cachedStandbySamples(activeAccount.id);
+                const verifyNow = Date.now();
+                const verification = await verifyAndReselectSwitchTarget({
+                  decision,
+                  electionInput: {
+                    now: verifyNow,
+                    currentAccountId: activeAccount.id,
+                    currentQuota: quotaStore.getQuota(activeAccount.id),
+                    requiredModelIds: [],
+                    requiredGroupIds: decision.requiredGroups,
+                    candidates: baseCandidates,
+                    cooldown: stateStore.current.cooldown,
+                    lastUsedAt: stateStore.current.lastUsedAt,
+                    forceZeroSwitch: decision.confirmedZero,
+                    idleSoftSwitchEligible: decision.switchMode === "idle-soft",
+                    coldIdleReclaimEligible: decision.switchMode === "cold-idle-reclaim",
+                    ...rankingExtras(verifyNow),
+                  },
+                  baseCandidates,
+                  fetchFresh: async (accountId) => quotaStore.fetchAccountQuota(accountId, TARGET_FRESH_FETCH_TIMEOUT_MS, { retries: 1, retryDelaysMs: [1_000] }).catch(() => undefined),
+                  now: () => Date.now(),
+                  maxAttempts: 3,
+                });
+                if (verification.decision) {
+                  decision = verification.decision;
+                  if (verification.changed) {
+                    const auditSource = decision.switchMode === "cold-idle-reclaim" ? "cold-idle-reclaim"
+                      : decision.switchMode === "idle-soft" ? "idle-low" : "quota-zero";
+                    await recordElectionAudit(decision, activeAccount.id, quotaStore.getQuota(activeAccount.id), auditSource);
+                  }
+                } else {
+                  const failedMode = decision.switchMode ?? "hard";
+                  const previous = decision;
+                  if (failedMode === "hard") {
+                    decision = {
+                      ...previous, action: "wait", switchMode: undefined, targetAccountId: undefined, standbyAccountId: undefined,
+                      reasonCode: "target-verification-failed",
+                      reasonText: "候选账号活体核验时额度已变化或不再值得切换，暂不切换，等待下一次评估。",
+                    };
+                  } else {
+                    decision = {
+                      ...previous, action: "keep", switchMode: undefined, targetAccountId: undefined, standbyAccountId: undefined,
+                      reasonCode: failedMode === "cold-idle-reclaim" ? "cold-idle-reclaim-not-worthwhile" : "soft-switch-no-headroom",
+                      reasonText: failedMode === "cold-idle-reclaim"
+                        ? "候选账号实时续航已不再明显优于当前账号，放弃本次冷缓存归位。"
+                        : "候选账号实时续航已不再适合静默预切，放弃本次空闲切换。",
+                    };
+                    bumpSoftSwitchCooldown();
+                  }
+                }
+              }
+              emitDecisionAudit(decision, activeAccount.id, quotaStore.getQuota(activeAccount.id));
               lastDecision = decision;
               lastDecisionAccountId = decision ? activeAccount.id : null;
               // 派单 109-B（F4）：进入/离开全耗尽等待零延迟同步（runTick finally 兜底保留）。
@@ -1590,7 +1763,7 @@ export default function contribute(server: PluginServerContext) {
               if (decision?.action === "switch" && decision.targetAccountId) {
                 const target = quotaStore.getAccount(decision.targetAccountId);
                 if (target && !quotaStore.getUnavailability(target.id)) {
-                  const isSoftSwitch = decision.switchMode === "idle-soft";
+                  const isSoftSwitch = decision.switchMode === "idle-soft" || decision.switchMode === "cold-idle-reclaim";
                   let softAbortBeforeLock = false;
                   if (isSoftSwitch) {
                     const freshOk = await checkTargetFreshForSwitch(target.id, decision.requiredGroups, { softSwitch: true }).catch(() => false);
@@ -1751,6 +1924,17 @@ export default function contribute(server: PluginServerContext) {
       !broker.snapshot().some((b) => b.busy) &&
       !state.pendingResumes.some((r) => r.dispatchState !== "needs-user-check") &&
       now >= softSwitchCooldownUntil;
+    const allAgIdle = idleSoftSwitchEligible;
+    const coldEnabled = state.coldIdleReclaimEnabled !== false;
+    const coldIdleReclaimEligible = coldEnabled && allAgIdle && isColdIdleReclaimDue({
+      now,
+      enabled: coldEnabled,
+      lastRealTurnEndAt: lastRealTurnEndRuntime ?? state.lastRealAgTurnEndAt,
+      lastManualSwitchAt: lastManualSwitchRuntime ?? state.lastManualSwitchAt,
+      baselineAt: pluginStartedAt,
+      allAgIdle,
+      hasRunningTurn: activeRunningSessions.length > 0 || broker.snapshot().some((b) => b.busy),
+    });
 
     const currentQuota = quotaStore.getQuota(currentAccountId);
     const preCheck = electAccount({
@@ -1763,14 +1947,54 @@ export default function contribute(server: PluginServerContext) {
       lastUsedAt: state.lastUsedAt,
       forceZeroSwitch: confirmedQuotaStops.length > 0,
       idleSoftSwitchEligible,
+      coldIdleReclaimEligible,
+      ...rankingExtras(now),
     });
-    if (preCheck.pressure === "ok" || preCheck.reasonCode === "cooldown" || preCheck.reasonCode === "current-state-unverified") {
+    if (preCheck.reasonCode === "cooldown" || preCheck.reasonCode === "current-state-unverified") {
       // Back to a healthy/unverified state: end any steady episode so the next steady exit logs immediately.
       electionLogGate.reset();
       return preCheck;
     }
 
     const cached = cachedStandbySamples(currentAccountId);
+    if (preCheck.pressure === "ok") {
+      if (coldIdleReclaimEligible) {
+        const cachedCold = electAccount({
+          now, currentAccountId, currentQuota, requiredModelIds: modelIds, candidates: cached,
+          cooldown: state.cooldown, lastUsedAt: state.lastUsedAt, forceZeroSwitch: false,
+          idleSoftSwitchEligible: false, coldIdleReclaimEligible: true, ...rankingExtras(now),
+        });
+        if (cachedCold.action === "switch" && cachedCold.switchMode === "cold-idle-reclaim") {
+          emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), cachedCold.reasonCode, cachedCold);
+          await recordElectionAudit(cachedCold, currentAccountId, currentQuota, "cold-idle-reclaim");
+          return cachedCold;
+        }
+        if (now - lastColdProbeAt >= COLD_PROBE_COOLDOWN_MS) {
+          lastColdProbeAt = now;
+          let coldSampleSummary: ElectionSampleSummary | undefined;
+          const sampled = await quotaStore.sampleCandidatesForElection(currentAccountId, undefined, undefined, {
+            signal: electionSamplingAbort.signal,
+            onSummary: (s) => { coldSampleSummary = s; },
+          });
+          lastCandidateSampleAt = Date.now();
+          const probeNow = Date.now();
+          const probeQuota = quotaStore.getQuota(currentAccountId);
+          const liveCold = electAccount({
+            now: probeNow, currentAccountId, currentQuota: probeQuota, requiredModelIds: modelIds, candidates: sampled,
+            cooldown: stateStore.current.cooldown, lastUsedAt: stateStore.current.lastUsedAt, forceZeroSwitch: false,
+            idleSoftSwitchEligible: false, coldIdleReclaimEligible: true, ...rankingExtras(probeNow),
+          });
+          emitElectionLog(currentAccountId, coldSampleSummary ?? electionExitSummary(sampled, "fast-path"), liveCold.reasonCode, liveCold);
+          if (liveCold.action === "switch") {
+            await recordElectionAudit(liveCold, currentAccountId, probeQuota, "cold-idle-reclaim");
+          }
+          return liveCold;
+        }
+      }
+      // Back to a healthy state: end any steady episode so the next steady exit logs immediately.
+      electionLogGate.reset();
+      return preCheck;
+    }
 
     if (preCheck.pressure === "low") {
       const cachedDecision = electAccount({
@@ -1783,6 +2007,8 @@ export default function contribute(server: PluginServerContext) {
         lastUsedAt: state.lastUsedAt,
         forceZeroSwitch: false,
         idleSoftSwitchEligible,
+        coldIdleReclaimEligible,
+        ...rankingExtras(now),
       });
       if (cachedDecision.action === "switch") {
         if (canUseFastPathSwitch(cachedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
@@ -1826,6 +2052,8 @@ export default function contribute(server: PluginServerContext) {
       cooldown: state.cooldown,
       lastUsedAt: state.lastUsedAt,
       forceZeroSwitch: confirmedQuotaStops.length > 0,
+      coldIdleReclaimEligible: false,
+      ...rankingExtras(now),
     });
     if (canUseFastPathSwitch(fastExhaustedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
       emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), fastExhaustedDecision.reasonCode, fastExhaustedDecision);
@@ -1862,6 +2090,8 @@ export default function contribute(server: PluginServerContext) {
       cooldown: stateStore.current.cooldown,
       lastUsedAt: stateStore.current.lastUsedAt,
       forceZeroSwitch: confirmedQuotaStops.length > 0,
+      coldIdleReclaimEligible: false,
+      ...rankingExtras(Date.now()),
     });
 
     // One structured line per decision (steady duplicates suppressed by the gate): the live sampling
@@ -1977,6 +2207,7 @@ export default function contribute(server: PluginServerContext) {
           candidates: cachedStandbySamples(activeAccount.id),
           cooldown: state.cooldown,
           lastUsedAt: state.lastUsedAt,
+          ...rankingExtras(Date.now()),
         })
       : undefined;
 
@@ -1999,6 +2230,7 @@ export default function contribute(server: PluginServerContext) {
       operationId: authorization?.id ?? tx?.id ?? null,
       quotaMonitor: activeMonitor,
       autoContinue: state.autoContinue,
+      coldIdleReclaimEnabled: state.coldIdleReclaimEnabled !== false,
       quotaAutomation: {
         enabled: autoEnabled,
         status: autoStatus,
@@ -2200,6 +2432,16 @@ export default function contribute(server: PluginServerContext) {
       return { snapshot: await buildSnapshot(false) };
     }
 
+    if (input.action === "set-cold-idle-reclaim") {
+      // R198 v5：冷缓存空闲归位开关持久化（默认开启）。
+      if (typeof input.enabled !== "boolean") throw new Error("请明确选择是否开启冷缓存空闲归位。");
+      await stateStore.update((draft) => { draft.coldIdleReclaimEnabled = Boolean(input.enabled); });
+      if (!input.enabled) clearDecision(true);
+      else wakeTick();
+      notifySubscribers();
+      return { snapshot: await buildSnapshot(false) };
+    }
+
     if (input.action === "retry-resume") {
       if (!input.agentId) throw new Error("缺少需要补发续跑的会话编号。");
       await engine.retryNeedsUserCheck(input.agentId);
@@ -2239,6 +2481,7 @@ export default function contribute(server: PluginServerContext) {
         clearDecision(true);
         resetAutoSwitchBackoff();
         resetSoftSwitchCooldown();
+        markManualSwitch(Date.now());
         await engine.startSwitch({
           id: input.operationId,
           accountId: target.id,
@@ -2247,6 +2490,9 @@ export default function contribute(server: PluginServerContext) {
           allowInterrupt: true,
           api: context.paseo,
         });
+        void engine.waitSettled().then((settled) => {
+          if (settled?.phase === "ready") return clearAccountFailure(settled.accountId);
+        }).catch(() => undefined);
       } else if (input.action === "retry") {
         clearDecision(true);
         resetAutoSwitchBackoff();

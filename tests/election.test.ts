@@ -4,17 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  canUseFastPathSwitch, effectiveWeeklyResetAt, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS,
-  previewStandbyCandidate, WEEKLY_RESET_TIER_TOLERANCE_MS, WEEKLY_WINDOW_MS,
-  CANDIDATE_MIN_WEEKLY, CANDIDATE_MIN_5H, PRIMARY_MIN_WEEKLY, PRIMARY_MIN_5H, EXPIRING_SOON_WINDOW_MS,
-  IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY, hasSoftSwitchCandidateHeadroom,
+  canUseFastPathSwitch, electAccount, FAST_SWITCH_CACHE_MAX_AGE_MS,
+  previewStandbyCandidate,
 } from "../server/election.ts";
+import {
+  COLD_RECLAIM_HYSTERESIS_RATIO, DEFAULT_K_RESOLVER, K_DEFAULT, K_MAX, K_MIN, K_SAMPLE_WINDOW,
+  RESIDUAL_MIN_R, SCORE_BETA, SCORE_C, SCORE_T0_HOURS, TOP_BAND_GAP_RATIO,
+  resolveK, scoreAndRankAccounts, scoreFromAggregate, scoreQuotaPhysics, stableHostSlotHash,
+} from "../server/election-scoring.ts";
 import { BackendError, ManagedBackend } from "../server/managed-backend.ts";
 import { QuotaStore, resolveGroupForModel, type NormalizedAccountQuota, type StandbySample } from "../server/quota-store.ts";
 
 const NOW = Date.UTC(2026, 10, 26, 5, 0, 0);
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
 
 function makeQuota(
   gemini5h: number,
@@ -57,6 +61,10 @@ function standby(id: string, quota: NormalizedAccountQuota, source: StandbySampl
   return { accountId: id, email: `${id}@example.test`, source, quota };
 }
 
+function score(q: NormalizedAccountQuota, groups: readonly string[] = ["gemini"]): number {
+  return scoreQuotaPhysics(q, groups, NOW, DEFAULT_K_RESOLVER).score;
+}
+
 test("dynamically resolves current and future models without hardcoded model lists", () => {
   const groups = makeQuota(1, 1).groups;
   assert.equal(resolveGroupForModel("gemini-pro-orchestrator-neon", groups), "gemini");
@@ -92,114 +100,6 @@ test("triggers switch only at 0%, warns at <= 10%, keeps above 10%", () => {
   });
   assert.equal(exhausted.action, "switch");
   assert.equal(exhausted.targetAccountId, "b");
-});
-
-test("prioritizes earlier weekly-reset tier first, then weekly remaining, then 5h remaining, then reset/LRU tie-breaks (v0.7.0)", () => {
-  // 1) A weekly reset >24h earlier wins even against a higher 5h remaining on the later account.
-  const byResetTier = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("low5h-early-highwk", makeQuota(0.80, 0.99, { r5h: NOW + 10 * MIN, rWeekly: NOW + 12 * HOUR })),
-      standby("high5h-late-lowwk", makeQuota(0.95, 0.40, { r5h: NOW + 180 * MIN, rWeekly: NOW + 96 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(byResetTier.action, "switch");
-  assert.equal(byResetTier.targetAccountId, "low5h-early-highwk");
-  assert.equal(byResetTier.reasonCode, "earliest-weekly-reset");
-
-  // 2) Within the earliest weekly-reset tier (5h/10h apart <= 24h), highest weekly remaining
-  //    wins; the 72h-reset account is outside the tier even with a full 5h window.
-  const byWeekly = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("full5h-early-midwk", makeQuota(1.0, 0.50, { r5h: NOW + 30 * MIN, rWeekly: NOW + 10 * HOUR })),
-      standby("full5h-late-highwk", makeQuota(1.0, 0.90, { r5h: NOW + 180 * MIN, rWeekly: NOW + 72 * HOUR })),
-      standby("partial5h-highwk", makeQuota(0.90, 1.0, { r5h: NOW + 20 * MIN, rWeekly: NOW + 5 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(byWeekly.action, "switch");
-  assert.equal(byWeekly.targetAccountId, "partial5h-highwk");
-  assert.equal(byWeekly.reasonCode, "highest-weekly-among-earliest-reset");
-
-  // 3) Weekly resets 24h apart share one tier; with weekly AND 5h tied, the earlier weekly
-  //    reset wins the tie-break (then earlier 5h reset, then LRU).
-  const byResetTiebreak = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("tied-late", makeQuota(1.0, 0.80, { r5h: NOW + 120 * MIN, rWeekly: NOW + 48 * HOUR })),
-      standby("tied-early", makeQuota(1.0, 0.80, { r5h: NOW + 30 * MIN, rWeekly: NOW + 24 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: { "tied-early": NOW - 10_000, "tied-late": NOW - 60_000 },
-  });
-  assert.equal(byResetTiebreak.action, "switch");
-  assert.equal(byResetTiebreak.targetAccountId, "tied-early");
-  assert.equal(byResetTiebreak.reasonCode, "weekly-reset-and-quota-tiebreak");
-
-  const byLruTiebreak = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("recent", makeQuota(1.0, 1.0, { r5h: null, rWeekly: null })),
-      standby("stale-lru", makeQuota(1.0, 1.0, { r5h: null, rWeekly: null })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: { recent: NOW - 10_000, "stale-lru": NOW - 120_000 },
-  });
-  assert.equal(byLruTiebreak.action, "switch");
-  assert.equal(byLruTiebreak.targetAccountId, "stale-lru");
-  assert.equal(byLruTiebreak.reasonCode, "weekly-reset-and-quota-tiebreak");
-});
-
-test("handles missing resetAt gracefully: unstarted full accounts anchor at now+7d and lose to a 24h reset", () => {
-  // The unstarted 100% account anchors at now + 7d; the dated account resets in 24h, which is
-  // >24h earlier, so the reset tier wins even though the unstarted account has more quota.
-  const resetTierWins = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5, { rWeekly: null }),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("undated", makeQuota(1, 1, { r5h: null, rWeekly: null })),
-      standby("dated", makeQuota(0.7, 0.8, { r5h: NOW + 60 * MIN, rWeekly: NOW + 24 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(resetTierWins.action, "switch");
-  assert.equal(resetTierWins.targetAccountId, "dated");
-  assert.equal(resetTierWins.reasonCode, "earliest-weekly-reset");
-
-  const datedWinsTie = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5, { rWeekly: null }),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("undated", makeQuota(1, 1, { r5h: null, rWeekly: null })),
-      standby("dated", makeQuota(1, 1, { r5h: NOW + 60 * MIN, rWeekly: NOW + 24 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(datedWinsTie.action, "switch");
-  assert.equal(datedWinsTie.targetAccountId, "dated");
-  assert.equal(datedWinsTie.reasonCode, "earliest-weekly-reset");
 });
 
 test("breaks cooldown immediately on confirmed zero while blocking ping-pong back to departed source", () => {
@@ -244,6 +144,7 @@ test("excludes failed switch targets and chooses the next eligible candidate", (
   assert.equal(decision.targetAccountId, "c");
   assert.equal(decision.audits.find((a) => a.accountId === "b")?.reason, "excluded-target-failed");
 });
+
 
 test("QuotaStore does not bump observedAt on a stale reading whose resetAt boundary already passed", async () => {
   const pastResetIso = new Date(NOW - 5 * MIN).toISOString();
@@ -338,36 +239,6 @@ test("QuotaStore falls back to valid recent cache on transient timeout and rejec
   assert.equal(decision.reasonCode, "no-eligible-account");
 });
 
-test("previewStandbyCandidate returns #1 standby purely from cached quota following the weekly-reset -> weekly -> 5h rule and respects cooldown departed list", () => {
-  const candidates = [
-    standby("departed", makeQuota(1.0, 0.95, { r5h: NOW + 180 * MIN }), "cache"),
-    standby("early", makeQuota(0.8, 0.7, { r5h: NOW + 30 * MIN }), "cache"),
-    standby("late", makeQuota(1.0, 0.80, { r5h: NOW + 90 * MIN }), "cache"),
-  ];
-  const preview = previewStandbyCandidate({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0.9, 0.9),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates,
-    cooldown: { until: NOW + 60_000, departedAccountIds: ["departed"] },
-    lastUsedAt: {},
-  });
-  assert.equal(preview?.accountId, "late");
-  assert.equal(preview?.reasonCode, "highest-weekly-among-earliest-reset");
-
-  const afterCooldown = previewStandbyCandidate({
-    now: NOW + 120_000,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0.9, 0.9, { observedAt: NOW + 120_000 }),
-    requiredModelIds: [],
-    candidates,
-    cooldown: { until: NOW + 60_000, departedAccountIds: ["departed"] },
-    lastUsedAt: {},
-  });
-  assert.equal(afterCooldown?.accountId, "departed");
-  assert.equal(afterCooldown?.reasonCode, "highest-weekly-among-earliest-reset");
-});
 
 test("QuotaStore limits refresh concurrency to 7 with priority, auto-recovers transient failures in pass 2, and clears stale failures", async () => {
   let now = NOW;
@@ -493,113 +364,6 @@ test("QuotaStore preserves existing quota when backend returns empty non-forbidd
   assert.equal(store.getQuota("a1")?.groups[0]?.w5h?.remaining, 0.75);
 });
 
-test("ignores unstarted 100% windows with null resetAt in another required group so tiebreak reset ordering stays intact", () => {
-  const withNullClaude = (g5hReset: number, gWkReset: number, cVal = 1, g5h = 0.99, gWk = 0.90): NormalizedAccountQuota => ({
-    fetchedAt: NOW,
-    tier: "PRO",
-    isPro: true,
-    forbidden: false,
-    restricted: false,
-    modelNames: new Set(),
-    groups: [
-      {
-        groupId: "gemini",
-        name: "Gemini Models",
-        w5h: { remaining: g5h, resetAt: g5hReset, observedAt: NOW },
-        weekly: { remaining: gWk, resetAt: gWkReset, observedAt: NOW },
-      },
-      {
-        groupId: "claude-gpt",
-        name: "Claude and GPT models",
-        w5h: { remaining: cVal, resetAt: null, observedAt: NOW },
-        weekly: { remaining: cVal, resetAt: null, observedAt: NOW },
-      },
-    ],
-  });
-
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: withNullClaude(NOW + 2 * HOUR, NOW + 48 * HOUR),
-    requiredModelIds: ["gemini-4-neon", "claude-opus-5-6"],
-    candidates: [
-      standby("early", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR)),
-      standby("late", withNullClaude(NOW + 180 * MIN, NOW + 12 * HOUR)),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  // Make current exhausted on Gemini so switch triggers:
-  const exhaustedCur = withNullClaude(NOW + 2 * HOUR, NOW + 48 * HOUR);
-  exhaustedCur.groups[0]!.w5h!.remaining = 0;
-  const switched = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: exhaustedCur,
-    requiredModelIds: ["gemini-4-neon", "claude-opus-5-6"],
-    candidates: [
-      standby("early", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR)),
-      standby("late", withNullClaude(NOW + 180 * MIN, NOW + 12 * HOUR)),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "keep");
-  assert.equal(switched.action, "switch");
-  // Weekly resets 12h vs 24h share one tier; quotas tie, so the earlier WEEKLY reset wins
-  // the v0.7.0 tie-break (before the 5h reset comparison).
-  assert.equal(switched.reasonCode, "weekly-reset-and-quota-tiebreak");
-  assert.equal(switched.targetAccountId, "late");
-
-  // Full-group preview (no required models) must behave identically:
-  const preview = previewStandbyCandidate({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: withNullClaude(NOW + 2 * HOUR, NOW + 48 * HOUR),
-    requiredModelIds: [],
-    candidates: [
-      standby("late", withNullClaude(NOW + 180 * MIN, NOW + 12 * HOUR), "cache"),
-      standby("early", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR), "cache"),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(preview?.accountId, "late");
-  assert.equal(preview?.reasonCode, "weekly-reset-and-quota-tiebreak");
-
-  // v0.7.0: the weekly-reset tier outranks quota — the 24h-reset account beats the 72h-reset
-  // account (>24h gap) even though the latter has more 5h/weekly remaining.
-  const higherSecondary = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: exhaustedCur,
-    requiredModelIds: ["gemini-4-neon", "claude-opus-5-6"],
-    candidates: [
-      standby("lower", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR, 1, 0.90, 0.90)),
-      standby("fuller", withNullClaude(NOW + 180 * MIN, NOW + 72 * HOUR, 1, 1.0, 0.95)),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(higherSecondary.action, "switch");
-  assert.equal(higherSecondary.targetAccountId, "lower");
-  assert.equal(higherSecondary.reasonCode, "earliest-weekly-reset");
-
-  // Sub-100% window missing resetAt must NOT be treated as unstarted (shortResetAt stays undefined -> sorts behind dated ties):
-  const partialMissing = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: exhaustedCur,
-    requiredModelIds: ["gemini-4-neon", "claude-opus-5-6"],
-    candidates: [
-      standby("early-broken", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR, 0.5)),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(partialMissing.audits[0]?.shortResetAt, undefined);
-  assert.equal(partialMissing.audits[0]?.shortRemaining, 0.5);
-});
 
 test("QuotaStore upgrades active scheduled refresh to manual and fires per-account progress callbacks", async () => {
   let progressCalls = 0;
@@ -816,125 +580,6 @@ test("electAccount rejects stale prior quota as current-state-unverified, while 
   assert.deepEqual(fallback.requiredGroups, ["claude-gpt"]);
 });
 
-test("triggers idle-soft switch at 5h <= 5% when idle with ample candidate, and stays keep at 6% or when busy", () => {
-  const ample = [standby("b", makeQuota(0.9, 0.9))];
-
-  // 5h = 5% + idleSoftSwitchEligible: true -> idle-soft switch
-  const soft = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.05, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: ample,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(soft.action, "switch");
-  assert.equal(soft.switchMode, "idle-soft");
-  assert.equal(soft.pressure, "low");
-  assert.equal(soft.confirmedZero, false);
-  assert.equal(soft.reasonCode, "idle-soft-switch");
-  assert.equal(soft.targetAccountId, "b");
-
-  // 5h = 6% + idle -> still keep (prefetch-only)
-  const above5 = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.06, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: ample,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(above5.action, "keep");
-  assert.equal(above5.pressure, "low");
-  assert.equal(above5.reasonCode, "prefetch-only");
-
-  // 5h = 5% + busy (idleSoftSwitchEligible: false) -> still keep
-  const busy = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.05, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: ample,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: false,
-  });
-  assert.equal(busy.action, "keep");
-  assert.equal(busy.pressure, "low");
-  assert.equal(busy.reasonCode, "prefetch-only");
-});
-
-test("enforces asymmetric weekly <= 1% soft-switch threshold vs 5h <= 5%", () => {
-  const ample = [standby("b", makeQuota(0.9, 0.9))];
-
-  // weekly = 3%, 5h = 50% -> does NOT trigger soft switch
-  const weeklyAt3 = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.5, 0.03),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: ample,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(weeklyAt3.action, "keep");
-  assert.equal(weeklyAt3.pressure, "low");
-  assert.equal(weeklyAt3.reasonCode, "prefetch-only");
-
-  // weekly = 1%, 5h = 50% + idle -> triggers soft switch
-  const weeklyAt1 = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.5, 0.01),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: ample,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(weeklyAt1.action, "switch");
-  assert.equal(weeklyAt1.switchMode, "idle-soft");
-  assert.equal(weeklyAt1.targetAccountId, "b");
-});
-
-test("soft-switch hysteresis avoids low-headroom lock-in and respects cooldown", () => {
-  // Candidates only have 15% 5h or 3% weekly -> keep with soft-switch-no-headroom
-  const lowHeadroom = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.04, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("low-5h", makeQuota(0.15, 0.9)),
-      standby("low-wk", makeQuota(0.9, 0.03)),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(lowHeadroom.action, "keep");
-  assert.equal(lowHeadroom.pressure, "low");
-  assert.equal(lowHeadroom.reasonCode, "soft-switch-no-headroom");
-
-  // Cooldown blocks soft switch (non-zero)
-  const cooled = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.04, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [standby("b", makeQuota(0.9, 0.9))],
-    cooldown: { until: NOW + 60_000, departedAccountIds: ["x"] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(cooled.action, "wait");
-  assert.equal(cooled.reasonCode, "cooldown");
-});
 
 test("canUseFastPathSwitch accepts <= 5m fresh cache and rejects stale, crossed-reset, restricted, or non-switch decisions", () => {
   const freshCache = [standby("b", makeQuota(0.8, 0.8, { observedAt: NOW - 4 * MIN }), "cache")];
@@ -977,156 +622,6 @@ test("canUseFastPathSwitch accepts <= 5m fresh cache and rejects stale, crossed-
   assert.equal(canUseFastPathSwitch(keepDecision, freshCache, NOW), false);
 });
 
-test("treats 100% and 98% as the same 2% tier (including IEEE 754 subtraction) while separating >= 2.1% gaps", () => {
-  // 1.0 - 0.98 === 0.020000000000000018 in IEEE 754; must still fall within the 2% tier.
-  const sameTier = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("a100", makeQuota(1.0, 0.70, { r5h: NOW + 10 * MIN })),
-      standby("a98", makeQuota(0.98, 0.95, { r5h: NOW + 180 * MIN })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(sameTier.action, "switch");
-  assert.equal(sameTier.targetAccountId, "a98");
-  assert.equal(sameTier.reasonCode, "highest-weekly-among-earliest-reset");
-
-  // 2.1% 5h gap (1.0 vs 0.979) exceeds the 2% tier, but v0.7.0 ranks WEEKLY first:
-  // the 100%-weekly account wins within the shared weekly-reset tier.
-  const outsideTier = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("a100", makeQuota(1.0, 0.50, { r5h: NOW + 180 * MIN })),
-      standby("a979", makeQuota(0.979, 1.0, { r5h: NOW + 10 * MIN })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(outsideTier.action, "switch");
-  assert.equal(outsideTier.targetAccountId, "a979");
-  assert.equal(outsideTier.reasonCode, "highest-weekly-among-earliest-reset");
-});
-
-test("ignores upstream full-quota micro-noise and prefers truly full weekly account across electAccount and previewStandbyCandidate", () => {
-  const candidates = [
-    standby("n03", makeQuota(0.9998465, 0.7425012, { r5h: NOW + 14 * MIN, rWeekly: NOW + 120 * HOUR }), "cache"),
-    standby("shuyan", makeQuota(0.99981076, 0.7488786, { r5h: NOW + 13 * MIN, rWeekly: NOW + 120 * HOUR }), "cache"),
-    standby("n04", makeQuota(0.9997839, 0.9997787, { r5h: NOW + 15 * MIN, rWeekly: NOW + 120 * HOUR }), "cache"),
-    standby("n02", makeQuota(0.99973065, 0.61977774, { r5h: NOW + 12 * MIN, rWeekly: NOW + 120 * HOUR }), "cache"),
-  ];
-
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  assert.equal(decision.targetAccountId, "n04");
-  assert.equal(decision.standbyAccountId, "shuyan");
-  assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
-
-  const preview = previewStandbyCandidate({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0.27, 0.82),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(preview?.accountId, "n04");
-  assert.equal(preview?.reasonCode, "highest-weekly-among-earliest-reset");
-
-  // Two noisy dual-full candidates must tiebreak by earlier reset / LRU instead of noise.
-  const dualFull = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("full-late", makeQuota(0.99985, 0.99985, { r5h: NOW + 90 * MIN, rWeekly: NOW + 48 * HOUR })),
-      standby("full-early", makeQuota(0.99978, 0.99978, { r5h: NOW + 15 * MIN, rWeekly: NOW + 48 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(dualFull.targetAccountId, "full-early");
-  assert.equal(dualFull.reasonCode, "weekly-reset-and-quota-tiebreak");
-});
-
-test("prevents non-transitive chaining across all input permutations when ranking top bands", () => {
-  const a = standby("A", makeQuota(1.00, 0.50, { r5h: NOW + 60 * MIN }));
-  const b = standby("B", makeQuota(0.985, 0.70, { r5h: NOW + 90 * MIN }));
-  const c = standby("C", makeQuota(0.97, 0.99, { r5h: NOW + 30 * MIN }));
-  const perms = [
-    [a, b, c], [a, c, b], [b, a, c],
-    [b, c, a], [c, a, b], [c, b, a],
-  ];
-  for (const list of perms) {
-    const decision = electAccount({
-      now: NOW,
-      currentAccountId: "cur",
-      currentQuota: makeQuota(0, 0.5),
-      requiredModelIds: ["gemini-4-neon"],
-      candidates: list,
-      cooldown: { until: 0, departedAccountIds: [] },
-      lastUsedAt: {},
-    });
-    // v0.7.0: all weekly resets share the 48h tier; C has the highest weekly remaining (0.99),
-    // then B (0.70) outranks A (0.50) for standby — independent of input order.
-    assert.equal(decision.targetAccountId, "C");
-    assert.equal(decision.standbyAccountId, "B");
-    assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
-  }
-});
-
-test("R10 方案 2 契约调整: sub-10% 5h / sub-5% weekly residuals drop to tier-3 bottleneck fallback instead of hijacking", () => {
-  // R10 方案 2 契约调整：旧规则下 0.1% 5h 的满周号借「周额度优先 + 早重置」抢赢（b01pct），
-  // 残血周号 likewise 借早重置抢位。方案 2 将 5h < 10% 或 weekly <= 5% 的 eligible 号一律归入
-  // 第三梯队残血兜底池：健康号存在时绝不抢赢；全残血时按剩余瓶颈能力降序兜底（low-headroom-fallback）。
-  const low5h = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("a2pct", makeQuota(0.02, 0.50, { r5h: NOW + 120 * MIN })),
-      standby("b01pct", makeQuota(0.001, 1.00, { r5h: NOW + 10 * MIN })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  // 两候选 5h 均 < 10% → 全池第三梯队；瓶颈 min(weekly,5h)：a2pct=0.02 > b01pct=0.001。
-  assert.equal(low5h.targetAccountId, "a2pct");
-  assert.equal(low5h.reasonCode, "low-headroom-fallback");
-
-  const lowWeekly = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("wk2pct", makeQuota(1.0, 0.02, { r5h: NOW + 120 * MIN })),
-      standby("wk01pct", makeQuota(1.0, 0.001, { r5h: NOW + 10 * MIN })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  // 两候选 weekly 均 <= 5% → 第三梯队；瓶颈 0.02 > 0.001，wk2pct 兜底胜出（目标不变，原因码更新）。
-  assert.equal(lowWeekly.targetAccountId, "wk2pct");
-  assert.equal(lowWeekly.reasonCode, "low-headroom-fallback");
-});
 
 test("computes nextRecoveryAt from the latest exhausted window per candidate and omits blockedUntil if any zero window lacks resetAt", () => {
   const curExhausted = makeQuota(0, 0, { r5h: NOW + 240 * MIN, rWeekly: NOW + 72 * HOUR });
@@ -1177,547 +672,6 @@ test("computes nextRecoveryAt from the latest exhausted window per candidate and
   assert.equal(currentMissingWeekly.nextRecoveryAt, NOW + 36 * HOUR);
 });
 
-/* ------------------------- v0.7.0 批注 3 weekly-reset-first coverage ------------------------- */
-
-const DAY = 24 * HOUR;
-
-test("v0.7.0 constants and effectiveWeeklyResetAt anchor rules", () => {
-  assert.equal(WEEKLY_WINDOW_MS, 7 * 24 * 60 * 60_000);
-  assert.equal(WEEKLY_RESET_TIER_TOLERANCE_MS, 24 * 60 * 60_000);
-  // Finite reported reset is authoritative.
-  assert.equal(effectiveWeeklyResetAt({ weeklyResetAt: NOW + 3 * HOUR }, NOW), NOW + 3 * HOUR);
-  // Unstarted full account anchors one full weekly window away.
-  assert.equal(effectiveWeeklyResetAt({ weeklyResetAt: undefined, weeklyRemaining: 1 }, NOW), NOW + WEEKLY_WINDOW_MS);
-  assert.equal(effectiveWeeklyResetAt({ weeklyRemaining: 1 }, NOW), NOW + WEEKLY_WINDOW_MS);
-  // Partial quota without a reset reading has no trustworthy anchor.
-  assert.equal(effectiveWeeklyResetAt({ weeklyRemaining: 0.5 }, NOW), undefined);
-  assert.equal(effectiveWeeklyResetAt({}, NOW), undefined);
-  // Non-finite reported values fall back to the remaining-based rule.
-  assert.equal(effectiveWeeklyResetAt({ weeklyResetAt: Number.NaN, weeklyRemaining: 1 }, NOW), NOW + WEEKLY_WINDOW_MS);
-  assert.equal(effectiveWeeklyResetAt({ weeklyResetAt: Number.POSITIVE_INFINITY, weeklyRemaining: 0.4 }, NOW), undefined);
-});
-
-test("v0.7.0 ①: a weekly reset >24h earlier wins even when its weekly remaining is slightly lower", () => {
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("early-lowwk", makeQuota(0.9, 0.80, { rWeekly: NOW + 10 * HOUR })),
-      standby("late-highwk", makeQuota(0.9, 0.95, { rWeekly: NOW + 60 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  assert.equal(decision.targetAccountId, "early-lowwk");
-  assert.equal(decision.reasonCode, "earliest-weekly-reset");
-});
-
-test("v0.7.0 ②: weekly resets <=24h apart share one tier and the higher weekly remaining wins", () => {
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("reset-10h-lowwk", makeQuota(0.9, 0.60, { rWeekly: NOW + 10 * HOUR })),
-      standby("reset-12h-highwk", makeQuota(0.9, 0.90, { rWeekly: NOW + 12 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  assert.equal(decision.targetAccountId, "reset-12h-highwk");
-  assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
-
-  // Exactly 24h apart still shares the tier (boundary inclusive via FLOAT_EPS).
-  const boundary = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("reset-24h-lowwk", makeQuota(0.9, 0.60, { rWeekly: NOW + 24 * HOUR })),
-      standby("reset-48h-highwk", makeQuota(0.9, 0.90, { rWeekly: NOW + 48 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(boundary.targetAccountId, "reset-48h-highwk");
-  assert.equal(boundary.reasonCode, "highest-weekly-among-earliest-reset");
-});
-
-test("v0.7.0 ③: unstarted 100% accounts anchor at now+7d — lose to a 2d reset, beat a ~7d reset with less quota", () => {
-  const losesToTwoDayReset = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("unstarted-full", makeQuota(1, 1, { r5h: null, rWeekly: null })),
-      standby("two-day-reset", makeQuota(0.9, 0.9, { rWeekly: NOW + 2 * DAY })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(losesToTwoDayReset.action, "switch");
-  assert.equal(losesToTwoDayReset.targetAccountId, "two-day-reset");
-  assert.equal(losesToTwoDayReset.reasonCode, "earliest-weekly-reset");
-
-  const beatsSevenDayLowQuota = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("unstarted-full", makeQuota(1, 1, { r5h: null, rWeekly: null })),
-      standby("seven-day-lowwk", makeQuota(0.9, 0.5, { rWeekly: NOW + 7 * DAY })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(beatsSevenDayLowQuota.action, "switch");
-  assert.equal(beatsSevenDayLowQuota.targetAccountId, "unstarted-full");
-  assert.equal(beatsSevenDayLowQuota.reasonCode, "highest-weekly-among-earliest-reset");
-});
-
-test("v0.7.0 ④: with weekly-reset and weekly quota both tied, the higher 5h remaining wins", () => {
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("low5h", makeQuota(0.60, 0.80, { rWeekly: NOW + 24 * HOUR })),
-      standby("high5h", makeQuota(0.90, 0.80, { rWeekly: NOW + 30 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  assert.equal(decision.targetAccountId, "high5h");
-  assert.equal(decision.reasonCode, "highest-5h-among-max-weekly");
-});
-
-test("v0.7.0 ⑤: previewStandbyCandidate and electAccount agree under the new ordering", () => {
-  const candidates = [
-    standby("early-lowwk", makeQuota(0.9, 0.80, { rWeekly: NOW + 10 * HOUR }), "cache"),
-    standby("late-highwk", makeQuota(0.9, 0.95, { rWeekly: NOW + 60 * HOUR }), "cache"),
-    standby("mid", makeQuota(0.9, 0.85, { rWeekly: NOW + 12 * HOUR }), "cache"),
-  ];
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  const preview = previewStandbyCandidate({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0.9, 0.9),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  // early(10h) and mid(12h) share the earliest reset tier; late(60h) is outside it.
-  // Within the tier, mid has the highest weekly remaining.
-  assert.equal(decision.targetAccountId, "mid");
-  assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
-  assert.equal(preview?.accountId, decision.targetAccountId);
-  assert.equal(preview?.reasonCode, decision.reasonCode);
-  assert.equal(preview?.reasonText, "周重置同档，周剩余最多");
-});
-
-test("v0.7.0 ⑥: a pool with no finite weekly reset anchors degrades to quota ranking without breaking", () => {
-  // Partial quotas without reset readings: no effective anchor anywhere -> whole pool stays.
-  const partialPool = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("p-lowwk", makeQuota(0.9, 0.5, { r5h: null, rWeekly: null })),
-      standby("p-highwk", makeQuota(0.8, 0.6, { r5h: null, rWeekly: null })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(partialPool.action, "switch");
-  assert.equal(partialPool.targetAccountId, "p-highwk");
-  assert.equal(partialPool.reasonCode, "highest-weekly-among-earliest-reset");
-
-  // All-unstarted full pool: every anchor is now+7d, quota tie-breaks still work.
-  const fullPool = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("full-a", makeQuota(0.7, 1, { r5h: null, rWeekly: null })),
-      standby("full-b", makeQuota(0.9, 1, { r5h: null, rWeekly: null })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(fullPool.action, "switch");
-  assert.equal(fullPool.targetAccountId, "full-b");
-  assert.equal(fullPool.reasonCode, "highest-5h-among-max-weekly");
-});
-
-/* ------------------------- R10 方案 2 三梯队选号回归 coverage ------------------------- */
-
-test("R10 方案 2 constants and the single soft-headroom authority", () => {
-  assert.equal(CANDIDATE_MIN_WEEKLY, 0.05);
-  assert.equal(CANDIDATE_MIN_5H, 0.10);
-  assert.equal(PRIMARY_MIN_WEEKLY, 0.20);
-  assert.equal(PRIMARY_MIN_5H, 0.15);
-  assert.equal(EXPIRING_SOON_WINDOW_MS, 48 * 60 * 60_000);
-  assert.equal(IDLE_SOFT_SWITCH_MIN_CANDIDATE_WEEKLY, CANDIDATE_MIN_WEEKLY);
-  // 软切余量权威：5h >= 20% 且 weekly 严格 > 5%（FLOAT_EPS 守卫边界）。
-  assert.equal(hasSoftSwitchCandidateHeadroom(0.20, 0.06), true);
-  assert.equal(hasSoftSwitchCandidateHeadroom(0.20, 0.05), false);
-  assert.equal(hasSoftSwitchCandidateHeadroom(0.19, 0.9), false);
-  assert.equal(hasSoftSwitchCandidateHeadroom(undefined, undefined), false);
-});
-
-test("R10 方案 2 ①: weekly = 5% (boundary equal) and 3% never hijack a healthy account via early reset", () => {
-  const candidates = [
-    standby("residual-5pct", makeQuota(0.5, 0.05, { rWeekly: NOW + 1 * HOUR })),
-    standby("residual-3pct", makeQuota(0.5, 0.03, { rWeekly: NOW + 2 * HOUR })),
-    standby("healthy-late", makeQuota(0.5, 0.60, { rWeekly: NOW + 72 * HOUR })),
-  ];
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  assert.equal(decision.targetAccountId, "healthy-late");
-  // 残血号仍 eligible（两窗口均 > 0），但归入第三梯队，健康号存在时绝不获胜。
-  assert.equal(decision.audits.find((a) => a.accountId === "residual-5pct")?.eligible, true);
-  assert.equal(decision.audits.find((a) => a.accountId === "residual-3pct")?.eligible, true);
-  const preview = previewStandbyCandidate({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0.9, 0.9),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(preview?.accountId, "healthy-late");
-});
-
-test("R10 方案 2 ②: weekly = 60% with 5h = 2% cannot hijack a healthy 5h >= 15% account; 5h = 10% boundary is healthy", () => {
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("hijack-5h2pct", makeQuota(0.02, 0.60, { rWeekly: NOW + 1 * HOUR })),
-      standby("healthy-5h50", makeQuota(0.50, 0.50, { rWeekly: NOW + 96 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  assert.equal(decision.targetAccountId, "healthy-5h50");
-
-  // 5h 恰好 10% 为健康（第二梯队，重置 96h > 48h）；9.9% 为残血——早重置也不能抢赢。
-  const boundary = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("h5h10", makeQuota(0.10, 0.60, { rWeekly: NOW + 96 * HOUR })),
-      standby("h5h99", makeQuota(0.099, 0.90, { rWeekly: NOW + 1 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(boundary.action, "switch");
-  assert.equal(boundary.targetAccountId, "h5h10");
-});
-
-test("R10 方案 2 ③: a 24h-expiring weekly = 8% / 5h = 20% account joins tier 1 and beats later-reset big accounts", () => {
-  const expiring = standby("expiring-8pct", makeQuota(0.20, 0.08, { rWeekly: NOW + 20 * HOUR }));
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      expiring,
-      standby("big-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 5 * DAY })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  assert.equal(decision.targetAccountId, "expiring-8pct");
-  assert.equal(decision.reasonCode, "earliest-weekly-reset");
-
-  // 已开表快重置的临期号优先，不轻易提前激活未开表满血号（锚定 now+7d）。
-  const vsUnstarted = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      expiring,
-      standby("unstarted-full", makeQuota(1, 1, { r5h: null, rWeekly: null })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(vsUnstarted.action, "switch");
-  assert.equal(vsUnstarted.targetAccountId, "expiring-8pct");
-  assert.equal(vsUnstarted.reasonCode, "earliest-weekly-reset");
-});
-
-test("R10 方案 2 ④: a 72h-reset weekly = 8% / 5h = 80% tail account stays tier 2 and loses to a tier-1 primary", () => {
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("tail-72h", makeQuota(0.80, 0.08, { rWeekly: NOW + 72 * HOUR })),
-      standby("primary-90", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  // 尾料重置更早（72h < 96h）但梯队优先于重置档：主力号仍在第一梯队获胜。
-  assert.equal(decision.targetAccountId, "primary-90");
-  assert.equal(decision.reasonCode, "earliest-weekly-reset");
-});
-
-test("R10 方案 2 ④b: the 48h expiring window is boundary-inclusive (48h joins tier 1, 48h+1m stays tier 2)", () => {
-  const at48 = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("edge-48h", makeQuota(0.20, 0.08, { rWeekly: NOW + 48 * HOUR })),
-      standby("primary-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(at48.action, "switch");
-  assert.equal(at48.targetAccountId, "edge-48h");
-
-  const beyond48 = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("edge-48h1m", makeQuota(0.20, 0.08, { rWeekly: NOW + 48 * HOUR + 1 * MIN })),
-      standby("primary-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(beyond48.action, "switch");
-  assert.equal(beyond48.targetAccountId, "primary-late");
-});
-
-test("R10 方案 2 ⑤: with tier 1 empty the election degrades to tier 2 and keeps the core order inside it", () => {
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("t2-low", makeQuota(0.50, 0.08, { rWeekly: NOW + 5 * DAY })),
-      standby("t2-high", makeQuota(0.60, 0.12, { rWeekly: NOW + 6 * DAY })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(decision.action, "switch");
-  // 两号均健康但非主力、重置 > 48h → 第二梯队；重置同档（24h 内）→ 周剩余最多者胜。
-  assert.equal(decision.targetAccountId, "t2-high");
-  assert.equal(decision.reasonCode, "highest-weekly-among-earliest-reset");
-});
-
-test("R10 方案 2 ⑥: an all-residual pool keeps idle-soft (keep) while hard switch falls back by bottleneck capacity", () => {
-  const residualPool = [
-    standby("r-wk4", makeQuota(0.40, 0.04, { rWeekly: NOW + 10 * HOUR })),
-    standby("r-5h8", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR })),
-    standby("r-wk3", makeQuota(0.30, 0.03, { rWeekly: NOW + 1 * HOUR })),
-  ];
-  const soft = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0.04, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: residualPool,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(soft.action, "keep");
-  assert.equal(soft.reasonCode, "soft-switch-no-headroom");
-
-  const hard = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: residualPool,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(hard.action, "switch");
-  assert.equal(hard.switchMode, "hard");
-  // 瓶颈 min(weekly,5h)：r-5h8=0.08 > r-wk4=0.04 > r-wk3=0.03；最早重置的 r-wk3 不再抢位。
-  assert.equal(hard.targetAccountId, "r-5h8");
-  assert.equal(hard.standbyAccountId, "r-wk4");
-  assert.equal(hard.reasonCode, "low-headroom-fallback");
-  assert.equal(hard.reasonText, "健康备用号均不足，兜底切换至剩余额度最多的备用账号。");
-
-  // 瓶颈同值时按 weekly 降序再决胜（早重置不再插队）。
-  const tie = electAccount({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0, 0.5),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [
-      standby("tie-lowwk", makeQuota(0.50, 0.04, { rWeekly: NOW + 2 * HOUR })),
-      standby("tie-highwk", makeQuota(0.04, 0.50, { rWeekly: NOW + 10 * HOUR })),
-    ],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(tie.action, "switch");
-  assert.equal(tie.targetAccountId, "tie-highwk");
-  assert.equal(tie.reasonCode, "low-headroom-fallback");
-});
-
-test("R10 方案 2: idle-soft weekly admission is strictly > 5% (5% excluded, 6% admitted) and never enters tier 3", () => {
-  const at5 = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.04, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [standby("wk5", makeQuota(0.9, 0.05))],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(at5.action, "keep");
-  assert.equal(at5.reasonCode, "soft-switch-no-headroom");
-
-  const above5 = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0.04, 0.8),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [standby("wk6", makeQuota(0.9, 0.06))],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    idleSoftSwitchEligible: true,
-  });
-  assert.equal(above5.action, "switch");
-  assert.equal(above5.switchMode, "idle-soft");
-  assert.equal(above5.targetAccountId, "wk6");
-});
-
-test("R10 方案 2 ⑦: previewStandbyCandidate matches electAccount exactly across all three tier boundaries", () => {
-  const pools: Array<{ name: string; candidates: StandbySample[] }> = [
-    {
-      name: "tier1-primary-vs-residual",
-      candidates: [
-        standby("residual-5pct", makeQuota(0.5, 0.05, { rWeekly: NOW + 1 * HOUR })),
-        standby("healthy-late", makeQuota(0.5, 0.60, { rWeekly: NOW + 72 * HOUR })),
-      ],
-    },
-    {
-      name: "tier1-expiring",
-      candidates: [
-        standby("expiring-8pct", makeQuota(0.20, 0.08, { rWeekly: NOW + 20 * HOUR })),
-        standby("big-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 5 * DAY })),
-      ],
-    },
-    {
-      name: "tier1-over-tier2",
-      candidates: [
-        standby("tail-72h", makeQuota(0.80, 0.08, { rWeekly: NOW + 72 * HOUR })),
-        standby("primary-90", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })),
-      ],
-    },
-    {
-      name: "tier2-only",
-      candidates: [
-        standby("t2-low", makeQuota(0.50, 0.08, { rWeekly: NOW + 5 * DAY })),
-        standby("t2-high", makeQuota(0.60, 0.12, { rWeekly: NOW + 6 * DAY })),
-      ],
-    },
-    {
-      name: "tier3-fallback",
-      candidates: [
-        standby("r-wk4", makeQuota(0.40, 0.04, { rWeekly: NOW + 10 * HOUR })),
-        standby("r-5h8", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR })),
-        standby("r-wk3", makeQuota(0.30, 0.03, { rWeekly: NOW + 1 * HOUR })),
-      ],
-    },
-  ];
-  for (const { name, candidates } of pools) {
-    const decision = electAccount({
-      now: NOW,
-      currentAccountId: "cur",
-      currentQuota: makeQuota(0, 0.5),
-      requiredModelIds: ["gemini-4-neon"],
-      candidates,
-      cooldown: { until: 0, departedAccountIds: [] },
-      lastUsedAt: {},
-    });
-    const preview = previewStandbyCandidate({
-      now: NOW,
-      currentAccountId: "cur",
-      currentQuota: makeQuota(0.9, 0.9),
-      requiredModelIds: ["gemini-4-neon"],
-      candidates,
-      cooldown: { until: 0, departedAccountIds: [] },
-      lastUsedAt: {},
-    });
-    assert.equal(decision.action, "switch", name);
-    assert.equal(preview?.accountId, decision.targetAccountId, name);
-    assert.equal(preview?.reasonCode, decision.reasonCode, name);
-  }
-
-  // 第三梯队预览文案为明确的残血兜底标签。
-  const tier3Preview = previewStandbyCandidate({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0.9, 0.9),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: pools[4]!.candidates,
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-  });
-  assert.equal(tier3Preview?.reasonCode, "low-headroom-fallback");
-  assert.equal(tier3Preview?.reasonText, "残血兜底（无 >5% 健康号）");
-});
-
-/* ------------------- v0.7.13 残血兜底约束（2026-12-17 事故回归） ------------------- */
 
 test("v0.7.13: non-quota switch-failure exclusions disable the tier-3 residual fallback", () => {
   // 事故形态：健康号 b/c 因运行时故障被排除（非额度原因），只剩残血号 r。
@@ -1756,23 +710,6 @@ test("v0.7.13: non-quota switch-failure exclusions disable the tier-3 residual f
   assert.equal(aboveFloor.reasonCode, "no-eligible-account");
 });
 
-test("v0.7.13: quota-driven exclusions (target-not-fresh) still allow the tier-3 fallback", () => {
-  const decision = electAccount({
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0, 0),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [standby("b", makeQuota(0.9, 0.9)), standby("r", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR }))],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    excludedAccountIds: ["b"],
-    excludedAccountReasons: { b: "target-not-fresh" },
-    forceZeroSwitch: true,
-  });
-  assert.equal(decision.action, "switch");
-  assert.equal(decision.targetAccountId, "r");
-  assert.equal(decision.reasonCode, "low-headroom-fallback");
-});
 
 test("v0.7.13: exclusions without a recorded reason fail closed (no tier-3 unlock)", () => {
   const decision = electAccount({
@@ -1790,46 +727,748 @@ test("v0.7.13: exclusions without a recorded reason fail closed (no tier-3 unloc
   assert.equal(decision.reasonCode, "no-eligible-account");
 });
 
-test("v0.7.13: tier-3 usable floor rejects sub-1% residuals in either window (incident 0.97% weekly)", () => {
-  const base = {
-    now: NOW,
-    currentAccountId: "a",
-    currentQuota: makeQuota(0, 0),
-    requiredModelIds: ["gemini-4-neon"],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
-    forceZeroSwitch: true,
-  };
-  // 事故账号形态：周剩 0.97%（< 1% 门槛），即使 5h 充裕也不得兜底。
-  const incident = electAccount({ ...base, candidates: [standby("low-weekly", makeQuota(0.5, 0.0097))] });
-  assert.equal(incident.action, "wait");
-  assert.equal(incident.reasonCode, "no-eligible-account");
 
+test("R198 v5 取代旧 weekly-reset/weekly/5h 分档：物理评分同时计入更早重置、续航与周清理压力，等分按稳定主机槽位哈希而非旧 LRU", () => {
+  // 1) Earlier weekly reset + ample effective run wins over a later bigger account.
+  const byScore = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("early", makeQuota(0.9, 0.8, { r5h: NOW + 3 * HOUR, rWeekly: NOW + 10 * HOUR })),
+      standby("late-big", makeQuota(1.0, 0.95, { r5h: NOW + 3 * HOUR, rWeekly: NOW + 72 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(byScore.action, "switch");
+  assert.equal(byScore.targetAccountId, "early");
+  assert.ok(score(makeQuota(0.9, 0.8, { r5h: NOW + 3 * HOUR, rWeekly: NOW + 10 * HOUR })) > score(makeQuota(1.0, 0.95, { r5h: NOW + 3 * HOUR, rWeekly: NOW + 72 * HOUR })));
+
+  // 2) A near-reset account that still clears the return line wins through high urgency.
+  const byUrgency = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("partial-near", makeQuota(0.90, 1.0, { r5h: NOW + 20 * MIN, rWeekly: NOW + 5 * HOUR })),
+      standby("full-late", makeQuota(1.0, 0.90, { r5h: NOW + 180 * MIN, rWeekly: NOW + 72 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(byUrgency.targetAccountId, "partial-near");
+
+  // 3) Equal physics is resolved by stable host-slot hash (hostId + accountId), never by LRU or input order.
+  const sameA = makeQuota(0.9, 0.8, { r5h: NOW + 3 * HOUR, rWeekly: NOW + 24 * HOUR });
+  const sameB = makeQuota(0.9, 0.8, { r5h: NOW + 3 * HOUR, rWeekly: NOW + 24 * HOUR });
+  const ids = ["tie-late", "tie-early"];
+  const expected = [...ids].sort((a, b) => stableHostSlotHash("local-host", a) < stableHostSlotHash("local-host", b) ? -1 : 1)[0];
+  for (const [order, lastUsedAt] of [
+    [[standby(ids[0]!, sameA), standby(ids[1]!, sameB)], { "tie-early": NOW - 10_000, "tie-late": NOW - 60_000 }],
+    [[standby(ids[1]!, sameB), standby(ids[0]!, sameA)], { "tie-early": NOW - 60_000, "tie-late": NOW - 10_000 }],
+  ] as const) {
+    const tie = electAccount({
+      now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+      candidates: order as unknown as StandbySample[], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: { ...lastUsedAt },
+    });
+    assert.equal(tie.targetAccountId, expected);
+    assert.equal(tie.reasonCode, "stable-host-slot-stagger");
+  }
+  // Two identical sealed accounts are ordered deterministically within the reserve pool as well.
+  const sealedA = makeQuota(1, 1, { r5h: null, rWeekly: null });
+  const sealedB = makeQuota(1, 1, { r5h: null, rWeekly: null });
+  const sealedExpected = [...ids].sort((a, b) => stableHostSlotHash("local-host", a) < stableHostSlotHash("local-host", b) ? -1 : 1)[0];
+  const sealedPick = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby(ids[0]!, sealedA), standby(ids[1]!, sealedB)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+    hostId: "local-host",
+  });
+  assert.equal(sealedPick.targetAccountId, sealedExpected);
+  assert.equal(sealedPick.reasonCode, "unopened-full-reserve");
+});
+
+test("R198 v5: 未开封 100% 账号归入第二池保鲜，已启动 dated 账号优先（绝不由未开封新号抢占第一池）", () => {
+  const undated = standby("undated", makeQuota(1, 1, { r5h: null, rWeekly: null }));
+  const dated = standby("dated", makeQuota(0.7, 0.8, { r5h: NOW + 60 * MIN, rWeekly: NOW + 24 * HOUR }));
+  for (const candidates of [[undated, dated], [dated, undated]]) {
+    const decision = electAccount({
+      now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5, { rWeekly: null }), requiredModelIds: ["gemini-4-neon"],
+      candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+    });
+    assert.equal(decision.action, "switch");
+    assert.equal(decision.targetAccountId, "dated");
+    assert.equal(decision.audits.find((a) => a.accountId === "undated")?.pool, "reserved");
+  }
+  // A dated 100% account has its weekly clock started (resetAt present), so it is a started first-pool account.
+  const startedFull = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5, { rWeekly: null }), requiredModelIds: ["gemini-4-neon"],
+    candidates: [undated, standby("dated-full", makeQuota(1, 1, { r5h: NOW + 180 * MIN, rWeekly: NOW + 24 * HOUR }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(startedFull.targetAccountId, "dated-full");
+  assert.equal(startedFull.reasonCode, "earlier-weekly-reset-full-run");
+});
+
+test("previewStandbyCandidate 只用缓存读数走 v5 唯一排序并尊重 cooldown departed list", () => {
+  const candidates = [
+    standby("departed", makeQuota(1.0, 0.95, { r5h: NOW + 180 * MIN, rWeekly: NOW + 6 * HOUR }), "cache"),
+    standby("other", makeQuota(0.8, 0.7, { r5h: NOW + 180 * MIN, rWeekly: NOW + 48 * HOUR }), "cache"),
+    standby("late", makeQuota(1.0, 0.80, { r5h: NOW + 90 * MIN, rWeekly: NOW + 12 * HOUR }), "cache"),
+  ];
+  const preview = previewStandbyCandidate({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9), requiredModelIds: ["gemini-4-neon"],
+    candidates, cooldown: { until: NOW + 60_000, departedAccountIds: ["departed"] }, lastUsedAt: {},
+  });
+  assert.equal(preview?.accountId, "late");
+  assert.equal(preview?.reasonCode, "earlier-weekly-reset-full-run");
+  const afterCooldown = previewStandbyCandidate({
+    now: NOW + 120_000, currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9, { observedAt: NOW + 120_000 }),
+    requiredModelIds: ["gemini-4-neon"], candidates,
+    cooldown: { until: NOW + 60_000, departedAccountIds: ["departed"] }, lastUsedAt: {},
+  });
+  assert.equal(afterCooldown?.accountId, "departed");
+  assert.equal(afterCooldown?.reasonCode, "earlier-weekly-reset-full-run");
+});
+
+test("R198 v5: 多组木桶下未开表 100% 子组不缺省，按木桶 R_eff/R/T_eff/u 综合评分", () => {
+  const withNullClaude = (g5hReset: number, gWkReset: number, cVal = 1, g5h = 0.99, gWk = 0.90): NormalizedAccountQuota => ({
+    fetchedAt: NOW, tier: "PRO", isPro: true, forbidden: false, restricted: false, modelNames: new Set(),
+    groups: [
+      {
+        groupId: "gemini", name: "Gemini Models",
+        w5h: { remaining: g5h, resetAt: g5hReset, observedAt: NOW },
+        weekly: { remaining: gWk, resetAt: gWkReset, observedAt: NOW },
+      },
+      {
+        groupId: "claude-gpt", name: "Claude and GPT models",
+        w5h: { remaining: cVal, resetAt: null, observedAt: NOW },
+        weekly: { remaining: cVal, resetAt: null, observedAt: NOW },
+      },
+    ],
+  });
+  const exhaustedCur = withNullClaude(NOW + 2 * HOUR, NOW + 48 * HOUR);
+  exhaustedCur.groups[0]!.w5h!.remaining = 0;
+  const requiredModelIds = ["gemini-4-neon", "claude-opus-5-6"];
+  const healthy = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: withNullClaude(NOW + 2 * HOUR, NOW + 48 * HOUR),
+    requiredModelIds,
+    candidates: [standby("early", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR)), standby("late", withNullClaude(NOW + 180 * MIN, NOW + 12 * HOUR))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(healthy.action, "keep");
+  const switched = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: exhaustedCur, requiredModelIds,
+    candidates: [standby("early", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR)), standby("late", withNullClaude(NOW + 180 * MIN, NOW + 12 * HOUR))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(switched.action, "switch");
+  assert.equal(switched.targetAccountId, "late");
+  assert.equal(switched.reasonCode, "higher-continuation-score");
+  assert.ok(switched.audits.every((a) => a.physics?.groups.length === 2), "barrel physics covers both required groups");
+  const preview = previewStandbyCandidate({
+    now: NOW, currentAccountId: "cur", currentQuota: withNullClaude(NOW + 2 * HOUR, NOW + 48 * HOUR), requiredModelIds: [],
+    candidates: [standby("late", withNullClaude(NOW + 180 * MIN, NOW + 12 * HOUR), "cache"), standby("early", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR), "cache")],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(preview?.accountId, "late");
+  // A partially-used group with missing weeklyResetAt is NOT sealed; it conservatively uses T_eff=168h.
+  const partialMissing = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: exhaustedCur, requiredModelIds,
+    candidates: [standby("early-broken", withNullClaude(NOW + 30 * MIN, NOW + 24 * HOUR, 0.5))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(partialMissing.action, "switch");
+  assert.equal(partialMissing.audits[0]?.shortRemaining, 0.5);
+  assert.equal(partialMissing.audits[0]?.physics?.sealed, false);
+  assert.equal(partialMissing.audits[0]?.physics?.groups.find((g) => g.groupId === "claude-gpt")?.T_eff, 168);
+  assert.equal(partialMissing.audits[0]?.shortResetAt, undefined, "missing 5h reset in one group omits audit reset anchor");
+});
+
+// ---------------------------------------------------------------------------
+// v5 soft/hard/preview/ranking regression replacements
+// ---------------------------------------------------------------------------
+test("idle-soft 在统一 R_cur <= 0.05 且空闲时触发；0.06 或忙碌时保持 keep", () => {
+  const ample = [standby("b", makeQuota(0.9, 0.9))];
+  const elect = (current: NormalizedAccountQuota, idle: boolean) => electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: current, requiredModelIds: ["gemini-4-neon"], candidates: ample,
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, idleSoftSwitchEligible: idle,
+  });
+  const soft = elect(makeQuota(0.05, 0.8), true);
+  assert.equal(soft.action, "switch");
+  assert.equal(soft.switchMode, "idle-soft");
+  assert.equal(soft.pressure, "low");
+  assert.equal(soft.confirmedZero, false);
+  assert.equal(soft.reasonCode, "idle-soft-switch");
+  assert.equal(soft.targetAccountId, "b");
+  const above = elect(makeQuota(0.06, 0.8), true);
+  assert.equal(above.action, "keep");
+  assert.equal(above.pressure, "low");
+  assert.equal(above.reasonCode, "prefetch-only");
+  const busy = elect(makeQuota(0.05, 0.8), false);
+  assert.equal(busy.action, "keep");
+  assert.equal(busy.reasonCode, "prefetch-only");
+});
+
+test("R198 v5 替换旧 weekly<=1% 软切：按 k_g 折算 R_cur，hot cache 不在 weekly=1% 时被提前浪费", () => {
+  const ample = [standby("b", makeQuota(0.9, 0.9))];
+  const elect = (current: NormalizedAccountQuota) => electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: current, requiredModelIds: ["gemini-4-neon"], candidates: ample,
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, idleSoftSwitchEligible: true,
+  });
+  // weekly=3% => W=0.42, R=min(0.5,0.42)=0.42 >0.05: keep.
+  const weeklyAt3 = elect(makeQuota(0.5, 0.03));
+  assert.equal(weeklyAt3.action, "keep");
+  assert.equal(weeklyAt3.reasonCode, "prefetch-only");
+  // weekly=1% => W=0.14, R=min(0.5,0.14)=0.14 >0.05: old rule would switch, v5 preserves the ~14% tube hot cache.
+  const weeklyAt1 = elect(makeQuota(0.5, 0.01));
+  assert.equal(weeklyAt1.action, "keep");
+  assert.equal(weeklyAt1.reasonCode, "prefetch-only");
+  // weekly=0.35% => W=0.049 <=0.05: now truly at the unified remaining-run floor.
+  const weeklyBelow = elect(makeQuota(0.5, 0.0035));
+  assert.equal(weeklyBelow.action, "switch");
+  assert.equal(weeklyBelow.switchMode, "idle-soft");
+  assert.equal(weeklyBelow.targetAccountId, "b");
+});
+
+test("soft-switch 只从第一/第二池选号（不足回本线残血号不参与）且非零冷却期阻止静默预切", () => {
+  const lowHeadroom = electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: makeQuota(0.04, 0.8), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("res1", makeQuota(0.08, 0.5)), standby("res2", makeQuota(0.09, 0.5))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, idleSoftSwitchEligible: true,
+  });
+  assert.equal(lowHeadroom.action, "keep");
+  assert.equal(lowHeadroom.pressure, "low");
+  assert.equal(lowHeadroom.reasonCode, "soft-switch-no-headroom");
+  const cooled = electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: makeQuota(0.04, 0.8), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("b", makeQuota(0.9, 0.9))], cooldown: { until: NOW + 60_000, departedAccountIds: ["x"] },
+    lastUsedAt: {}, idleSoftSwitchEligible: true,
+  });
+  assert.equal(cooled.action, "wait");
+  assert.equal(cooled.reasonCode, "cooldown");
+});
+
+test("R198 v5 取代旧 2% 周/5h 梯队容差：微差由连续物理评分计算，近档只在 <15% 时按稳定错峰", () => {
+  const nearA = makeQuota(1.0, 0.70, { r5h: NOW + 10 * MIN });
+  const nearB = makeQuota(0.98, 0.95, { r5h: NOW + 180 * MIN });
+  const sA = score(nearA);
+  const sB = score(nearB);
+  assert.ok(Number.isFinite(sA) && Number.isFinite(sB) && sA > 0 && sB > 0);
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("a100", nearA), standby("a98", nearB)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  const top = Math.max(sA, sB);
+  assert.ok(Math.abs(sA - sB) < 0.15 * top, "fixture remains in one near-score band");
+  const expected = stableHostSlotHash("local-host", "a100") < stableHostSlotHash("local-host", "a98") ? "a100" : "a98";
+  assert.equal(decision.targetAccountId, expected);
+  assert.equal(decision.reasonCode, "stable-host-slot-stagger");
+  const high = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("a100", makeQuota(1.0, 0.50, { r5h: NOW + 180 * MIN })), standby("a979", makeQuota(0.979, 1.0, { r5h: NOW + 10 * MIN }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.ok(["a100", "a979"].includes(high.targetAccountId!));
+  assert.ok((high.audits.find((a) => a.accountId === high.targetAccountId)?.physics?.score ?? 0) > 0);
+});
+
+test("上游满额微噪不再按旧周剩余容差分档：连续评分选真实最优，近档由稳定哈希决定", () => {
+  const candidates = [
+    standby("n03", makeQuota(0.9998465, 0.7425012, { r5h: NOW + 14 * MIN, rWeekly: NOW + 120 * HOUR }), "cache"),
+    standby("shuyan", makeQuota(0.99981076, 0.7488786, { r5h: NOW + 13 * MIN, rWeekly: NOW + 120 * HOUR }), "cache"),
+    standby("n04", makeQuota(0.9997839, 0.9997787, { r5h: NOW + 15 * MIN, rWeekly: NOW + 120 * HOUR }), "cache"),
+    standby("n02", makeQuota(0.99973065, 0.61977774, { r5h: NOW + 12 * MIN, rWeekly: NOW + 120 * HOUR }), "cache"),
+  ];
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.8), requiredModelIds: ["gemini-4-neon"],
+    candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "n04");
+  const scored = decision.audits.map((a) => ({ id: a.accountId, score: a.physics?.score ?? 0 })).sort((a, b) => b.score - a.score);
+  assert.equal(scored[0]?.id, "n04", "highest continuous score wins");
+  assert.ok(scored.every((x) => Number.isFinite(x.score) && x.score > 0));
+  const preview = previewStandbyCandidate({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.27, 0.82), requiredModelIds: ["gemini-4-neon"],
+    candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(preview?.accountId, "n04");
+  assert.equal(preview?.reasonCode, decision.reasonCode);
+  // Two near-identical dual-full accounts: stable host hash, not noisy old reset tolerance / LRU.
+  const dualFull = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("full-late", makeQuota(0.99985, 0.99985, { r5h: NOW + 90 * MIN, rWeekly: NOW + 48 * HOUR })),
+      standby("full-early", makeQuota(0.99978, 0.99978, { r5h: NOW + 180 * MIN, rWeekly: NOW + 48 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  const expectedDual = stableHostSlotHash("local-host", "full-late") < stableHostSlotHash("local-host", "full-early") ? "full-late" : "full-early";
+  assert.equal(dualFull.targetAccountId, expectedDual);
+  assert.equal(dualFull.reasonCode, "stable-host-slot-stagger");
+});
+
+test("排序对所有输入排列一致：近档候选由稳定主机槽位哈希选第一/第二备选，不随输入顺序漂移", () => {
+  const a = standby("A", makeQuota(1.00, 0.50, { r5h: NOW + 180 * MIN }));
+  const b = standby("B", makeQuota(0.985, 0.70, { r5h: NOW + 180 * MIN }));
+  const c = standby("C", makeQuota(0.97, 0.99, { r5h: NOW + 180 * MIN }));
+  const perms = [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]];
+  const ranked = ["A", "B", "C"].sort((x, y) => stableHostSlotHash("local-host", x) < stableHostSlotHash("local-host", y) ? -1 : 1);
+  for (const list of perms) {
+    const decision = electAccount({
+      now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+      candidates: list, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+    });
+    assert.equal(decision.action, "switch");
+    assert.equal(decision.targetAccountId, ranked[0]);
+    assert.equal(decision.standbyAccountId, ranked[1]);
+    assert.equal(decision.reasonCode, "stable-host-slot-stagger");
+  }
+});
+
+test("R198 v5: 0 分账号按 Score 归入第三池；只有 Score=0 且 R>=0.01 的残血号可硬切兜底，不再按旧 10%/5% 梯队", () => {
+  const low5h = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("a2pct", makeQuota(0.02, 0.50, { r5h: NOW + 120 * MIN })), standby("b01pct", makeQuota(0.001, 1.00, { r5h: NOW + 10 * MIN }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(low5h.targetAccountId, "a2pct");
+  assert.equal(low5h.reasonCode, "residual-fallback");
+  assert.equal(low5h.audits.find((a) => a.accountId === "a2pct")?.pool, "residual");
+  assert.equal(low5h.audits.find((a) => a.accountId === "b01pct")?.pool, "below-return-line");
+  const lowWeekly = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("wk2pct", makeQuota(1.0, 0.02, { r5h: NOW + 120 * MIN })), standby("wk01pct", makeQuota(1.0, 0.001, { r5h: NOW + 10 * MIN }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  // With k=14, weekly 2% => W=0.28 tubes (started, positive score); weekly 0.1% => W=0.014 tubes => Score=0 residual.
+  assert.equal(lowWeekly.targetAccountId, "wk2pct");
+  assert.equal(lowWeekly.reasonCode, "higher-continuation-score");
+  assert.equal(lowWeekly.audits.find((a) => a.accountId === "wk2pct")?.pool, "started");
+  assert.equal(lowWeekly.audits.find((a) => a.accountId === "wk01pct")?.pool, "residual");
+});
+
+test("R198 v5 物理常量替换旧 v0.7.0 重置档锚点：k/评分/回本线/滞回/避让阈值唯一权威", () => {
+  assert.equal(K_DEFAULT, 14);
+  assert.equal(K_MIN, 4);
+  assert.equal(K_MAX, 25);
+  assert.equal(K_SAMPLE_WINDOW, 5);
+  assert.equal(SCORE_C, 0.10);
+  assert.equal(SCORE_T0_HOURS, 5);
+  assert.equal(SCORE_BETA, 0.5);
+  assert.equal(RESIDUAL_MIN_R, 0.01);
+  assert.equal(COLD_RECLAIM_HYSTERESIS_RATIO, 1.5);
+  assert.equal(TOP_BAND_GAP_RATIO, 0.15);
+  assert.equal(scoreFromAggregate({ R_eff: 0.10, T_eff: 24, u: 1 }), 0);
+  assert.ok(scoreFromAggregate({ R_eff: 0.1001, T_eff: 24, u: 1 }) > 0);
+  assert.deepEqual(resolveK(undefined)("PRO", "gemini"), 14);
+});
+
+test("R198 v5: 更早周重置的账号以更高紧迫度胜出（不再按旧同档周余量优先）", () => {
+  const early = makeQuota(0.9, 0.80, { rWeekly: NOW + 10 * HOUR });
+  const lateHigh = makeQuota(0.9, 0.95, { rWeekly: NOW + 60 * HOUR });
+  assert.ok(score(early) > score(lateHigh));
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("early-lowwk", early), standby("late-highwk", lateHigh)],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "early-lowwk");
+  assert.equal(decision.reasonCode, "higher-continuation-score");
+});
+
+test("R198 v5: 周重置相差数小时不再合并同档；早重置带来的紧迫度可压过周余量优势", () => {
+  const tightEarly = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("reset-6h-lowwk", makeQuota(0.9, 0.60, { rWeekly: NOW + 6 * HOUR })),
+      standby("reset-12h-highwk", makeQuota(0.9, 0.90, { rWeekly: NOW + 12 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(tightEarly.targetAccountId, "reset-6h-lowwk");
+  assert.ok(score(makeQuota(0.9, 0.60, { rWeekly: NOW + 6 * HOUR })) > score(makeQuota(0.9, 0.90, { rWeekly: NOW + 12 * HOUR })));
+  const boundary = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [
+      standby("reset-24h-lowwk", makeQuota(0.9, 0.60, { rWeekly: NOW + 24 * HOUR })),
+      standby("reset-48h-highwk", makeQuota(0.9, 0.90, { rWeekly: NOW + 48 * HOUR })),
+    ],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(boundary.targetAccountId, "reset-24h-lowwk");
+});
+
+test("R198 v5: 未开封 100% 满血保鲜池不参与第一池竞争；即使已启动号分数更低也先耗尽已启动号", () => {
+  const undated = standby("unstarted-full", makeQuota(1, 1, { r5h: null, rWeekly: null }));
+  const losesToTwoDay = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [undated, standby("two-day-reset", makeQuota(0.9, 0.9, { rWeekly: NOW + 2 * DAY }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(losesToTwoDay.targetAccountId, "two-day-reset");
+  assert.equal(losesToTwoDay.audits.find((a) => a.accountId === "unstarted-full")?.pool, "reserved");
+  const beats = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [undated, standby("seven-day-lowwk", makeQuota(0.9, 0.5, { rWeekly: NOW + 7 * DAY }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(beats.targetAccountId, "seven-day-lowwk", "started first-pool account always opens before sealed reserve");
+  assert.equal(beats.reasonCode, "higher-continuation-score");
+});
+
+test("R198 v5: 周重置更近时 5h 略低仍在近档内按稳定主机哈希；得分更高的紧迫档不被旧裸百分比顺序绑死", () => {
+  const low5h = makeQuota(0.60, 0.80, { rWeekly: NOW + 24 * HOUR });
+  const high5h = makeQuota(0.90, 0.80, { rWeekly: NOW + 30 * HOUR });
+  const sLow = score(low5h);
+  const sHigh = score(high5h);
+  assert.ok(sLow > 0 && sHigh > 0);
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("low5h", low5h), standby("high5h", high5h)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  const top = Math.max(sLow, sHigh);
+  assert.ok(Math.abs(sLow - sHigh) < 0.15 * top);
+  const expected = sLow === sHigh
+    ? (stableHostSlotHash("local-host", "low5h") < stableHostSlotHash("local-host", "high5h") ? "low5h" : "high5h")
+    : null;
+  if (expected) assert.equal(decision.targetAccountId, expected);
+  else assert.ok(["low5h", "high5h"].includes(decision.targetAccountId!));
+  assert.equal(decision.reasonCode, "stable-host-slot-stagger");
+});
+
+test("R198 v5: previewStandbyCandidate 与 electAccount 在唯一物理排序上逐字一致（含理由码与预览人话）", () => {
+  const candidates = [
+    standby("early-lowwk", makeQuota(0.9, 0.80, { rWeekly: NOW + 10 * HOUR }), "cache"),
+    standby("late-highwk", makeQuota(0.9, 0.95, { rWeekly: NOW + 60 * HOUR }), "cache"),
+    standby("mid", makeQuota(0.9, 0.85, { rWeekly: NOW + 12 * HOUR }), "cache"),
+  ];
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  const preview = previewStandbyCandidate({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9), requiredModelIds: ["gemini-4-neon"],
+    candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  const ranked = scoreAndRankAccounts({
+    now: NOW, mode: "preview", currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9),
+    requiredGroups: ["gemini"], candidates, hostId: "local-host", kResolver: () => K_DEFAULT,
+  });
+  assert.equal(decision.targetAccountId, ranked.target?.accountId);
+  assert.equal(preview?.accountId, decision.targetAccountId);
+  assert.equal(preview?.reasonCode, decision.reasonCode);
+  assert.equal(preview?.reasonText, ranked.previewText);
+  assert.equal(preview?.reasonText, "同档续航 · 稳定主机错峰");
+});
+
+test("R198 v5: 缺 weeklyResetAt 的部分已用账号保守取 T_eff=168h 参与物理评分，全部未开封才进第二池", () => {
+  const candidates = [
+    standby("p-lowwk", makeQuota(0.9, 0.5, { r5h: null, rWeekly: null })),
+    standby("p-highwk", makeQuota(0.8, 0.6, { r5h: null, rWeekly: null })),
+  ];
+  const lowP = scoreQuotaPhysics(makeQuota(0.9, 0.5, { r5h: null, rWeekly: null }), ["gemini"], NOW, DEFAULT_K_RESOLVER);
+  const highP = scoreQuotaPhysics(makeQuota(0.8, 0.6, { r5h: null, rWeekly: null }), ["gemini"], NOW, DEFAULT_K_RESOLVER);
+  assert.equal(lowP.T_eff, 168);
+  assert.equal(lowP.sealed, false);
+  assert.equal(highP.T_eff, 168);
+  const partialPool = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(partialPool.action, "switch");
+  assert.equal(partialPool.targetAccountId, highP.score > lowP.score
+    ? "p-highwk"
+    : (stableHostSlotHash("local-host", "p-lowwk") < stableHostSlotHash("local-host", "p-highwk") ? "p-lowwk" : "p-highwk"));
+  const fullPool = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("full-a", makeQuota(0.7, 1, { r5h: null, rWeekly: null })), standby("full-b", makeQuota(0.9, 1, { r5h: null, rWeekly: null }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(fullPool.action, "switch");
+  assert.equal(fullPool.targetAccountId, "full-b");
+  assert.equal(fullPool.reasonCode, "unopened-full-reserve");
+});
+
+test("R198 v5 取代旧 R10 软切候选硬门槛：只要候选 Score>0（或第二池启用）即可被 idle-soft 选中，不再要求 5h>=20% 且 weekly>5%", () => {
+  // score at R=0.15 is positive (above c=0.10) even though 5h only 15% and weekly tiny; old hard gate rejected it.
+  const modest = makeQuota(0.15, 0.02);
+  assert.ok(score(modest) > 0);
+  const soft = electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: makeQuota(0.04, 0.8), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("modest", modest)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, idleSoftSwitchEligible: true,
+  });
+  assert.equal(soft.action, "switch");
+  assert.equal(soft.switchMode, "idle-soft");
+  assert.equal(soft.targetAccountId, "modest");
+  // A candidate at/below c=0.10 scores zero -> residual -> idle-soft never picks it.
+  const residual = makeQuota(0.10, 0.5);
+  assert.equal(score(residual), 0);
+  const none = electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: makeQuota(0.04, 0.8), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("residual", residual)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, idleSoftSwitchEligible: true,
+  });
+  assert.equal(none.action, "keep");
+  assert.equal(none.reasonCode, "soft-switch-no-headroom");
+});
+
+test("R198 v5: 旧 weekly=5%/3% 残血号若 Score>0 仍是第一池正分候选；近周重置的高紧迫度可胜出（不再有旧 5% 禁赢规则）", () => {
+  const r5 = makeQuota(0.5, 0.05, { rWeekly: NOW + 1 * HOUR });
+  const r3 = makeQuota(0.5, 0.03, { rWeekly: NOW + 2 * HOUR });
+  const healthyLate = makeQuota(0.5, 0.60, { rWeekly: NOW + 72 * HOUR });
+  assert.ok(score(r5) > 0 && score(r3) > 0 && score(healthyLate) > 0);
+  assert.ok(score(r5) > score(healthyLate), "near weekly reset urgency outweighs the old weekly<=5% label");
+  const candidates = [standby("residual-5pct", r5), standby("residual-3pct", r3), standby("healthy-late", healthyLate)];
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "residual-5pct");
+  assert.equal(decision.reasonCode, "higher-continuation-score");
+  assert.equal(decision.audits.find((a) => a.accountId === "residual-5pct")?.eligible, true);
+  assert.equal(decision.audits.find((a) => a.accountId === "residual-5pct")?.pool, "started");
+  const preview = previewStandbyCandidate({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9), requiredModelIds: ["gemini-4-neon"],
+    candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(preview?.accountId, "residual-5pct");
+});
+
+test("R198 v5: 5h 仅 2% 的残血号 Score=0 不抢第一池；5h=10% 回本线边界严格为 0 分，但仍可作为第三池按 R 排序", () => {
+  const hijack = makeQuota(0.02, 0.60, { rWeekly: NOW + 1 * HOUR });
+  const healthy = makeQuota(0.50, 0.50, { rWeekly: NOW + 96 * HOUR });
+  assert.equal(score(hijack), 0);
+  assert.ok(score(healthy) > 0);
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("hijack-5h2pct", hijack), standby("healthy-5h50", healthy)],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "healthy-5h50");
+  const h10 = makeQuota(0.10, 0.60, { rWeekly: NOW + 96 * HOUR });
+  const h99 = makeQuota(0.099, 0.90, { rWeekly: NOW + 1 * HOUR });
+  assert.equal(score(h10), 0);
+  assert.equal(score(h99), 0);
+  const boundary = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("h5h10", h10), standby("h5h99", h99)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(boundary.action, "switch");
+  assert.equal(boundary.targetAccountId, "h5h10", "both residual score 0; third pool orders by R descending (0.10 > 0.099)");
+  assert.equal(boundary.reasonCode, "residual-fallback");
+});
+
+test("R198 v5: 近周重置的 5h=20%/weekly=8% 账号凭正分与紧迫度胜出大余量远期号，且优先于未开封保鲜号", () => {
+  const expiring = standby("expiring-8pct", makeQuota(0.20, 0.08, { rWeekly: NOW + 20 * HOUR }));
+  const bigLate = standby("big-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 5 * DAY }));
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [expiring, bigLate], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "expiring-8pct");
+  assert.equal(decision.reasonCode, "higher-continuation-score");
+  assert.ok((decision.audits.find((a) => a.accountId === "expiring-8pct")?.physics?.score ?? 0) > (decision.audits.find((a) => a.accountId === "big-late")?.physics?.score ?? 0));
+  const vsUnstarted = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [expiring, standby("unstarted-full", makeQuota(1, 1, { r5h: null, rWeekly: null }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(vsUnstarted.targetAccountId, "expiring-8pct");
+  assert.equal(vsUnstarted.audits.find((a) => a.accountId === "unstarted-full")?.pool, "reserved");
+});
+
+test("R198 v5: 72h 重置的 weekly=8%/5h=80% 尾料与 96h 大号同为第一池正分近档，由稳定槽位哈希错峰而非旧梯队", () => {
+  const tail = makeQuota(0.80, 0.08, { rWeekly: NOW + 72 * HOUR });
+  const primary = makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR });
+  const sTail = score(tail);
+  const sPrimary = score(primary);
+  assert.ok(sTail > 0 && sPrimary > 0);
+  assert.ok(Math.abs(sTail - sPrimary) < 0.15 * Math.max(sTail, sPrimary));
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("tail-72h", tail), standby("primary-90", primary)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  const expected = stableHostSlotHash("local-host", "tail-72h") < stableHostSlotHash("local-host", "primary-90") ? "tail-72h" : "primary-90";
+  assert.equal(decision.targetAccountId, expected);
+  assert.equal(decision.reasonCode, "stable-host-slot-stagger");
+  assert.deepEqual(decision.audits.map((a) => a.pool).sort(), ["started", "started"]);
+});
+
+test("R198 v5: 48h/48h+1m 不再是特殊临期档边界——两处均由连续评分/近档稳定哈希决定，远期号分更高", () => {
+  for (const offset of [0, 1]) {
+    const edge = makeQuota(0.20, 0.08, { rWeekly: NOW + 48 * HOUR + offset * MIN });
+    const late = makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR });
+    assert.ok(score(edge) > 0 && score(late) > 0);
+    const decision = electAccount({
+      now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+      candidates: [standby("edge", edge), standby("primary-late", late)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+    });
+    const sEdge = score(edge);
+    const sLate = score(late);
+    const top = Math.max(sEdge, sLate);
+    const expected = Math.abs(sEdge - sLate) < 0.15 * top
+      ? (stableHostSlotHash("local-host", "edge") < stableHostSlotHash("local-host", "primary-late") ? "edge" : "primary-late")
+      : (sLate > sEdge ? "primary-late" : "edge");
+    assert.equal(decision.action, "switch");
+    assert.equal(decision.targetAccountId, expected);
+    assert.ok(decision.audits.every((a) => a.pool === "started"), "no legacy 48h expiring tier exists");
+  }
+  assert.ok(score(makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR })) > score(makeQuota(0.20, 0.08, { rWeekly: NOW + 48 * HOUR })));
+});
+
+test("R198 v5: 旧第二梯队场景同样进入唯一第一池按分排序；近档结果与稳定槽位哈希一致", () => {
+  const t2Low = makeQuota(0.50, 0.08, { rWeekly: NOW + 5 * DAY });
+  const t2High = makeQuota(0.60, 0.12, { rWeekly: NOW + 6 * DAY });
+  const sLow = score(t2Low);
+  const sHigh = score(t2High);
+  assert.ok(sLow > 0 && sHigh > 0);
+  const decision = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("t2-low", t2Low), standby("t2-high", t2High)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.audits.find((a) => a.accountId === decision.targetAccountId)?.pool, "started");
+  if (Math.abs(sLow - sHigh) >= 0.15 * Math.max(sLow, sHigh)) {
+    assert.equal(decision.targetAccountId, sLow > sHigh ? "t2-low" : "t2-high");
+  } else {
+    const expected = stableHostSlotHash("local-host", "t2-low") < stableHostSlotHash("local-host", "t2-high") ? "t2-low" : "t2-high";
+    assert.equal(decision.targetAccountId, expected);
+    assert.equal(decision.reasonCode, "stable-host-slot-stagger");
+  }
+});
+
+test("R198 v5: 全第三池时 idle-soft 保持 keep（soft-switch-no-headroom），hard 按 R_i 降序兜底并带人话解释", () => {
+  const residualPool = [
+    standby("r-mid", makeQuota(0.05, 0.5)),
+    standby("r-top", makeQuota(0.09, 0.5)),
+    standby("r-low", makeQuota(0.02, 0.5)),
+  ];
+  for (const c of residualPool) assert.equal(score(c.quota!), 0);
+  const soft = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.04, 0.8), requiredModelIds: ["gemini-4-neon"],
+    candidates: residualPool, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, idleSoftSwitchEligible: true,
+  });
+  assert.equal(soft.action, "keep");
+  assert.equal(soft.reasonCode, "soft-switch-no-headroom");
+  const hard = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: residualPool, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(hard.action, "switch");
+  assert.equal(hard.switchMode, "hard");
+  assert.equal(hard.targetAccountId, "r-top");
+  assert.equal(hard.standbyAccountId, "r-mid");
+  assert.equal(hard.reasonCode, "residual-fallback");
+  assert.match(hard.reasonText, /残血号/);
+  assert.match(hard.reasonText, /回本线/);
+  // Equal R ties break deterministically by stable host hash (accountId), not old weekly tie order.
+  const tie = electAccount({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("tie-a", makeQuota(0.05, 0.5)), standby("tie-b", makeQuota(0.05, 0.5))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(tie.targetAccountId, stableHostSlotHash("local-host", "tie-a") < stableHostSlotHash("local-host", "tie-b") ? "tie-a" : "tie-b");
+  assert.equal(tie.reasonCode, "residual-fallback");
+});
+
+test("R198 v5: idle-soft 候选只要求正分第一池（或第二池）；weekly 0.5% 正分仍入选，低于 c 的残血号落第三池不入选", () => {
+  const wk5 = makeQuota(0.9, 0.05);
+  assert.ok(score(wk5) > 0);
+  const admitted = electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: makeQuota(0.04, 0.8), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("wk5", wk5)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, idleSoftSwitchEligible: true,
+  });
+  assert.equal(admitted.action, "switch");
+  assert.equal(admitted.switchMode, "idle-soft");
+  assert.equal(admitted.targetAccountId, "wk5");
+  const wk005 = makeQuota(0.9, 0.005);
+  assert.equal(score(wk005), 0);
+  const excluded = electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: makeQuota(0.04, 0.8), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("wk005", wk005)], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, idleSoftSwitchEligible: true,
+  });
+  assert.equal(excluded.action, "keep");
+  assert.equal(excluded.reasonCode, "soft-switch-no-headroom");
+  assert.equal(excluded.audits[0]?.pool, "residual");
+});
+
+test("R198 v5: previewStandbyCandidate 与 electAccount 在 第一池/第二池/第三池 v5 边界逐项一致", () => {
+  const pools: Array<{ name: string; candidates: StandbySample[] }> = [
+    { name: "first-vs-residual", candidates: [standby("residual", makeQuota(0.5, 0.05, { rWeekly: NOW + 1 * HOUR })), standby("healthy-late", makeQuota(0.5, 0.60, { rWeekly: NOW + 72 * HOUR }))] },
+    { name: "first-near-reset", candidates: [standby("expiring", makeQuota(0.20, 0.08, { rWeekly: NOW + 20 * HOUR })), standby("big-late", makeQuota(0.90, 0.90, { rWeekly: NOW + 5 * DAY }))] },
+    { name: "first-near-band", candidates: [standby("tail-72h", makeQuota(0.80, 0.08, { rWeekly: NOW + 72 * HOUR })), standby("primary-90", makeQuota(0.90, 0.90, { rWeekly: NOW + 96 * HOUR }))] },
+    { name: "first-vs-sealed", candidates: [standby("new", makeQuota(1, 1, { r5h: null, rWeekly: null })), standby("started", makeQuota(0.3, 0.05, { rWeekly: NOW + 20 * HOUR }))] },
+    { name: "sealed-only", candidates: [standby("new", makeQuota(1, 1, { r5h: null, rWeekly: null }))] },
+    { name: "residual-only", candidates: [standby("r-wk4", makeQuota(0.09, 0.5, { rWeekly: NOW + 10 * HOUR })), standby("r-5h8", makeQuota(0.05, 0.5, { rWeekly: NOW + 5 * HOUR }))] },
+  ];
+  for (const { name, candidates } of pools) {
+    const decision = electAccount({
+      now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0, 0.5), requiredModelIds: ["gemini-4-neon"],
+      candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+    });
+    const preview = previewStandbyCandidate({
+      now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9), requiredModelIds: ["gemini-4-neon"],
+      candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+    });
+    assert.equal(decision.action, "switch", name);
+    assert.equal(preview?.accountId, decision.targetAccountId, name);
+    assert.equal(preview?.reasonCode, decision.reasonCode, name);
+  }
+  const tier3Preview = previewStandbyCandidate({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9), requiredModelIds: ["gemini-4-neon"],
+    candidates: pools[5]!.candidates, cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(tier3Preview?.reasonCode, "residual-fallback");
+  assert.equal(tier3Preview?.reasonText, "残血兜底 · 回本线以上");
+});
+
+test("R198 v5: 仅额度原因的 target-not-fresh 排除仍允许第三池残血兜底（非额度排除否决由相邻用例锁定）", () => {
+  const decision = electAccount({
+    now: NOW, currentAccountId: "a", currentQuota: makeQuota(0, 0), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("b", makeQuota(0.9, 0.9)), standby("r", makeQuota(0.08, 0.50, { rWeekly: NOW + 5 * HOUR }))],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+    excludedAccountIds: ["b"], excludedAccountReasons: { b: "target-not-fresh" }, forceZeroSwitch: true,
+  });
+  assert.equal(decision.action, "switch");
+  assert.equal(decision.targetAccountId, "r");
+  assert.equal(decision.reasonCode, "residual-fallback");
+  assert.equal(decision.audits.find((a) => a.accountId === "r")?.pool, "residual");
+});
+
+test("R198 v5: 第三池统一回本线 R_i >= 0.01（每组双窗仍 >0）；旧 weekly 0.97% 高 5h 号凭正分进入第一池，floor 边界严格", () => {
+  const base = {
+    now: NOW, currentAccountId: "a", currentQuota: makeQuota(0, 0), requiredModelIds: ["gemini-4-neon"],
+    cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {}, forceZeroSwitch: true,
+  };
+  const incident = electAccount({ ...base, candidates: [standby("low-weekly", makeQuota(0.5, 0.0097))] });
+  assert.equal(incident.action, "switch");
+  assert.equal(incident.targetAccountId, "low-weekly");
+  assert.equal(incident.reasonCode, "higher-continuation-score");
+  assert.equal(incident.audits[0]?.pool, "started");
   const low5h = electAccount({ ...base, candidates: [standby("low-5h", makeQuota(0.001, 1.0))] });
   assert.equal(low5h.action, "wait");
   assert.equal(low5h.reasonCode, "no-eligible-account");
-
-  // 双窗口均 >= 1% 的残血号仍可兜底（保留 R10 方案 2 的残血兜底语义）。
   const usable = electAccount({ ...base, candidates: [standby("ok", makeQuota(0.02, 0.02))] });
   assert.equal(usable.action, "switch");
   assert.equal(usable.targetAccountId, "ok");
-  assert.equal(usable.reasonCode, "low-headroom-fallback");
-
-  // 门槛边界：恰好 1% 允许（含浮点容差）。
+  assert.equal(usable.reasonCode, "residual-fallback");
   const boundary = electAccount({ ...base, candidates: [standby("edge", makeQuota(0.01, 0.01))] });
   assert.equal(boundary.action, "switch");
   assert.equal(boundary.targetAccountId, "edge");
+  const below = electAccount({ ...base, candidates: [standby("below", makeQuota(0.009, 0.5))] });
+  assert.equal(below.action, "wait");
 });
 
-test("v0.7.13: preview applies the same usable floor (no sub-1% residual preview)", () => {
-  const preview = previewStandbyCandidate({
-    now: NOW,
-    currentAccountId: "cur",
-    currentQuota: makeQuota(0.9, 0.9),
-    requiredModelIds: ["gemini-4-neon"],
-    candidates: [standby("low-weekly", makeQuota(0.5, 0.0097))],
-    cooldown: { until: 0, departedAccountIds: [] },
-    lastUsedAt: {},
+test("R198 v5: preview 应用同一 R_i >= 0.01 回本线（不足回本线无预览，刚好过线可预览）", () => {
+  const below = previewStandbyCandidate({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("below", makeQuota(0.009, 0.5))], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
   });
-  assert.equal(preview, undefined);
+  assert.equal(below, undefined);
+  const atFloor = previewStandbyCandidate({
+    now: NOW, currentAccountId: "cur", currentQuota: makeQuota(0.9, 0.9), requiredModelIds: ["gemini-4-neon"],
+    candidates: [standby("edge", makeQuota(0.01, 0.5))], cooldown: { until: 0, departedAccountIds: [] }, lastUsedAt: {},
+  });
+  assert.equal(atFloor?.accountId, "edge");
+  assert.equal(atFloor?.reasonCode, "residual-fallback");
+  assert.equal(atFloor?.reasonText, "残血兜底 · 回本线以上");
 });

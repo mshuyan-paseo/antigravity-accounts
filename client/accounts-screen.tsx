@@ -194,6 +194,8 @@ function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: Plug
         toast.show(input.enabled ? "已开启自动切号" : "已关闭自动切号", { variant: "info" });
       } else if (input.action === "set-auto-continue") {
         toast.show(input.enabled ? "已开启生成错误自动续跑" : "已关闭生成错误自动续跑", { variant: "info" });
+      } else if (input.action === "set-cold-idle-reclaim") {
+        toast.show(input.enabled ? "已开启冷缓存空闲归位" : "已关闭冷缓存空闲归位", { variant: "info" });
       } else if (input.action === "cancel") {
         toast.show("已请求取消切换", { variant: "info" });
       } else if (input.action === "retry-resume") {
@@ -658,6 +660,10 @@ function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: Plug
                     onToggleAutoContinue={() => {
                       void run({ action: "set-auto-continue", enabled: !(snapshot.autoContinue?.enabled ?? true) });
                     }}
+                    coldIdleReclaimEnabled={snapshot.coldIdleReclaimEnabled ?? true}
+                    onToggleColdIdleReclaim={() => {
+                      void run({ action: "set-cold-idle-reclaim", enabled: !(snapshot.coldIdleReclaimEnabled ?? true) });
+                    }}
                     onAuthorize={() => { if (activeAccount) void run({ action: "authorize", accountId: activeAccount.id }); }}
                     onRecheck={() => { if (activeAccount && !quotaRefresh.refreshing) void run({ action: "recheck", accountId: activeAccount.id }); }}
                     recheckDisabled={quotaRefresh.refreshing}
@@ -782,7 +788,7 @@ function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: Plug
         <Modal.Content>
           {confirmation?.action === "enable-auto-switch" && (
             <Text style={styles.body}>
-              对当前主机生效（桌面和手机共用）。低额度（≤ 10%）后台预热备用账号；所有会话空闲且 5h ≤ 5%（或周额度 ≤ 1%）并有更充裕备用号时，在回合间隙静默预切；耗尽（0%）或明确限额时优先用预取缓存立即切至最优备用账号。切号期间最多等待 5 秒后中止未完成回合，切号失败时不回滚原账号（自动重试或排除故障目标重新选号），在新账号就绪后自动续跑。
+对当前主机生效（桌面和手机共用）。低额度（≤ 10%）后台预热备用账号；所有会话空闲且统一剩余续航 ≤ 5% 时在回合间隙静默预切；长时间无真实对话时仅在备用账号续航明显更优且不会抢占未开封新号的前提下静默归位；耗尽（0%）或明确限额时立即切至最优备用账号。切号期间最多等待 5 秒后中止未完成回合，切号失败时不回滚原账号（自动重试或排除故障目标重新选号），在新账号就绪后自动续跑。
             </Text>
           )}
           {confirmation?.action === "switch" && (
@@ -872,7 +878,7 @@ function AccountHealthNotice({
 
 function ActiveHeroCard({
   styles, theme, now, activeEmail, activeAccount, monitor, automation, activeRefresh,
-  canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onToggleAuto, autoContinue, onToggleAutoContinue, onAuthorize, onRecheck, recheckDisabled, onSwitch,
+  canManage, canSwitch, hasVerifiedDrift, onCopyEmail, onToggleAuto, autoContinue, onToggleAutoContinue, coldIdleReclaimEnabled, onToggleColdIdleReclaim, onAuthorize, onRecheck, recheckDisabled, onSwitch,
 }: {
   styles: Styles;
   theme: Theme;
@@ -889,6 +895,8 @@ function ActiveHeroCard({
   onToggleAuto(): void;
   autoContinue?: { enabled: boolean; maxPerTurn: number; breakerMax: number };
   onToggleAutoContinue(): void;
+  coldIdleReclaimEnabled: boolean;
+  onToggleColdIdleReclaim(): void;
   onAuthorize(): void;
   onRecheck(): void;
   recheckDisabled: boolean;
@@ -1114,6 +1122,30 @@ function ActiveHeroCard({
               </Pressable>
             </View>
           )}
+          <View style={styles.autoRow}>
+            <View style={styles.autoInfo}>
+              <View style={styles.cardTitleGroup}>
+                <View style={[styles.dot, { backgroundColor: coldIdleReclaimEnabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted }]} />
+                <Text style={styles.autoTitle}>冷缓存空闲归位</Text>
+              </View>
+              <Text style={styles.muted} numberOfLines={4}>
+                {coldIdleReclaimEnabled
+                  ? "所有会话空闲且距离上次真实对话或手动切号满 60 分钟后，备用账号续航明显更优时静默归位（未开封新号不抢占已有余量号）"
+                  : "开启后长时间空闲且备用账号续航明显更优时自动静默归位，避免热缓存被白白冷却"}
+              </Text>
+            </View>
+            <Pressable
+              onPress={onToggleColdIdleReclaim}
+              style={({ pressed }) => [
+                styles.autoSwitchBtn,
+                coldIdleReclaimEnabled ? styles.autoSwitchBtnOn : styles.autoSwitchBtnOff,
+                pressed && styles.pressed,
+              ]}>
+              <Text style={coldIdleReclaimEnabled ? styles.autoSwitchTextOn : styles.autoSwitchTextOff}>
+                {coldIdleReclaimEnabled ? "已开启" : "已关闭"}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       )}
     </View>

@@ -138,6 +138,8 @@ export const snapshotSchema = z.object({
     maxPerTurn: z.number().int(),
     breakerMax: z.number().int(),
   }).optional(),
+  /** R198 v5：冷缓存空闲归位开关（默认开启；经 set-cold-idle-reclaim 持久化调整）。 */
+  coldIdleReclaimEnabled: z.boolean().optional(),
   switchAllowed: z.boolean().optional(),
   cancelAllowed: z.boolean().optional(),
   skipRecoveryAllowed: z.boolean().optional(),
@@ -154,7 +156,7 @@ const operationSchema = z.object({
   action: z.enum([
     "refresh", "recheck", "switch", "cancel", "retry", "authorize",
     "submit-authorization", "complete-authorization", "cancel-authorization",
-    "remove", "set-auto-switch", "set-auto-continue", "retry-resume", "skip-recovery",
+    "remove", "set-auto-switch", "set-auto-continue", "set-cold-idle-reclaim", "retry-resume", "skip-recovery",
     "reload-session",
   ]),
   accountId: z.string().min(1).max(160).optional(),

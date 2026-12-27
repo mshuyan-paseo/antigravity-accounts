@@ -26,6 +26,11 @@ function emptyState(): PluginState {
   return {
     version: 2,
     autoSwitchEnabled: false,
+    coldIdleReclaimEnabled: true,
+    kCalibration: {},
+    lastRealAgTurnEndAt: null,
+    lastManualSwitchAt: null,
+    failureBackoff: {},
     autoContinue: { enabled: true, maxPerTurn: 3, breakerMax: 6 },
     cooldown: { until: 0, departedAccountIds: [] },
     lastUsedAt: {},

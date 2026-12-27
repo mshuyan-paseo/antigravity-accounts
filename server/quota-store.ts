@@ -373,6 +373,7 @@ export class QuotaStore {
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #onProgress?: () => void;
   readonly #onRead?: (event: QuotaReadEvent) => void;
+  readonly #onFreshQuota?: (accountId: string, quota: NormalizedAccountQuota, account: BackendAccount | undefined) => void;
   readonly #onHostHealthChange?: (event: HostHealthTransition) => void;
   readonly #refreshBudgetMs: number;
   readonly #random: () => number;
@@ -400,6 +401,8 @@ export class QuotaStore {
       sleep?: (ms: number) => Promise<void>;
       onProgress?: () => void;
       onRead?: (event: QuotaReadEvent) => void;
+      /** R198 v5: every successful fresh upstream quota read (never stored/replayed snapshots). */
+      onFreshQuota?: (accountId: string, quota: NormalizedAccountQuota, account: BackendAccount | undefined) => void;
       /** Called once per host-level state transition (entering / leaving host-degraded). */
       onHostHealthChange?: (event: HostHealthTransition) => void;
       refreshBudgetMs?: number;
@@ -414,6 +417,7 @@ export class QuotaStore {
     this.#sleep = options.sleep ?? sleep;
     this.#onProgress = options.onProgress;
     this.#onRead = options.onRead;
+    this.#onFreshQuota = options.onFreshQuota;
     this.#onHostHealthChange = options.onHostHealthChange;
     this.#refreshBudgetMs = options.refreshBudgetMs ?? REFRESH_BUDGET_MS;
     this.#random = options.random ?? Math.random;
@@ -770,6 +774,13 @@ export class QuotaStore {
         this.#observedHealth.delete(accountId);
         this.#lastTransientFailureIds = this.#lastTransientFailureIds.filter((id) => id !== accountId);
         this.#clearStaleRefreshFailure(accountId, normalized.fetchedAt);
+      }
+      // R198 v5: feed clean fresh readings to k calibration + external burn tracking. Observers are
+      // best-effort and must never break a quota read.
+      if (this.#onFreshQuota) {
+        try {
+          this.#onFreshQuota(accountId, normalized, this.getAccount(accountId));
+        } catch { /* observation only */ }
       }
     };
     const settleFailure = (error: unknown) => {

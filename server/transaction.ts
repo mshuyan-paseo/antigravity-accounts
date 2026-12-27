@@ -216,6 +216,8 @@ export interface TransactionDeps {
   fetchFreshQuota: (accountId: string) => Promise<NormalizedAccountQuota>;
   getCachedQuota: (accountId: string) => NormalizedAccountQuota | undefined;
   isTargetFreshForSwitch?: (accountId: string, requiredGroups?: readonly string[], options?: { softSwitch?: boolean }) => Promise<boolean>;
+  /** R198 v5: feed non-quota runtime/switch failures into the 5m→15m→45m exponential backoff. */
+  recordAccountFailure?: (accountId: string, reasonCode: string) => void | Promise<void>;
   electFallbackTarget?: (input: {
     priorAccountId?: string;
     priorEmail: string | null;
@@ -898,6 +900,9 @@ export class SwitchEngine {
     const excluded = [...new Set([...(tx.excludedAccountIds ?? []), tx.accountId])];
     const allExcluded = [...new Set([...excluded, ...(originPriorAccountId ? [originPriorAccountId] : [])])];
     const exclusionReasons = { ...(tx.exclusionReasons ?? {}), [tx.accountId]: reasonCode };
+    if (reasonCode !== "target-not-fresh" && this.#deps.recordAccountFailure) {
+      await Promise.resolve(this.#deps.recordAccountFailure(tx.accountId, reasonCode)).catch(() => undefined);
+    }
 
     if (tx.interruptedIds.length) {
       await this.#confirmInterruptedResumes(tx);
@@ -2157,6 +2162,9 @@ export class SwitchEngine {
       if (this.#disposed) return "stop";
       excluded.add(failedId);
       const exclusionReasons = { ...(currentTx.exclusionReasons ?? {}), [failedId]: reasonCode };
+      if (reasonCode !== "target-not-fresh" && this.#deps.recordAccountFailure) {
+        await Promise.resolve(this.#deps.recordAccountFailure(failedId, reasonCode)).catch(() => undefined);
+      }
       if (currentTx.interruptedIds.length) {
         await this.#confirmInterruptedResumes(currentTx);
       }

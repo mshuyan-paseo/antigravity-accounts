@@ -76,7 +76,7 @@ test("retry-success election produces a sanitized summary line with live, retrie
   });
   assert.equal(decision.action, "switch");
   assert.equal(decision.targetAccountId, "b");
-  assert.equal(decision.reasonCode, "highest-5h-among-max-weekly");
+  assert.equal(decision.reasonCode, "stable-host-slot-stagger");
 
   const { electionLogLine } = await import("../index.server.ts");
   const line = electionLogLine(summary as never, decision.reasonCode);
@@ -87,7 +87,7 @@ test("retry-success election produces a sanitized summary line with live, retrie
   assert.equal(payload.live, 2);
   assert.equal(payload.retriedSucceeded, 2);
   assert.equal(payload.budgetExceeded, false);
-  assert.equal(payload.reasonCode, "highest-5h-among-max-weekly");
+  assert.equal(payload.reasonCode, "stable-host-slot-stagger");
   assert.doesNotMatch(line, /@example\.test|email#|"active"|"b"|"c"/, "no account identifiers or credentials");
 });
 
