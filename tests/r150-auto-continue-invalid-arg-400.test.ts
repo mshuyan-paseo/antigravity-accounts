@@ -354,14 +354,19 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   // Root CHANGELOG.md is the tracked single history source (release.mjs and check-docs.mjs both read it).
   // release.mjs promotes only a bare `### Unreleased` line; G1-MASTER-02 forbids that heading in OVERVIEW.md.
   const changelogLines = changelog.split(/\r?\n/);
-  const firstHeading = changelogLines.findIndex((line) => line.startsWith("### "));
-  assert.ok(firstHeading >= 0, "CHANGELOG has a version heading");
+  const documentTitleIndex = changelogLines.findIndex((line) => line === "# 更新日志");
+  assert.equal(documentTitleIndex, 0, "CHANGELOG must start with the exact '# 更新日志' document title");
+  // Anchor to the first non-blank line after the H1, never to the first line that happens to start with
+  // "### ": malformed or missing top headings must fail instead of falling through to historical releases.
+  const topHeadingIndex = changelogLines.findIndex((line, index) => index > documentTitleIndex && line.trim() !== "");
+  assert.ok(topHeadingIndex > documentTitleIndex, "CHANGELOG must carry a top version heading after its document title");
+  const topHeading = changelogLines[topHeadingIndex]!;
+  const releasedHeading = /^### v(\d+\.\d+\.\d+)（(\d{4})-(\d{2})-(\d{2})）$/;
   // release.mjs promotes a bare `### Unreleased` to `### v<package.json.version>（YYYY-MM-DD）` on the
   // target tree. Development accepts only the exact bare heading; a promoted/released heading must name
   // the current package version exactly and carry a real calendar date (not merely a matching shape).
-  const topHeading = changelogLines[firstHeading]!;
   if (topHeading !== "### Unreleased") {
-    const released = /^### v(\d+\.\d+\.\d+)（(\d{4})-(\d{2})-(\d{2})）$/.exec(topHeading);
+    const released = releasedHeading.exec(topHeading);
     assert.ok(released, "released history must open with strict ### vX.Y.Z（YYYY-MM-DD） and no annotation or trailing text");
     const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8")) as { version: string };
     assert.equal(released[1], pkg.version, "promoted release heading version must equal package.json.version exactly");
@@ -374,20 +379,25 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
       `promoted release heading date must be a real calendar date, got ${released[2]}-${released[3]}-${released[4]}`,
     );
   }
-  const sectionHeads = changelogLines.map((line, index) => ({ line, index })).filter(({ line }) => /^### (?:Unreleased|v\d+\.\d+\.\d+)/.test(line));
-  assert.ok(sectionHeads.length > 0, "CHANGELOG carries version history sections");
-  const unreleasedHead = sectionHeads.find(({ line }) => line === "### Unreleased");
-  const releasedHeads = sectionHeads.filter(({ line }) => /^### v\d+\.\d+\.\d+/.test(line));
+  const versionBlocks = changelogLines
+    .map((line, index) => ({ line, index }))
+    .filter(({ line }) => line === "### Unreleased" || releasedHeading.test(line));
+  assert.ok(versionBlocks.length > 0, "CHANGELOG carries version history sections");
+  assert.equal(versionBlocks[0]!.index, topHeadingIndex, "the top heading must be the first strict version block");
+  const unreleasedHead = versionBlocks.find(({ line }) => line === "### Unreleased");
+  const releasedHeads = versionBlocks.filter(({ line }) => releasedHeading.test(line));
   assert.ok(releasedHeads.length > 0, "CHANGELOG carries released version sections");
   if (unreleasedHead) assert.ok(unreleasedHead.index < releasedHeads[0]!.index, "Unreleased sits before released version sections");
-  // R150 shipped in v0.8.8. Accept the change record in a reopened Unreleased section or in the released
-  // v0.8.8 section that promoted it, without weakening the requirement that the single history source records it.
-  const r150Section = sectionHeads.find(({ index } ) => {
-    const next = sectionHeads.find((h) => h.index > index);
-    const body = changelogLines.slice(index, next ? next.index : undefined).join("\n");
+  // R150 shipped in v0.8.8. The change record must be inside one strict version block (a reopened
+  // Unreleased block or a released block), using only that heading's following lines up to the next
+  // strict version heading. Loose text before the top heading or orphaned between/misattributed to
+  // historical headings cannot satisfy this boundary.
+  const r150Block = versionBlocks.find(({ index }, blockIndex) => {
+    const next = versionBlocks[blockIndex + 1];
+    const body = changelogLines.slice(index + 1, next ? next.index : changelogLines.length).join("\n");
     return body.includes("R150") && body.includes("INVALID_ARGUMENT (code 400)");
   });
-  assert.ok(r150Section, "Unreleased or the released v0.8.8 section records the R150 change");
+  assert.ok(r150Block, "R150 and INVALID_ARGUMENT (code 400) must both be recorded inside one strict version block bounded by its heading and the next version heading");
   const overviewHasNoUnreleased = overview.split(/\r?\n/).filter((line) => /^#{2,3}\s+Unreleased\b/i.test(line));
   assert.deepEqual(overviewHasNoUnreleased, [], "OVERVIEW keeps no heading-based Unreleased section");
   assert.ok(requirements.includes("### REQ-36："), "REQUIREMENTS records the R150 requirement entry");
