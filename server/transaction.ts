@@ -10,6 +10,7 @@ import { readLedgerTextPayload } from "./ledger-payloads.ts";
 import type { StartupCredential } from "./switch-guard.ts";
 import { WinCredError } from "./wincred.ts";
 import { sanitizeLogText } from "./error-log.ts";
+import { ORIGIN_PRIOR_ACCOUNT_EXCLUSION_REASON } from "./election-scoring.ts";
 
 // G3-01: sanitized, length-capped error text for job-failure logs (never leaks emails/credentials).
 export function safeJobErrorMessage(error: unknown): string {
@@ -899,7 +900,12 @@ export class SwitchEngine {
       (originPriorEmail ? this.#deps.getAccountByEmail(originPriorEmail)?.id : undefined);
     const excluded = [...new Set([...(tx.excludedAccountIds ?? []), tx.accountId])];
     const allExcluded = [...new Set([...excluded, ...(originPriorAccountId ? [originPriorAccountId] : [])])];
-    const exclusionReasons = { ...(tx.exclusionReasons ?? {}), [tx.accountId]: reasonCode };
+    const exclusionReasons = {
+      ...(tx.exclusionReasons ?? {}),
+      // Prevent bounce-back to the origin account without misclassifying it as a runtime failure.
+      ...(originPriorAccountId ? { [originPriorAccountId]: ORIGIN_PRIOR_ACCOUNT_EXCLUSION_REASON } : {}),
+      [tx.accountId]: reasonCode,
+    };
     if (reasonCode !== "target-not-fresh" && this.#deps.recordAccountFailure) {
       await Promise.resolve(this.#deps.recordAccountFailure(tx.accountId, reasonCode)).catch(() => undefined);
     }
@@ -2161,7 +2167,11 @@ export class SwitchEngine {
     ): Promise<"retry" | "stop"> => {
       if (this.#disposed) return "stop";
       excluded.add(failedId);
-      const exclusionReasons = { ...(currentTx.exclusionReasons ?? {}), [failedId]: reasonCode };
+      const exclusionReasons = {
+        ...(currentTx.exclusionReasons ?? {}),
+        ...(originPriorAccountId ? { [originPriorAccountId]: ORIGIN_PRIOR_ACCOUNT_EXCLUSION_REASON } : {}),
+        [failedId]: reasonCode,
+      };
       if (reasonCode !== "target-not-fresh" && this.#deps.recordAccountFailure) {
         await Promise.resolve(this.#deps.recordAccountFailure(failedId, reasonCode)).catch(() => undefined);
       }

@@ -7,8 +7,8 @@ import {
   previewStandbyCandidate, type ElectionDecision,
 } from "./server/election.ts";
 import { KCalibrator } from "./server/election-calibration.ts";
-import { ExternalBurnTracker, isColdIdleReclaimDue, nextFailureBackoff, stableHostIdentity } from "./server/election-state.ts";
-import { decisionAuditLine, decisionAuditRecord } from "./server/election-audit.ts";
+import { ExternalBurnTracker, canCommitColdReclaim, isColdIdleReclaimDue, nextFailureBackoff, stableHostIdentity } from "./server/election-state.ts";
+import { decisionAuditLine, decisionAuditRecord, electionAuditTriggerSource } from "./server/election-audit.ts";
 import { verifyAndReselectSwitchTarget } from "./server/election-target-verify.ts";
 import { scoreQuotaPhysics, type KResolver } from "./server/election-scoring.ts";
 import { AccountProvider } from "./server/account-provider.ts";
@@ -600,6 +600,8 @@ export default function contribute(server: PluginServerContext) {
   // R198 v5 cold-idle reclaim clock anchors: only real AG turn end / user manual switch (persisted).
   let lastRealTurnEndRuntime: number | null = null;
   let lastManualSwitchRuntime: number | null = null;
+  // Monotonic epoch bumped by real turn end / manual switch / cold toggle; in-flight cold decisions carry it.
+  let coldIdleGeneration = 0;
   let lastColdProbeAt = 0;
   let lastCandidateSampleAt = 0;
   let lastActivePollAt = 0;
@@ -689,7 +691,7 @@ export default function contribute(server: PluginServerContext) {
 
   // R198 v5: non-quota consecutive failure backoff (5m → 15m → 45m), persisted in the ledger.
   async function recordAccountFailure(accountId: string, reasonCode: string): Promise<void> {
-    if (reasonCode === "target-not-fresh") return; // quota drift is not a runtime fault
+    if (reasonCode === "target-not-fresh" || reasonCode === "target-freshness-dropped") return; // quota drift is not a runtime fault
     try {
       if (!stateStore.isAvailable || stateStore.isQuarantined) return;
       const now = Date.now();
@@ -712,6 +714,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   function markRealTurnEnded(now = Date.now()): void {
+    coldIdleGeneration += 1;
     lastRealTurnEndRuntime = now;
     if (stateStore.isAvailable && !stateStore.isQuarantined) {
       void stateStore.update((draft) => { draft.lastRealAgTurnEndAt = now; })
@@ -720,6 +723,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   function markManualSwitch(now = Date.now()): void {
+    coldIdleGeneration += 1;
     lastManualSwitchRuntime = now;
     if (stateStore.isAvailable && !stateStore.isQuarantined) {
       void stateStore.update((draft) => { draft.lastManualSwitchAt = now; })
@@ -1707,16 +1711,12 @@ export default function contribute(server: PluginServerContext) {
                   },
                   baseCandidates,
                   fetchFresh: async (accountId) => quotaStore.fetchAccountQuota(accountId, TARGET_FRESH_FETCH_TIMEOUT_MS, { retries: 1, retryDelaysMs: [1_000] }).catch(() => undefined),
+                  onVerificationFailure: (accountId, reasonCode) => recordAccountFailure(accountId, reasonCode),
                   now: () => Date.now(),
                   maxAttempts: 3,
                 });
                 if (verification.decision) {
                   decision = verification.decision;
-                  if (verification.changed) {
-                    const auditSource = decision.switchMode === "cold-idle-reclaim" ? "cold-idle-reclaim"
-                      : decision.switchMode === "idle-soft" ? "idle-low" : "quota-zero";
-                    await recordElectionAudit(decision, activeAccount.id, quotaStore.getQuota(activeAccount.id), auditSource);
-                  }
                 } else {
                   const failedMode = decision.switchMode ?? "hard";
                   const previous = decision;
@@ -1782,7 +1782,21 @@ export default function contribute(server: PluginServerContext) {
                         !broker.snapshot().some((b) => b.busy) &&
                         !stateStore.current.pendingResumes.some((r) => r.dispatchState !== "needs-user-check"),
                       );
-                      if (!stillIdle) {
+                      // r1 必修-4/5：异步取新鲜读数/会话期间真实回合可能已结束、手动切号或开关被关；
+                      // 提交前用最新 Date.now()/最新锚点/开关/toggle epoch 再复核冷归位资格。
+                      const coldCommitAllowed = canCommitColdReclaim({
+                        switchMode: decision.switchMode,
+                        now: Date.now(),
+                        enabled: stateStore.current.coldIdleReclaimEnabled !== false,
+                        allAgIdle: stillIdle,
+                        hasRunningTurn: !stillIdle,
+                        lastRealTurnEndAt: lastRealTurnEndRuntime ?? stateStore.current.lastRealAgTurnEndAt,
+                        lastManualSwitchAt: lastManualSwitchRuntime ?? stateStore.current.lastManualSwitchAt,
+                        baselineAt: pluginStartedAt,
+                        decisionGeneration: decision.coldIdleGeneration,
+                        currentGeneration: coldIdleGeneration,
+                      });
+                      if (!stillIdle || !coldCommitAllowed) {
                         clearDecision();
                         nextDelay = Math.min(nextDelay, TICK_PRESSURE_MS);
                         softAbortBeforeLock = true;
@@ -1799,6 +1813,7 @@ export default function contribute(server: PluginServerContext) {
                       !authorization &&
                       !engine.inFlight &&
                       stateStore.current.autoSwitchEnabled &&
+                      (decision.switchMode !== "cold-idle-reclaim" || stateStore.current.coldIdleReclaimEnabled !== false) &&
                       (!engine.transaction || ["ready", "canceled"].includes(engine.transaction.phase)) &&
                       latestActiveAccount?.id === activeAccount.id &&
                       Boolean(latestTarget && !quotaStore.getUnavailability(latestTarget.id));
@@ -1825,8 +1840,12 @@ export default function contribute(server: PluginServerContext) {
                         switchSucceeded = settledPhase === "ready";
                         switchDetail = settled?.detail ?? "";
                         settledTxId = settled?.id ?? "";
-                        if (isSoftSwitch && settledPhase !== undefined && settledPhase !== "canceled" && !(settled?.excludedAccountIds?.length)) {
-                          await recordElectionAudit(decision, activeAccount.id, priorActiveQuota, "idle-low");
+                        if (switchSucceeded) {
+                          // r1 建议-5：最终提交成功后按 switchMode 映射触发源记一次审计；事务内 fallback 已有独立审计。
+                          const auditSource = electionAuditTriggerSource(decision.switchMode, decision.auditTriggerSource ?? "quota-zero");
+                          if (!settled?.accountId || settled.accountId === decision.targetAccountId) {
+                            await recordElectionAudit(decision, activeAccount.id, priorActiveQuota, auditSource);
+                          }
                         }
                       } catch (err) {
                         switchDetail = err instanceof Error && /[\u4e00-\u9fff]/.test(err.message) ? err.message : "";
@@ -1926,6 +1945,13 @@ export default function contribute(server: PluginServerContext) {
       now >= softSwitchCooldownUntil;
     const allAgIdle = idleSoftSwitchEligible;
     const coldEnabled = state.coldIdleReclaimEnabled !== false;
+    // Capture the generation epoch at eligibility evaluation; any later real turn end / manual switch / toggle bumps it.
+    const coldEligibilityGeneration = coldIdleGeneration;
+    const withColdReclaimMeta = (decision: ElectionDecision): ElectionDecision => (
+      decision.switchMode === "cold-idle-reclaim"
+        ? { ...decision, coldIdleGeneration: coldEligibilityGeneration, auditTriggerSource: "cold-idle-reclaim" }
+        : decision
+    );
     const coldIdleReclaimEligible = coldEnabled && allAgIdle && isColdIdleReclaimDue({
       now,
       enabled: coldEnabled,
@@ -1965,9 +1991,9 @@ export default function contribute(server: PluginServerContext) {
           idleSoftSwitchEligible: false, coldIdleReclaimEligible: true, ...rankingExtras(now),
         });
         if (cachedCold.action === "switch" && cachedCold.switchMode === "cold-idle-reclaim") {
-          emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), cachedCold.reasonCode, cachedCold);
-          await recordElectionAudit(cachedCold, currentAccountId, currentQuota, "cold-idle-reclaim");
-          return cachedCold;
+          const finalizedCold = withColdReclaimMeta(cachedCold);
+          emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), finalizedCold.reasonCode, finalizedCold);
+          return finalizedCold;
         }
         if (now - lastColdProbeAt >= COLD_PROBE_COOLDOWN_MS) {
           lastColdProbeAt = now;
@@ -1984,11 +2010,9 @@ export default function contribute(server: PluginServerContext) {
             cooldown: stateStore.current.cooldown, lastUsedAt: stateStore.current.lastUsedAt, forceZeroSwitch: false,
             idleSoftSwitchEligible: false, coldIdleReclaimEligible: true, ...rankingExtras(probeNow),
           });
-          emitElectionLog(currentAccountId, coldSampleSummary ?? electionExitSummary(sampled, "fast-path"), liveCold.reasonCode, liveCold);
-          if (liveCold.action === "switch") {
-            await recordElectionAudit(liveCold, currentAccountId, probeQuota, "cold-idle-reclaim");
-          }
-          return liveCold;
+          const finalizedLiveCold = withColdReclaimMeta(liveCold);
+          emitElectionLog(currentAccountId, coldSampleSummary ?? electionExitSummary(sampled, "fast-path"), finalizedLiveCold.reasonCode, finalizedLiveCold);
+          return finalizedLiveCold;
         }
       }
       // Back to a healthy state: end any steady episode so the next steady exit logs immediately.
@@ -2011,11 +2035,11 @@ export default function contribute(server: PluginServerContext) {
         ...rankingExtras(now),
       });
       if (cachedDecision.action === "switch") {
+        const finalizedCached = withColdReclaimMeta({ ...cachedDecision, auditTriggerSource: triggerSource });
         if (canUseFastPathSwitch(cachedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
-          emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), cachedDecision.reasonCode, cachedDecision);
-          // S2: unify with the exhausted fast path — a low-pressure fast-path switch is audited too.
-          await recordElectionAudit(cachedDecision, currentAccountId, currentQuota, triggerSource);
-          return cachedDecision;
+          emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), finalizedCached.reasonCode, finalizedCached);
+          // r1 建议-5：低压/空闲/冷归位的 switch 审计统一延后到最终提交成功后只记一次。
+          return finalizedCached;
         }
         if (now - lastCandidateSampleAt >= LOW_PREFETCH_SAMPLE_COOLDOWN_MS) {
           startBackgroundStandbyPrefetch(currentAccountId);
@@ -2056,9 +2080,9 @@ export default function contribute(server: PluginServerContext) {
       ...rankingExtras(now),
     });
     if (canUseFastPathSwitch(fastExhaustedDecision, cached, now, FAST_SWITCH_CACHE_MAX_AGE_MS)) {
-      emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), fastExhaustedDecision.reasonCode, fastExhaustedDecision);
-      await recordElectionAudit(fastExhaustedDecision, currentAccountId, currentQuota, triggerSource);
-      return fastExhaustedDecision;
+      const finalizedFast = { ...fastExhaustedDecision, auditTriggerSource: triggerSource };
+      emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), finalizedFast.reasonCode, finalizedFast);
+      return finalizedFast;
     }
 
     const sameAccountPrev = lastDecisionAccountId === currentAccountId ? lastDecision : null;
@@ -2081,7 +2105,7 @@ export default function contribute(server: PluginServerContext) {
     }
 
     const latestCurrentQuota = quotaStore.getQuota(currentAccountId);
-    const decision = electAccount({
+    let decision = electAccount({
       now: Date.now(),
       currentAccountId,
       currentQuota: latestCurrentQuota,
@@ -2093,11 +2117,13 @@ export default function contribute(server: PluginServerContext) {
       coldIdleReclaimEligible: false,
       ...rankingExtras(Date.now()),
     });
+    if (decision.action === "switch") decision = { ...decision, auditTriggerSource: triggerSource };
 
     // One structured line per decision (steady duplicates suppressed by the gate): the live sampling
     // summary, or a synthesized cooldown summary when live sampling was skipped (skipLiveSampleForWait).
     emitElectionLog(currentAccountId, sampleSummary ?? electionExitSummary(candidates, "cooldown"), decision.reasonCode, decision);
-    await recordElectionAudit(decision, currentAccountId, latestCurrentQuota, triggerSource);
+    // r1 建议-5：switch 决策只在最终提交成功后记一次；此处仅保留非 switch（耗尽等待）审计。
+    if (decision.action !== "switch") await recordElectionAudit(decision, currentAccountId, latestCurrentQuota, triggerSource);
     return decision;
   }
 
@@ -2435,6 +2461,8 @@ export default function contribute(server: PluginServerContext) {
     if (input.action === "set-cold-idle-reclaim") {
       // R198 v5：冷缓存空闲归位开关持久化（默认开启）。
       if (typeof input.enabled !== "boolean") throw new Error("请明确选择是否开启冷缓存空闲归位。");
+      // r1 必修-5：toggle epoch 立即失效任何在途冷归位决策（即使持久化写入尚在进行）。
+      coldIdleGeneration += 1;
       await stateStore.update((draft) => { draft.coldIdleReclaimEnabled = Boolean(input.enabled); });
       if (!input.enabled) clearDecision(true);
       else wakeTick();
@@ -2531,6 +2559,10 @@ export default function contribute(server: PluginServerContext) {
         }
         quotaStore.invalidateAccount(target.id);
         await backend.removeAccount(target.id);
+        // R198 r1: removed accounts must never leave a ghost failureBackoff entry behind.
+        if (stateStore.isAvailable && !stateStore.isQuarantined) {
+          await stateStore.update((draft) => { delete draft.failureBackoff[target.id]; }).catch(() => undefined);
+        }
         await quotaStore.syncAccounts();
       } else if (input.action === "authorize") {
         if (busy) throw new Error("请先完成当前操作。");

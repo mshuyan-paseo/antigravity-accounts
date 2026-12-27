@@ -12,6 +12,7 @@ import {
   DEFAULT_K_RESOLVER, scoreAndRankAccounts, scoreQuotaPhysics,
   type CandidateAudit, type KResolver, type ScoreAndRankResult,
 } from "./election-scoring.ts";
+import type { ElectionTriggerSource } from "./election-audit.ts";
 
 export const SWITCH_THRESHOLD = 0;
 export const LOW_THRESHOLD = 0.10;
@@ -62,6 +63,10 @@ export interface ElectionDecision {
   reasonText: string;
   nextRecoveryAt?: number;
   audits: ElectionCandidateAudit[];
+  /** R198 r1 必修-4: generation epoch captured when a cold-idle decision was produced. */
+  coldIdleGeneration?: number;
+  /** R198 r1 建议-5: original quota trigger source carried to the final-commit audit. */
+  auditTriggerSource?: ElectionTriggerSource;
 }
 
 function waitNoEligible(

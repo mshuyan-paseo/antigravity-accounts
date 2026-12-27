@@ -11,11 +11,14 @@ import type { NormalizedAccountQuota } from "./quota-store.ts";
 // ---------------------------------------------------------------------------
 // External burn tracker: another host/machine is consuming a standby account.
 // ---------------------------------------------------------------------------
+interface ShortSample {
+  at: number;
+  short: number;
+}
+
 interface ShortWindow {
   resetAt: number;
-  windowStartAt: number;
-  maxShort: number;
-  lastShort: number;
+  samples: ShortSample[];
 }
 
 export class ExternalBurnTracker {
@@ -32,18 +35,22 @@ export class ExternalBurnTracker {
       const key = `${accountId}\0${group.groupId}`;
       const prev = this.#windows.get(key);
       const sameReset = prev && Math.abs(prev.resetAt - resetAt) <= K_RESET_TOLERANCE_MS;
-      if (!prev || !sameReset || now - prev.windowStartAt > EXTERNAL_BURN_WINDOW_MS) {
-        this.#windows.set(key, { resetAt, windowStartAt: now, maxShort: s, lastShort: s });
+      if (!prev || !sameReset) {
+        this.#windows.set(key, { resetAt, samples: [{ at: now, short: s }] });
         continue;
       }
-      const dropFromRecentMax = prev.maxShort - s;
-      const realDecline = s < prev.lastShort - 1e-9;
+      // Rolling 15-minute window: evict every sample whose age is >= 15m BEFORE comparing the current reading.
+      const samples = prev.samples.filter((sample) => now - sample.at < EXTERNAL_BURN_WINDOW_MS && sample.at <= now);
+      const lastShort = samples.length ? samples[samples.length - 1]!.short : undefined;
+      const maxShort = samples.reduce((max, sample) => Math.max(max, sample.short), -Infinity);
+      const dropFromRecentMax = samples.length ? maxShort - s : 0;
+      const realDecline = lastShort !== undefined && s < lastShort - 1e-9;
       if (realDecline && dropFromRecentMax >= EXTERNAL_BURN_SHORT_DROP - 1e-12) {
         // Only non-local-active accounts count as external burn; local activity is expected.
         if (!activeAccountId || accountId !== activeAccountId) this.#lastBurn.set(accountId, now);
       }
-      prev.maxShort = Math.max(prev.maxShort, s);
-      prev.lastShort = s;
+      samples.push({ at: now, short: s });
+      prev.samples = samples;
     }
   }
 
@@ -105,14 +112,36 @@ export interface ColdIdleReclaimClockInput {
 
 export function isColdIdleReclaimDue(input: ColdIdleReclaimClockInput): boolean {
   if (!input.enabled || !input.allAgIdle || input.hasRunningTurn) return false;
-  const turnAnchor = typeof input.lastRealTurnEndAt === "number" && Number.isFinite(input.lastRealTurnEndAt)
+  // Timestamps <= 0 or non-finite are corrupted/legacy sentinels (e.g. 0 would masquerade as 1970): treat as missing.
+  const turnAnchor = typeof input.lastRealTurnEndAt === "number" && Number.isFinite(input.lastRealTurnEndAt) && input.lastRealTurnEndAt > 0
     ? input.lastRealTurnEndAt
     : input.baselineAt;
-  const manualAnchor = typeof input.lastManualSwitchAt === "number" && Number.isFinite(input.lastManualSwitchAt)
+  const manualAnchor = typeof input.lastManualSwitchAt === "number" && Number.isFinite(input.lastManualSwitchAt) && input.lastManualSwitchAt > 0
     ? input.lastManualSwitchAt
     : -Infinity;
   const anchor = Math.max(turnAnchor, manualAnchor);
   return input.now - anchor >= COLD_IDLE_RECLAIM_IDLE_MS;
+}
+
+export interface ColdReclaimCommitGuardInput extends ColdIdleReclaimClockInput {
+  switchMode?: string;
+  /** Generation captured when the cold-idle decision was produced; must equal the live generation at commit. */
+  decisionGeneration?: number;
+  currentGeneration: number;
+}
+
+/**
+ * R198 r1 必修-4/5：final commit-point guard for cold-idle reclaim.
+ * - non-cold switch modes are unaffected (returns true);
+ * - cold requires the toggle still enabled, matching generation epoch (turn end / manual switch / toggle bump it),
+ *   and a fresh ≥60m idle-window evaluation against the latest anchors.
+ */
+export function canCommitColdReclaim(input: ColdReclaimCommitGuardInput): boolean {
+  if (input.switchMode !== "cold-idle-reclaim") return true;
+  if (!input.enabled) return false;
+  if (typeof input.decisionGeneration !== "number" || !Number.isFinite(input.decisionGeneration)) return false;
+  if (input.decisionGeneration !== input.currentGeneration) return false;
+  return isColdIdleReclaimDue(input);
 }
 
 /** Stable per-machine identity for host-slot staggering (hostname+platform+arch; env override for controlled hosts). */

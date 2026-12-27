@@ -39,6 +39,15 @@ export const COLD_IDLE_RECLAIM_IDLE_MS = 60 * 60_000;
 export const COLD_RECLAIM_HYSTERESIS_RATIO = 1.5;
 const FLOAT_EPS = 1e-12;
 
+/** Exclusion reasons that do NOT represent a non-quota failure (third pool may still be used). */
+export const QUOTA_DRIFT_EXCLUSION_REASON = "target-not-fresh";
+/** Anti-bounce marker for the original prior account: excluded from fallback, but never a failure exclusion. */
+export const ORIGIN_PRIOR_ACCOUNT_EXCLUSION_REASON = "origin-prior-account";
+function isNonFailureExclusionReason(reason: string | undefined): boolean {
+  const normalized = reason ?? "unknown";
+  return normalized === QUOTA_DRIFT_EXCLUSION_REASON || normalized === ORIGIN_PRIOR_ACCOUNT_EXCLUSION_REASON;
+}
+
 export type ElectionMode = "preview" | "idle-soft" | "hard" | "cold-idle-reclaim";
 
 export interface KCalibrationEntry {
@@ -271,11 +280,29 @@ function hashOrder(a: ScoredCandidate, b: ScoredCandidate, hostId: string): numb
   return a.accountId.localeCompare(b.accountId);
 }
 
-export function hasNonQuotaFailureExclusion(input: Pick<ScoreAndRankInput, "now" | "excludedAccountIds" | "excludedAccountReasons" | "failureBackoff">): boolean {
+export function hasNonQuotaFailureExclusion(
+  input: Pick<ScoreAndRankInput, "now" | "excludedAccountIds" | "excludedAccountReasons" | "failureBackoff"> & {
+    currentAccountId?: string;
+    candidates?: readonly { accountId: string }[];
+  },
+): boolean {
   const excluded = input.excludedAccountIds ?? [];
-  if (excluded.some((id) => (input.excludedAccountReasons?.[id] ?? "unknown") !== "target-not-fresh")) return true;
+  // Explicit failure exclusions: missing/unknown reason stays fail-closed for candidates;
+  // anti-bounce exclusion of currentAccountId (explicit origin-prior-account or untagged) and quota drift are non-failures.
+  if (excluded.some((id) => {
+    const recorded = input.excludedAccountReasons?.[id];
+    if (id === input.currentAccountId && recorded === undefined) return false;
+    return !isNonFailureExclusionReason(recorded);
+  })) return true;
+  // Runtime-failure backoff only vetoes third-pool fallback for accounts that are part of THIS round's
+  // candidate set. Removed/stale ghost entries outside candidates are ignored (and are GC'd on account removal).
   const backoff = input.failureBackoff ?? {};
-  return Object.values(backoff).some((entry) => entry && entry.until > input.now);
+  const candidates = input.candidates ?? [];
+  return candidates.some((candidate) => {
+    if (candidate.accountId === input.currentAccountId) return false;
+    const entry = backoff[candidate.accountId];
+    return Boolean(entry && entry.until > input.now);
+  });
 }
 
 function summarizeCandidate(

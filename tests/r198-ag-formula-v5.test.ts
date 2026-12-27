@@ -45,6 +45,7 @@ import {
 import {
   decisionAuditLine,
   decisionAuditRecord,
+  pseudonymizeAccountId,
 } from "../server/election-audit.ts";
 import {
   emptyState,
@@ -280,7 +281,7 @@ test("R198-v5 ①: 104,832 组合穷举锁定 5h/周余量/截止期单调、踩
 // ---------------------------------------------------------------------------
 // ② 量纲 k 自校准：双重置不变 + 最近 5 条滚动中位数抗离群 + 钳位持久化
 // ---------------------------------------------------------------------------
-test("R198-v5 ②: k 默认 14、钳位 [4,25]，仅同账号相邻清洁读数且短窗/周窗重置均未跨越时采样", () => {
+test("R198-v5 ②: k 默认 14、钳位 [4,25]，同一连续清洁段内自段起点基线累计达阈值时采样", () => {
   assert.equal(K_DEFAULT, 14);
   assert.equal(K_MIN, 4);
   assert.equal(K_MAX, 25);
@@ -329,12 +330,30 @@ test("R198-v5 ②: k 默认 14、钳位 [4,25]，仅同账号相邻清洁读数�
   assert.equal(afterRebase.changed, true);
   assert.ok(Math.abs(afterRebase.samples[0]!.sample - 20) < 1e-9);
 
-  // Δw below 0.005 never samples even when Δs is huge.
+  // Δw below 0.005 never samples even when Δs is huge, and keeps the segment baseline.
   const cal3 = new KCalibrator();
   cal3.observe("acct-c", q(0.9, 0.5, t0));
   const tinyWeekly = cal3.observe("acct-c", q(0.1, 0.4959, t0 + 5 * MINUTE));
   assert.equal(tinyWeekly.changed, false);
   assert.equal(cal3.snapshot()[calibrationKey("PRO", "gemini")], undefined);
+
+  // R198 r1 必修-1: clean rebound immediately rebases so subsequent decline measures from the new baseline.
+  const calRebound = new KCalibrator();
+  calRebound.observe("acct-r", q(0.80, 0.70, t0));
+  assert.equal(calRebound.observe("acct-r", q(0.90, 0.78, t0 + 5 * MINUTE)).changed, false);
+  const afterRebound = calRebound.observe("acct-r", q(0.72, 0.76, t0 + 10 * MINUTE));
+  assert.equal(afterRebound.changed, true);
+  assert.ok(Math.abs(afterRebound.samples[0]!.sample - 9.0) < 1e-9, "0.18/0.02=9.0 from rebased 0.90/0.78");
+
+  // Unclean reading breaks the segment; out-of-order clean reading rebases immediately.
+  const calBreak = new KCalibrator();
+  calBreak.observe("acct-u", q(0.80, 0.70, t0));
+  assert.equal(calBreak.observe("acct-u", makeQuota(0.79, 0.69, { fetchedAt: t0 + 5 * MINUTE, r5h: null, rWeekly: NOW + 48 * HOUR })).changed, false);
+  assert.equal(calBreak.observe("acct-u", q(0.50, 0.68, t0 + 10 * MINUTE)).changed, false, "first clean reading after unclean break becomes baseline");
+  assert.equal(calBreak.observe("acct-u", q(0.60, 0.66, t0 + 8 * MINUTE)).changed, false, "out-of-order clean reading rebases");
+  const afterOOO = calBreak.observe("acct-u", q(0.45, 0.64, t0 + 15 * MINUTE));
+  assert.equal(afterOOO.changed, true);
+  assert.ok(Math.abs(afterOOO.samples[0]!.sample - 7.5) < 1e-9);
 
   // Tier and group are distinct calibration keys.
   const cal4 = new KCalibrator();
@@ -1002,7 +1021,10 @@ test("R198-v5 ⑥: 决策审计行仅含匿名 accountId/Score/R_eff/T_eff/u/k/r
   assert.ok(!line.includes("\n"));
   const payload = JSON.parse(line.slice("[antigravity-accounts] decision-audit ".length));
   assert.deepEqual(Object.keys(payload).sort(), ["R_eff", "T_eff", "accountId", "k", "reasonCode", "score", "u"]);
-  assert.equal(payload.accountId, "acct-anon-7f3a");
+  const expectedPseudonym = pseudonymizeAccountId("acct-anon-7f3a");
+  assert.match(expectedPseudonym, /^account#[0-9a-f]{10}$/);
+  assert.equal(payload.accountId, expectedPseudonym);
+  assert.ok(!line.includes("acct-anon-7f3a"), "raw accountId is pseudonymized at log layer");
   assert.equal(payload.reasonCode, "higher-continuation-score");
   assert.equal(typeof payload.score, "number");
   assert.equal(typeof payload.R_eff, "number");

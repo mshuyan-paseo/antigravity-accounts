@@ -11,6 +11,7 @@ import { deterministicResumeMessageId, resumeDedupKey, StateStore } from "../ser
 import { classifyReloadError, CONTINUATION_PROMPT, SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
 import { SwitchPublisher } from "../server/switch-publisher.ts";
 import { WinCredError } from "../server/wincred.ts";
+import { DEFAULT_K_RESOLVER, scoreAndRankAccounts } from "../server/election-scoring.ts";
 
 interface SimAgent extends AgentDetail {
   title: string;
@@ -3376,6 +3377,97 @@ test("R34-T9 路径5：假阳性软额度通知被实测证伪即删除，绝不
     assert.equal(h.agents.get("s1")!.status, "error", "错误态保持，等用户手动发消息恢复");
     await engine.processResumes();
     assert.equal(h.sentMessages.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R198 终审 r1 必修-3 集成级回归：transaction 兜底排除集显式标记 origin-prior-account（非失败），
+// 真实 SwitchEngine 目标额度漂移 -> 带 origin 排除实际重排仍可切到残血第三池；真非额度失败仍否决兜底。
+// ---------------------------------------------------------------------------
+function r198ZeroQuota(now: number): NormalizedAccountQuota {
+  return {
+    fetchedAt: now, tier: "PRO", isPro: true, forbidden: false, restricted: false, modelNames: new Set(),
+    groups: [{ groupId: "gemini", name: "Gemini Models", w5h: { remaining: 0, resetAt: now + 60_000, observedAt: now }, weekly: { remaining: 0.5, resetAt: now + 86_400_000, observedAt: now } }],
+  };
+}
+function r198ResidualQuota(now: number): NormalizedAccountQuota {
+  return {
+    fetchedAt: now, tier: "PRO", isPro: true, forbidden: false, restricted: false, modelNames: new Set(),
+    groups: [{ groupId: "gemini", name: "Gemini Models", w5h: { remaining: 0.05, resetAt: now + 3_600_000, observedAt: now }, weekly: { remaining: 0.5, resetAt: now + 86_400_000, observedAt: now } }],
+  };
+}
+
+test("R198-r1 必修-3 集成：origin + 额度漂移排除 + 残血号 → 真实 SwitchEngine 兜底切到残血 res", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r198-origin-drift-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.targetFresh = "by-group"; // acct-b depleted (target-not-fresh), residual acct-c still has >0% quota
+    h.setQuota("acct-b", 0, 0.5);
+    h.setQuota("acct-c", 0.05, 0.5);
+    const seen: Array<{ priorAccountId?: string; excluded: readonly string[]; reasons: Readonly<Record<string, string>> }> = [];
+    const engine = h.createEngine({
+      electFallbackTarget: async ({ priorAccountId, excludedAccountIds, exclusionReasons, requiredGroups }) => {
+        seen.push({ priorAccountId, excluded: [...excludedAccountIds], reasons: { ...(exclusionReasons ?? {}) } });
+        const groups = requiredGroups?.length ? [...requiredGroups] : ["gemini"];
+        const ranked = scoreAndRankAccounts({
+          now: h.now, mode: "hard", currentAccountId: priorAccountId ?? "acct-a",
+          currentQuota: r198ZeroQuota(h.now), requiredGroups: groups,
+          candidates: [{ accountId: "acct-c", email: "acct-c@example.test", source: "live", quota: r198ResidualQuota(h.now) }],
+          excludedAccountIds, excludedAccountReasons: exclusionReasons, kResolver: DEFAULT_K_RESOLVER, hostId: "tx-r198",
+        });
+        return ranked.target ? { accountId: ranked.target.accountId, email: ranked.target.email, requiredGroups: groups } : null;
+      },
+    });
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const settled = await engine.waitSettled();
+    assert.equal(seen.length, 1, "fallback election ran once");
+    assert.ok(seen[0]!.excluded.includes("acct-a") && seen[0]!.excluded.includes("acct-b"), "both origin acct-a and failed acct-b are excluded from fallback");
+    assert.equal(seen[0]!.reasons["acct-a"], "origin-prior-account", "anti-bounce origin exclusion carries explicit non-failure reason");
+    assert.equal(seen[0]!.reasons["acct-b"], "target-not-fresh", "quota drift stays quota-driven");
+    assert.equal(settled?.phase, "ready", JSON.stringify({ phase: settled?.phase, detail: settled?.detail, excluded: settled?.excludedAccountIds }));
+    assert.equal(h.currentEmail, "acct-c@example.test", "residual third-pool acct-c actually became active");
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("R198-r1 必修-3 集成：origin + 真非额度失败（账号级 auth evidence）→ 仍否决第三池并进入 recovery，不切残血", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tx-r198-origin-nonquota-"));
+  try {
+    const h = makeHarness(dir);
+    h.addAgent("s1", "idle", "native-s1", "gemini-4-neon");
+    h.reloadFailIds = new Set(["s1"]);
+    h.reloadAuthState = "account-auth-error";
+    h.setQuota("acct-c", 0.05, 0.5);
+    const seen: Array<{ excluded: readonly string[]; reasons: Readonly<Record<string, string>> }> = [];
+    const rankedOutcomes: Array<string | undefined> = [];
+    const engine = h.createEngine({
+      electFallbackTarget: async ({ priorAccountId, excludedAccountIds, exclusionReasons, requiredGroups }) => {
+        seen.push({ excluded: [...excludedAccountIds], reasons: { ...(exclusionReasons ?? {}) } });
+        const groups = requiredGroups?.length ? [...requiredGroups] : ["gemini"];
+        const ranked = scoreAndRankAccounts({
+          now: h.now, mode: "hard", currentAccountId: priorAccountId ?? "acct-a",
+          currentQuota: r198ZeroQuota(h.now), requiredGroups: groups,
+          candidates: [{ accountId: "acct-c", email: "acct-c@example.test", source: "live", quota: r198ResidualQuota(h.now) }],
+          excludedAccountIds, excludedAccountReasons: exclusionReasons, kResolver: DEFAULT_K_RESOLVER, hostId: "tx-r198",
+        });
+        rankedOutcomes.push(ranked.target?.accountId);
+        return ranked.target ? { accountId: ranked.target.accountId, email: ranked.target.email, requiredGroups: groups } : null;
+      },
+    });
+    await engine.initialize();
+    await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
+    const settled = await engine.waitSettled();
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.reasons["acct-a"], "origin-prior-account");
+    assert.ok(seen[0]!.reasons["acct-b"] && seen[0]!.reasons["acct-b"] !== "target-not-fresh", "target failed for a genuine non-quota runtime reason");
+    assert.equal(rankedOutcomes[0], undefined, "genuine non-quota failure vetoes residual third-pool fallback");
+    assert.equal(settled?.phase, "recovery", JSON.stringify({ phase: settled?.phase, detail: settled?.detail }));
+    assert.notEqual(h.currentEmail, "acct-c@example.test", "residual account is never activated under a real non-quota failure exclusion");
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

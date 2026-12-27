@@ -197,9 +197,9 @@ export const pluginStateSchema = z.object({
     k: z.number(),
   })).default({}),
   /** R198 v5：上次真实 AG 对话回合结束时间（unix ms；从未观察为 null）。后台额度轮询绝不更新。 */
-  lastRealAgTurnEndAt: z.number().nonnegative().nullable().default(null),
+  lastRealAgTurnEndAt: z.number().positive().nullable().default(null),
   /** R198 v5：上次用户手动切号时间（unix ms；从未手动切号为 null）。 */
-  lastManualSwitchAt: z.number().nonnegative().nullable().default(null),
+  lastManualSwitchAt: z.number().positive().nullable().default(null),
   /** R198 v5：非额度连续故障指数退避 5m→15m→45m。 */
   failureBackoff: z.record(z.string(), z.object({
     streak: z.number().int().positive(),

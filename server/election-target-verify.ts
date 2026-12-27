@@ -15,6 +15,8 @@ export interface VerifyAndReselectInput {
   electionInput: ElectionInput;
   baseCandidates: readonly StandbySample[];
   fetchFresh: (accountId: string) => Promise<NormalizedAccountQuota | null | undefined>;
+  /** R198 r1 suggestion-4: live read failures count as non-quota runtime faults (quota drift never calls this). */
+  onVerificationFailure?: (accountId: string, reasonCode: string) => void | Promise<void>;
   now?: () => number;
   maxAttempts?: number;
 }
@@ -35,6 +37,10 @@ export async function verifyAndReselectSwitchTarget(input: VerifyAndReselectInpu
   const now = input.now ?? (() => Date.now());
   const maxAttempts = Math.max(1, Math.floor(input.maxAttempts ?? 3));
   let current = input.decision;
+  const carriedMetadata = {
+    ...(input.decision.coldIdleGeneration !== undefined ? { coldIdleGeneration: input.decision.coldIdleGeneration } : {}),
+    ...(input.decision.auditTriggerSource !== undefined ? { auditTriggerSource: input.decision.auditTriggerSource } : {}),
+  };
   const samples = new Map<string, StandbySample>();
   for (const c of input.baseCandidates) samples.set(c.accountId, c);
   if (!samples.has(initialTarget)) {
@@ -79,6 +85,9 @@ export async function verifyAndReselectSwitchTarget(input: VerifyAndReselectInpu
         source: "skipped",
         skipReason: "target-verification-unavailable",
       };
+      if (input.onVerificationFailure) {
+        await Promise.resolve(input.onVerificationFailure(targetId, "target-verification-unavailable")).catch(() => undefined);
+      }
     }
     samples.set(targetId, replacement);
     const nextInput: ElectionInput = {
@@ -89,7 +98,7 @@ export async function verifyAndReselectSwitchTarget(input: VerifyAndReselectInpu
       ...(mode === "idle-soft" ? { idleSoftSwitchEligible: true } : {}),
       ...(mode === "cold-idle-reclaim" ? { coldIdleReclaimEligible: true } : {}),
     };
-    const next = electAccount(nextInput);
+    const next: ElectionDecision = { ...electAccount(nextInput), ...carriedMetadata };
     history.push(next.targetAccountId ?? "none");
     if (next.action !== "switch" || !next.targetAccountId) {
       return { decision: null, attempts: attempt, changed: true, history };
