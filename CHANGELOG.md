@@ -1,6 +1,6 @@
 # 更新日志
 
-### Unreleased
+### v0.9.0（2026-12-28）
 
 #### R198 · antigravity-accounts v5 通用无分档公式改造（分支 `feat/r198-ag-formula-v5`，已合入 `origin/main` v0.8.9（`3f510ead8ca5679408178069e614002c501f8eca`，保留 v0.8.9 全部功能/测试），版本升至 `0.9.0`）
 
