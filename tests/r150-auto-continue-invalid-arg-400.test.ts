@@ -356,9 +356,24 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   const changelogLines = changelog.split(/\r?\n/);
   const firstHeading = changelogLines.findIndex((line) => line.startsWith("### "));
   assert.ok(firstHeading >= 0, "CHANGELOG has a version heading");
-  // release.mjs promotes a bare `### Unreleased` to `### vX.Y.Z（YYYY-MM-DD）` on the target tree; accept the
-  // exact pre-release or promoted-release heading shapes while still rejecting annotations/trailing text.
-  assert.ok(/^### (?:Unreleased|v\d+\.\d+\.\d+（\d{4}-\d{2}-\d{2}）)$/.test(changelogLines[firstHeading]!), "CHANGELOG opens with a strict bare Unreleased or release-promoted dated version heading");
+  // release.mjs promotes a bare `### Unreleased` to `### v<package.json.version>（YYYY-MM-DD）` on the
+  // target tree. Development accepts only the exact bare heading; a promoted/released heading must name
+  // the current package version exactly and carry a real calendar date (not merely a matching shape).
+  const topHeading = changelogLines[firstHeading]!;
+  if (topHeading !== "### Unreleased") {
+    const released = /^### v(\d+\.\d+\.\d+)（(\d{4})-(\d{2})-(\d{2})）$/.exec(topHeading);
+    assert.ok(released, "released history must open with strict ### vX.Y.Z（YYYY-MM-DD） and no annotation or trailing text");
+    const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8")) as { version: string };
+    assert.equal(released[1], pkg.version, "promoted release heading version must equal package.json.version exactly");
+    const year = Number(released[2]);
+    const month = Number(released[3]);
+    const day = Number(released[4]);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    assert.ok(
+      date.getUTCFullYear() === year && date.getUTCMonth() + 1 === month && date.getUTCDate() === day,
+      `promoted release heading date must be a real calendar date, got ${released[2]}-${released[3]}-${released[4]}`,
+    );
+  }
   const sectionHeads = changelogLines.map((line, index) => ({ line, index })).filter(({ line }) => /^### (?:Unreleased|v\d+\.\d+\.\d+)/.test(line));
   assert.ok(sectionHeads.length > 0, "CHANGELOG carries version history sections");
   const unreleasedHead = sectionHeads.find(({ line }) => line === "### Unreleased");
