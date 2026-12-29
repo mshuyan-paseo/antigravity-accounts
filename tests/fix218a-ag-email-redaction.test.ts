@@ -109,7 +109,7 @@ test("218-A (217-M master): generated runtime module carries the same 217-M emai
   assert.equal(bridgeDisplay(semver), semver, "bridge display keeps P2 semver coordinate readable");
 });
 
-test("229-1 master sync: AG repo fixtures carry all 560 vectors (217-M/220-M/224-M/228-M/229-1 groups)", () => {
+test("229-1/R141 r15 master sync: AG repo fixtures carry all 1892 vectors (217-M/220-M/224-M/228-M/229-1/R141 r15 groups)", () => {
   const fixture = JSON.parse(readFileSync(join(here, "fixtures", "path-redaction-vectors.json"), "utf8")) as { vectors: Array<{ id: string }> };
   const vectors = fixture.vectors;
   assert.equal(vectors.length, 1892, "synced shared vector fixture must hold all 1,892 entries of the R141 r15 master");
