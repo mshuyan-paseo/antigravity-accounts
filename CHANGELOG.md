@@ -1,6 +1,6 @@
 # 更新日志
 
-## Unreleased
+## v0.10.0（2026-12-30）
 
 - **R228（Wave 2B）`antigravity-accounts` 纯 Paseo `0.23.0` 收敛（分支 `feat/r228-0230-simplify`，基于 `origin/main` `v0.9.2` / `3d53389353bc2b0e2cf7bc8b3754ef1614713d31`，版本保持 `0.9.2`，目标版本 `v0.10.0` 仅规划不发版，不推 `main`/`dev`、不打 tag）**：
   - **`S-B6` 显式 RPC 权限**：对照本机真实 `@getpaseo/plugin@0.23.0` 的 `PluginRpcContract` / `PluginSubscriptionContract`（`permissions?: PluginRpcPermissions`，SDK 默认内部回退 `["daemon.manage"]`），`shared/contracts.ts` 为全部 4 个管理契约显式声明 `permissions: ["daemon.manage"]`——`accounts.snapshot`、`accounts.resume-quota`、`accounts.control` 三条 RPC 与 `accounts.status` 订阅；声明与旧隐式默认完全一致，不放宽权限边界，也不把调用者作用域 `context.paseo` 引入后台任务。
