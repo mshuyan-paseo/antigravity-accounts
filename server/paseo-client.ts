@@ -32,9 +32,36 @@ export { normalizeLocalIpcEndpoint };
 export type { LocalIpcEndpoint };
 
 export type HostApi = PluginHandlerContext["paseo"];
-/** Semantic alias: the long-lived `server.paseo` service handle (0.23.0+) shares this PaseoApi surface. */
+/** Semantic alias: the long-lived `server.paseo` service handle (Paseo 0.23.0+) shares this PaseoApi surface. */
 export type PaseoApi = HostApi;
 export type DaemonHostClient = ReturnType<typeof createLeanHostClient>;
+
+/**
+ * R228/S-B1: Paseo 0.23.0 is the only supported host. Background work requires the real,
+ * long-lived `server.paseo` service handle; a missing or structurally incomplete handle fails
+ * closed and is never replaced by this client's own persistent loopback connection.
+ */
+export const SERVICE_PASEO_REQUIRED_MESSAGE =
+  "Paseo 0.23.0+ 宿主必须提供真实的 server.paseo 服务句柄（缺少 agents.list/agents.ref/config.get/config.patch）。";
+
+/** Validates and returns the real `server.paseo` handle, throwing fail-closed otherwise. */
+export function requireServicePaseo(server: unknown): PaseoApi {
+  const candidate = (server as { paseo?: unknown } | null | undefined)?.paseo as {
+    agents?: { list?: unknown; ref?: unknown };
+    config?: { get?: unknown; patch?: unknown };
+  } | null | undefined;
+  if (!candidate || typeof candidate !== "object") throw new Error(SERVICE_PASEO_REQUIRED_MESSAGE);
+  const { agents, config } = candidate;
+  if (
+    !agents || typeof agents !== "object" ||
+    typeof agents.list !== "function" || typeof agents.ref !== "function" ||
+    !config || typeof config !== "object" ||
+    typeof config.get !== "function" || typeof config.patch !== "function"
+  ) {
+    throw new Error(SERVICE_PASEO_REQUIRED_MESSAGE);
+  }
+  return candidate as unknown as PaseoApi;
+}
 
 export interface ManagedSessionSummary {
   id: string;
@@ -139,7 +166,7 @@ export interface TimelineTail {
   truncated?: boolean;
   /** R220: why the bounded reader stopped (diagnostics only; never contains message content). */
   stopReason?: TimelineStopReason;
-  /** R220: number of bounded timeline pages fetched (1 for the legacy single-call fallback). */
+  /** R220/R228: number of bounded timeline pages fetched through `pages()` / `fetchAgentTimelinePages()`. */
   pages?: number;
 }
 
@@ -148,7 +175,6 @@ export type TimelineStopReason =
   | "turn-covered"
   | "seq-covered"
   | "evidence"
-  | "legacy"
   | "max-entries"
   | "max-bytes"
   | "timeout"
@@ -161,7 +187,7 @@ export type TimelineStopReason =
  * covered, history ends, or one of these explicit safety budgets is reached.
  */
 export interface TimelineTailOptions {
-  /** Per-page row limit for paged readers (default 200; legacy fallback keeps its old default 24). */
+  /** Per-page row limit for the paged reader (default 200). */
   limit?: number;
   /** Hard cap on the number of accumulated entries (default 2000). */
   maxEntries?: number;
@@ -193,7 +219,6 @@ export interface TimelineTailOptions {
 }
 
 export const TIMELINE_PAGED_LIMIT = 200;
-export const TIMELINE_LEGACY_TAIL_LIMIT = 24;
 export const TIMELINE_WINDOW_DEFAULT_MAX_ENTRIES = 2000;
 export const TIMELINE_WINDOW_DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 export const TIMELINE_WINDOW_DEFAULT_TIMEOUT_MS = 10_000;
@@ -643,10 +668,10 @@ export class PaseoLocalClient {
    */
   #staleOwnerEndpoint: string | null = null;
   /**
-   * R220/S-B1: the host's long-lived plugin service handle (`server.paseo`, 0.23.0+).
-   * When absent (0.22.x) every hosted operation falls back to this client's own persistent
-   * loopback SDK connection — both are long-lived owners; a caller-scoped `context.paseo`
-   * must never be stored here or passed into a background job.
+   * R220/S-B1 + R228: the host's long-lived plugin service handle (`server.paseo`, 0.23.0+).
+   * Every hosted operation requires it and fails closed when it is missing or incomplete; it is
+   * never replaced by this client's own persistent loopback connection. A caller-scoped
+   * `context.paseo` must never be stored here or passed into a background job.
    */
   readonly #serviceApi: PaseoApi | null;
 
@@ -658,7 +683,11 @@ export class PaseoLocalClient {
     systemNodePaths?: readonly string[];
     /** Shared sanitized/throttled SDK logger (defaults to the shared factory). */
     sdkLogger?: SanitizedSdkLogger;
-    /** R220/S-B1: long-lived host service handle (`server.paseo` on 0.23.0+); undefined on 0.22.x. */
+    /**
+     * R228: long-lived host service handle (`server.paseo`). Required for hosted operations
+     * (session list/reload, config read/patch, paged timeline); omit only for a standalone
+     * external connection that never performs hosted work.
+     */
     serviceApi?: PaseoApi | null;
   } = {}) {
     this.#platform = options.platform ?? process.platform;
@@ -710,48 +739,29 @@ export class PaseoLocalClient {
     }
   }
 
-  async listAntigravitySessions(): Promise<ManagedSessionSummary[]> {
+  /**
+   * R228: returns the required `server.paseo` handle only when it exists and satisfies the
+   * capability check for the hosted operation. There is no own-connection fallback.
+   */
+  #requireServiceApi(operation: string, usable: (api: PaseoApi) => boolean): PaseoApi {
     const api = this.#serviceApi;
-    if (api) {
-      const sessions: ManagedSessionSummary[] = [];
-      const seenCursors = new Set<string>();
-      let cursor: string | undefined;
-      do {
-        const page = await api.agents.list({
-          filter: { includeArchived: false, includeBackground: true },
-          page: { limit: 100, cursor },
-          timeout: 3_000,
-        });
-        for (const { agent } of page.entries) {
-          if (isAntigravityProvider(agent.provider)) {
-            sessions.push({
-              id: agent.id,
-              title: agent.title ?? agent.id,
-              status: agent.status,
-              archived: Boolean(agent.archivedAt),
-              modelId: modelOf(agent.provider, agent.model),
-              ...idleGuardFields(agent),
-            });
-          }
-        }
-        cursor = page.pageInfo?.nextCursor ?? undefined;
-        if (cursor) {
-          if (seenCursors.has(cursor)) throw new Error("Paseo 会话分页异常。");
-          seenCursors.add(cursor);
-        }
-      } while (cursor);
-      return sessions;
-    }
+    if (!api || !usable(api)) throw new Error(`${SERVICE_PASEO_REQUIRED_MESSAGE}（${operation}）`);
+    return api;
+  }
 
-    const client = await this.connect();
+  async listAntigravitySessions(): Promise<ManagedSessionSummary[]> {
+    const api = this.#requireServiceApi(
+      "listAntigravitySessions",
+      (candidate) => typeof (candidate as unknown as { agents?: { list?: unknown } }).agents?.list === "function",
+    );
     const sessions: ManagedSessionSummary[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
     do {
-      const page = await client.fetchAgents({
+      const page = await api.agents.list({
         filter: { includeArchived: false, includeBackground: true },
         page: { limit: 100, cursor },
-        timeout: 4_000,
+        timeout: 3_000,
       });
       for (const { agent } of page.entries) {
         if (isAntigravityProvider(agent.provider)) {
@@ -761,9 +771,6 @@ export class PaseoLocalClient {
             status: agent.status,
             archived: Boolean(agent.archivedAt),
             modelId: modelOf(agent.provider, agent.model),
-            // v0.7.2: identical to the `api` branch above — the bare-client path must expose
-            // the same idle-guard fields, or callers without a handler API (including the
-            // idle-soft pre-switch gate) would bypass isSessionBusy.
             ...idleGuardFields(agent),
           });
         }
@@ -784,51 +791,55 @@ export class PaseoLocalClient {
   }
 
   /**
-   * R220/S-B2 unified tail-timeline reader.
+   * R220/S-B2 unified tail-timeline reader, R228-pure 0.23.0.
    *
-   * - 0.23.0+: the long-lived service handle's `timeline.pages()` (preferred) or the SDK's
-   *   `fetchAgentTimelinePages()` is walked page by page (`direction:"tail"`, `limit:200`,
-   *   `wholeTurns:true`) until the requested whole-turn/evidence window is covered, history
-   *   starts, or an explicit protection budget stops it. The result always carries explicit
-   *   `complete` / `truncated` flags (and `stopReason`).
-   * - 0.22.x: neither API exists, so the original single `fetchAgentTimeline` call is preserved
-   *   as a legacy complete window (typed locally so the pinned 0.22.4 TypeScript still compiles).
+   * - Hosted: the long-lived service handle's `agents.ref(id).timeline.pages()` is walked page by
+   *   page (`direction:"tail"`, `limit:200`, `wholeTurns:true`) until the requested
+   *   whole-turn/evidence window is covered, history starts, or an explicit protection budget
+   *   stops it. The result always carries explicit `complete` / `truncated` flags and `stopReason`.
+   * - Standalone external connection: the 0.23.0 SDK's `fetchAgentTimelinePages()` paged iterator
+   *   is used (never the single-page `fetchAgentTimeline`).
+   *
+   * R228 removed the 0.22.4 single-page fallback: a malformed/missing service handle or a client
+   * without the paged API throws fail-closed, so no caller can mistake one bounded page for a
+   * complete whole-turn/evidence window.
    */
   async fetchTailTimeline(agentId: string, optionsOrLimit?: TimelineTailOptions | number): Promise<TimelineTail> {
     const options: TimelineTailOptions = typeof optionsOrLimit === "number"
       ? { limit: optionsOrLimit }
       : (optionsOrLimit ?? {});
-    const servicePages = this.#serviceTimelinePages(agentId);
-    if (servicePages) return this.#readPagedTimeline(agentId, servicePages, options);
+    if (this.#serviceApi) {
+      return this.#readPagedTimeline(agentId, this.#requireServiceTimelinePages(agentId), options);
+    }
     const client = await this.connect() as unknown as {
       fetchAgentTimelinePages?: (agentId: string, options: Record<string, unknown>) => AsyncIterable<unknown>;
     };
-    if (typeof client.fetchAgentTimelinePages === "function") {
-      const pages = client.fetchAgentTimelinePages.bind(client);
-      return this.#readPagedTimeline(
-        agentId,
-        (pageOptions) => pages(agentId, pageOptions),
-        options,
-      );
+    if (typeof client.fetchAgentTimelinePages !== "function") {
+      throw new Error("Paseo 客户端缺少分页时间线能力（fetchAgentTimelinePages）；R228 已移除 0.22.4 单次 fetchAgentTimeline 回退。");
     }
-    return this.#readLegacyTailTimeline(client, agentId, options);
+    const pages = client.fetchAgentTimelinePages.bind(client);
+    return this.#readPagedTimeline(
+      agentId,
+      (pageOptions) => pages(agentId, pageOptions),
+      options,
+    );
   }
 
-  /** 0.23.0 service handle `agents.ref(id).timeline.pages`; null on 0.22.x / partial doubles. */
-  #serviceTimelinePages(agentId: string): ((options: Record<string, unknown>) => AsyncIterable<unknown>) | null {
+  /**
+   * 0.23.0 service handle `agents.ref(id).timeline.pages`. A handle that exists but lacks the
+   * paged timeline capability is fail-closed: the own loopback connection is never substituted.
+   */
+  #requireServiceTimelinePages(agentId: string): (options: Record<string, unknown>) => AsyncIterable<unknown> {
     const api = this.#serviceApi as unknown as {
-      agents?: { ref?: (id: string) => { timeline?: { pages?: (options: Record<string, unknown>) => AsyncIterable<unknown> } } | null };
+      agents?: {
+        ref?: (id: string) => { timeline?: { pages?: (options: Record<string, unknown>) => AsyncIterable<unknown> } } | null;
+      };
     } | null;
-    if (!api) return null;
-    try {
-      const handle = api.agents?.ref?.(agentId);
-      const timeline = handle?.timeline;
-      const pages = timeline?.pages;
-      if (typeof pages === "function") return (options) => pages.call(timeline, options);
-    } catch {
-      // Malformed/partial service handle: fall through to the persistent SDK connection.
-    }
-    return null;
+    const handle = api?.agents?.ref?.(agentId);
+    const timeline = handle?.timeline;
+    const pages = timeline?.pages;
+    if (typeof pages !== "function") throw new Error(`${SERVICE_PASEO_REQUIRED_MESSAGE}（timeline.pages）`);
+    return (options) => pages.call(timeline, options);
   }
 
   /**
@@ -1083,69 +1094,6 @@ export class PaseoLocalClient {
     return null;
   }
 
-  /** 0.22.x fallback: original single bounded-less `fetchAgentTimeline` tail read, explicitly typed here. */
-  async #readLegacyTailTimeline(
-    client: unknown,
-    agentId: string,
-    options: TimelineTailOptions,
-  ): Promise<TimelineTail> {
-    const legacy = client as {
-      fetchAgentTimeline(agentId: string, callOptions: Record<string, unknown>): Promise<{ agent?: unknown; entries?: unknown }>;
-    };
-    const limit = typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
-      ? Math.floor(options.limit)
-      : TIMELINE_LEGACY_TAIL_LIMIT;
-    const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-      ? Math.max(1, Math.floor(options.timeoutMs))
-      : TIMELINE_WINDOW_DEFAULT_TIMEOUT_MS;
-    if (options.signal?.aborted) {
-      return { agent: null, entries: [], complete: false, truncated: true, stopReason: "aborted", pages: 0 };
-    }
-    let timedOut = false;
-    let externallyAborted = false;
-    let rejectAbort: ((error: Error) => void) | null = null;
-    const abortPromise = new Promise<never>((_, reject) => { rejectAbort = reject; });
-    abortPromise.catch(() => undefined);
-    const onAbort = () => {
-      externallyAborted = true;
-      rejectAbort?.(new Error("timeline-window-aborted"));
-    };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      rejectAbort?.(new Error("timeline-window-timeout"));
-    }, timeoutMs);
-    try {
-      const page = await Promise.race([
-        legacy.fetchAgentTimeline(agentId, { direction: "tail", limit, wholeTurns: true, timeout: timeoutMs }),
-        abortPromise,
-      ]);
-      return {
-        agent: (page?.agent as AgentDetail | undefined) ?? null,
-        entries: (Array.isArray(page?.entries) ? page.entries : []) as readonly TimelineEntry[],
-        complete: true,
-        truncated: false,
-        stopReason: "legacy",
-        pages: 1,
-      };
-    } catch (error) {
-      if (timedOut || externallyAborted) {
-        return {
-          agent: null,
-          entries: [],
-          complete: false,
-          truncated: true,
-          stopReason: timedOut ? "timeout" : "aborted",
-          pages: 0,
-        };
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-    }
-  }
-
   async cancelAgent(agentId: string): Promise<void> {
     const client = await this.connect();
     await client.cancelAgent(agentId);
@@ -1160,17 +1108,23 @@ export class PaseoLocalClient {
     return this.#preparingBridge;
   }
 
-  /** Every managed reload launches behind the wrap bridge, so the stable bridge file must exist first. */
+  /**
+   * Every managed reload launches behind the wrap bridge, so the stable bridge file must exist
+   * first. R228: the real `server.paseo` handle is validated before any bridge staging or RPC;
+   * the own-connection `refreshAgent` fallback is removed.
+   */
   async reloadAgent(agentId: string): Promise<void> {
-    await this.#prepareBridge();
-    const api = this.#serviceApi;
-    if (api) {
-      const res = await api.agents.ref(agentId).reload();
-      if (!res) throw new Error("Paseo 未确认会话重载。");
-      return;
+    const api = this.#requireServiceApi(
+      "reloadAgent",
+      (candidate) => typeof (candidate as unknown as { agents?: { ref?: unknown } }).agents?.ref === "function",
+    );
+    const handle = api.agents.ref(agentId) as unknown as { reload?: () => Promise<unknown> } | null | undefined;
+    if (!handle || typeof handle.reload !== "function") {
+      throw new Error(`${SERVICE_PASEO_REQUIRED_MESSAGE}（reloadAgent）`);
     }
-    const client = await this.connect();
-    await client.refreshAgent(agentId);
+    await this.#prepareBridge();
+    const res = await handle.reload();
+    if (!res) throw new Error("Paseo 未确认会话重载。");
   }
 
   async sendResumeMessage(agentId: string, messageId: string, text: string): Promise<void> {
@@ -1205,26 +1159,26 @@ export class PaseoLocalClient {
 
   /**
    * Official daemon config patch (persisted AND hot-applied by the daemon; no file watcher exists).
-   * Uses the long-lived service handle when the host provides one, otherwise the persistent loopback client.
+   * R228: requires the long-lived `server.paseo` handle; the own-connection `patchDaemonConfig`
+   * fallback is removed and a missing/incomplete handle fails closed.
    */
   async patchConfigProviders(
     providers: Record<string, { command: string[] }>,
   ): Promise<void> {
-    const api = this.#serviceApi;
-    if (api) {
-      await api.config.patch({ providers });
-      return;
-    }
-    const client = await this.connect();
-    await client.patchDaemonConfig({ providers } as never);
+    const api = this.#requireServiceApi(
+      "patchConfigProviders",
+      (candidate) => typeof (candidate as unknown as { config?: { patch?: unknown } }).config?.patch === "function",
+    );
+    await api.config.patch({ providers });
   }
 
-  /** Reads the effective daemon config from the same long-lived owner (service handle or loopback client). */
+  /** Reads the effective daemon config from the required long-lived `server.paseo` owner only. */
   async getDaemonConfig(): Promise<{ config: { providers?: Record<string, { command?: unknown }> } }> {
-    const api = this.#serviceApi;
-    if (api) return (await api.config.get()) as { config: { providers?: Record<string, { command?: unknown }> } };
-    const client = await this.connect();
-    return (await client.getDaemonConfig()) as unknown as { config: { providers?: Record<string, { command?: unknown }> } };
+    const api = this.#requireServiceApi(
+      "getDaemonConfig",
+      (candidate) => typeof (candidate as unknown as { config?: { get?: unknown } }).config?.get === "function",
+    );
+    return (await api.config.get()) as { config: { providers?: Record<string, { command?: unknown }> } };
   }
 
   async loadConfig(): Promise<LoadedHostConfig> {
@@ -1278,7 +1232,7 @@ export class PaseoLocalClient {
       clientType: "cli",
       connectTimeoutMs: 4_000,
       reconnect: { enabled: true, baseDelayMs: 500, maxDelayMs: 5_000 },
-      // AG-02: real 0.22.4 createLeanHostClient passes `logger` straight into
+      // AG-02: real 0.23.0 createLeanHostClient passes `logger` straight into
       // DaemonClientCore (config.logger ?? consoleLogger). Keep every SDK diagnostic on the
       // shared sanitized/throttled funnel instead of raw console.warn/error.
       logger: this.#sdkLogger,

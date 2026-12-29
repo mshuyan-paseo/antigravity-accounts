@@ -178,7 +178,19 @@ export type QuotaRefreshView = z.infer<typeof quotaRefreshSchema>;
 export type RefreshReadingView = z.infer<typeof refreshReadingSchema>;
 export type OperationInput = z.infer<typeof operationSchema>;
 
-export const getSnapshot = defineRpc({ name: "accounts.snapshot", input: z.object({}), output: snapshotSchema });
+/**
+ * R228/S-B6: every management contract carries an explicit permission declaration instead of
+ * relying on the SDK's implicit default. All four require `daemon.manage` exactly as before —
+ * this is an explicit, narrower-or-equal declaration and never widens the permission boundary.
+ */
+const MANAGEMENT_PERMISSIONS = ["daemon.manage"] as const;
+
+export const getSnapshot = defineRpc({
+  name: "accounts.snapshot",
+  input: z.object({}),
+  output: snapshotSchema,
+  permissions: MANAGEMENT_PERMISSIONS,
+});
 export const resumeQuotaTurns = defineRpc({
   name: "accounts.resume-quota",
   input: z.object({
@@ -190,11 +202,13 @@ export const resumeQuotaTurns = defineRpc({
     })).max(16).optional(),
   }),
   output: z.object({ sessions: z.array(z.object({ id: z.uuid(), state: z.enum(["pending", "reserved", "sent", "unconfirmed"]) })) }),
+  permissions: MANAGEMENT_PERMISSIONS,
 });
 export const control = defineRpc({
   name: "accounts.control",
   input: operationSchema,
   output: z.object({ snapshot: snapshotSchema, authorizationUrl: z.string().optional(), authorizationClaim: z.string().optional() }),
+  permissions: MANAGEMENT_PERMISSIONS,
 });
 export const statusUpdates = defineSubscription({
   name: "accounts.status",
@@ -205,4 +219,5 @@ export const statusUpdates = defineSubscription({
     reconnectSeq: z.number().int().nonnegative().optional(),
   }),
   event: snapshotSchema,
+  permissions: MANAGEMENT_PERMISSIONS,
 });

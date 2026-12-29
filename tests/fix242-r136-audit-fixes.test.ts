@@ -418,7 +418,7 @@ test("R136 AG-2 / REV-05: OVERVIEW full text is free of stale 0.8.3 / 487 / 353 
   assert.ok(overview.includes("派单 228-A 阶段二") && overview.includes("派单 207-C") && overview.includes("派单 218-A"), "the historical delivery notes are retained rather than silently dropped");
 });
 
-test("R136 AG-2: OVERVIEW present-tense narrative reports v0.8.6, R98 560 shared vectors and host floor >=0.22.4 while unpublished notes live only in CHANGELOG Unreleased", async () => {
+test("R136 AG-2: OVERVIEW present-tense narrative reports v0.8.6, R98 560 shared vectors and host floor >=0.23.0 while unpublished notes live only in CHANGELOG Unreleased", async () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
   const overview = await readFile(join(repoRoot, "OVERVIEW.md"), "utf8");
   const changelog = await readFile(join(repoRoot, "CHANGELOG.md"), "utf8");
@@ -429,10 +429,10 @@ test("R136 AG-2: OVERVIEW present-tense narrative reports v0.8.6, R98 560 shared
   // description tracks it. v0.8.7 shipped after R136, so pinning the literal 0.8.6 here drifted;
   // keep the released-version contract without hard-coding a superseded release number.
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/, "package version is a stable released version");
-  assert.equal(manifest.requirements.paseo, ">=0.22.4");
+  assert.equal(manifest.requirements.paseo, ">=0.23.0");
   assert.ok(manifest.description.startsWith(`v${pkg.version} `), "manifest description tracks the released package version");
   assert.ok(overview.includes("当前发布 `v0.8.6`"), "OVERVIEW opens with the present released version");
-  assert.ok(overview.includes("`requirements.paseo` 现时态底线为 `>=0.22.4`"), "OVERVIEW current host floor is >=0.22.4");
+  assert.ok(overview.includes("`requirements.paseo` 现时态底线为 `>=0.23.0`"), "OVERVIEW current host floor is >=0.23.0");
 
   // R98 shared redaction narrative: 560 vectors, authoritative master hash, no historical 475/224-M drift.
   assert.ok(overview.includes("R98 终审权威母版 `28e5cc78…` 与 560 条共享向量"), "OVERVIEW states R98 master with 560 shared vectors");

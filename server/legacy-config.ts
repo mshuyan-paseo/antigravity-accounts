@@ -104,8 +104,10 @@ export async function cleanupLegacyOverrides(
 
   let providers: Record<string, { command?: unknown }> | undefined;
   try {
-    // R220/S-B1: config reads/writes use the same long-lived owner (server.paseo on 0.23.0+,
-    // persistent loopback client on 0.22.x); no caller-scoped handler API is threaded through.
+    // R220/S-B1 + R228: config reads/writes use the same long-lived owner (`server.paseo`).
+    // The 0.22.4 own-loopback fallback is removed: a missing service handle fails closed here,
+    // no caller-scoped handler API is threaded through, and cleanup degrades to the persisted-file
+    // detection path without ever patching through another connection.
     const { config } = await withRpcTimeout(client.getDaemonConfig(), RPC_DETECT_TIMEOUT_MS);
     providers = config.providers as Record<string, { command?: unknown }> | undefined;
   } catch {

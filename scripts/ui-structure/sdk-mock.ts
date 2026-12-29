@@ -8,6 +8,9 @@
  * The alignment guard (alignment-guard.mjs) verifies this surface against the installed SDK.
  * 0.21.3 upgrade (W3): export surface re-verified against the installed SDK — unchanged
  * (still exactly the 9 runtime value exports); behavior provenance above carries over.
+ * R228 (SDK 0.23.0): the root entry additionally re-exports `DirectoryFieldValueSchema` from
+ * @getpaseo/protocol/provider-config; the definition below is copied verbatim from
+ * node_modules/@getpaseo/protocol/dist/provider-config.js:46-49 (the only allowed scripts/** edit).
  */
 import { z } from "zod";
 
@@ -25,6 +28,12 @@ export function defineSubscription(definition: any) {
   if (!RPC_NAME.test(name)) throw new Error(`Invalid plugin subscription: ${definition.name}`);
   return { ...definition, name };
 }
+
+// --- @getpaseo/protocol/provider-config (re-exported by @getpaseo/plugin 0.23.0) ---
+export const DirectoryFieldValueSchema = z.discriminatedUnion("mode", [
+    z.object({ mode: z.literal("managed") }),
+    z.object({ mode: z.literal("custom"), path: z.string().trim().min(1) }),
+]);
 
 // --- dist/settings.js ---
 export function defineSettings(definition: any) {

@@ -24,7 +24,7 @@ import { hostHealthLogLine } from "./server/host-health.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
 import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
-import { asCommandArray, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, isTimelineTruncated, PaseoLocalClient, type PaseoApi } from "./server/paseo-client.ts";
+import { asCommandArray, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, isTimelineTruncated, PaseoLocalClient, requireServicePaseo } from "./server/paseo-client.ts";
 import { createQuotaReadLogger } from "./server/quota-read-log.ts";
 import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, type ElectionSampleSummary, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
@@ -531,11 +531,12 @@ export default function contribute(server: PluginServerContext) {
     }, 180);
   };
 
-  // R220/S-B1: the one long-lived host owner for background jobs. 0.23.0+ exposes the plugin
-  // service handle as `server.paseo`; 0.22.x has no such property, so PaseoLocalClient uses its
-  // own persistent loopback connection. A caller-scoped `context.paseo` is never stored or
-  // handed to any background job / module field (it dies when that RPC handler returns).
-  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
+  // R220/S-B1 + R228: the one long-lived host owner for background jobs is the real 0.23.0
+  // `server.paseo` service handle. R228 removed the 0.22.4 fallback: a missing or incomplete
+  // handle throws here, before any handler, hook, timer or background job is registered. A
+  // caller-scoped `context.paseo` is never stored or handed to any background job / module field
+  // (it dies when that RPC handler returns).
+  const servicePaseo = requireServicePaseo(server);
   const paseoClient = new PaseoLocalClient({ serviceApi: servicePaseo });
   const dataDir = paseoClient.dataDir;
   const wincred = new WinCredService({ dataDir });

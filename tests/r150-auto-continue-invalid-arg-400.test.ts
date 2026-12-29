@@ -352,7 +352,9 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   assert.ok(overview.includes("INVALID_ARGUMENT (code 400)"), "OVERVIEW present-tense auto-continue narrative covers INVALID_ARGUMENT (code 400)");
   assert.ok(overview.includes("可重试生成/请求错误"), "OVERVIEW describes the unified retryable generation/request error detection");
   // Root CHANGELOG.md is the tracked single history source (release.mjs and check-docs.mjs both read it).
-  // release.mjs promotes only a bare `### Unreleased` line; G1-MASTER-02 forbids that heading in OVERVIEW.md.
+  // release.mjs promotes a bare `## Unreleased` or `### Unreleased` line preserving its level
+  // (R228 requires the development top heading to be strictly `## Unreleased`); G1-MASTER-02
+  // forbids any heading-based Unreleased section in OVERVIEW.md.
   const changelogLines = changelog.split(/\r?\n/);
   const documentTitleIndex = changelogLines.findIndex((line) => line === "# 更新日志");
   assert.equal(documentTitleIndex, 0, "CHANGELOG must start with the exact '# 更新日志' document title");
@@ -361,13 +363,15 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   const topHeadingIndex = changelogLines.findIndex((line, index) => index > documentTitleIndex && line.trim() !== "");
   assert.ok(topHeadingIndex > documentTitleIndex, "CHANGELOG must carry a top version heading after its document title");
   const topHeading = changelogLines[topHeadingIndex]!;
-  const releasedHeading = /^### v(\d+\.\d+\.\d+)（(\d{4})-(\d{2})-(\d{2})）$/;
-  // release.mjs promotes a bare `### Unreleased` to `### v<package.json.version>（YYYY-MM-DD）` on the
-  // target tree. Development accepts only the exact bare heading; a promoted/released heading must name
-  // the current package version exactly and carry a real calendar date (not merely a matching shape).
-  if (topHeading !== "### Unreleased") {
+  const unreleasedHeadings = new Set(["## Unreleased", "### Unreleased"]);
+  const releasedHeading = /^#{2,3} v(\d+\.\d+\.\d+)（(\d{4})-(\d{2})-(\d{2})）$/;
+  // release.mjs promotes a bare Unreleased heading preserving its level to
+  // `<level> v<package.json.version>（YYYY-MM-DD）` on the target tree. Development accepts only an
+  // exact bare heading; a promoted/released heading must name the current package version exactly
+  // and carry a real calendar date (not merely a matching shape).
+  if (!unreleasedHeadings.has(topHeading)) {
     const released = releasedHeading.exec(topHeading);
-    assert.ok(released, "released history must open with strict ### vX.Y.Z（YYYY-MM-DD） and no annotation or trailing text");
+    assert.ok(released, "released history must open with strict ##/### vX.Y.Z（YYYY-MM-DD） and no annotation or trailing text");
     const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8")) as { version: string };
     assert.equal(released[1], pkg.version, "promoted release heading version must equal package.json.version exactly");
     const year = Number(released[2]);
@@ -381,10 +385,10 @@ test("R150 docs/copy contract: account screen copy names INVALID_ARGUMENT (code 
   }
   const versionBlocks = changelogLines
     .map((line, index) => ({ line, index }))
-    .filter(({ line }) => line === "### Unreleased" || releasedHeading.test(line));
+    .filter(({ line }) => unreleasedHeadings.has(line) || releasedHeading.test(line));
   assert.ok(versionBlocks.length > 0, "CHANGELOG carries version history sections");
   assert.equal(versionBlocks[0]!.index, topHeadingIndex, "the top heading must be the first strict version block");
-  const unreleasedHead = versionBlocks.find(({ line }) => line === "### Unreleased");
+  const unreleasedHead = versionBlocks.find(({ line }) => unreleasedHeadings.has(line));
   const releasedHeads = versionBlocks.filter(({ line }) => releasedHeading.test(line));
   assert.ok(releasedHeads.length > 0, "CHANGELOG carries released version sections");
   if (unreleasedHead) assert.ok(unreleasedHead.index < releasedHeads[0]!.index, "Unreleased sits before released version sections");

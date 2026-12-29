@@ -1,10 +1,10 @@
 /**
- * R220（Wave 2A）D-B1/S-B1 先红后绿回归：
+ * R220（Wave 2A）D-B1/S-B1 回归，R228 收敛为纯 0.23.0：
  * 忠实模拟 0.23.0 宿主的调用者作用域 `context.paseo`——RPC handler 返回后立即销毁，
  * 之后任何使用都会抛出宿主原文错误。手动切号（control.switch）与手动重试恢复
- * （control.retry）的后台 job 必须改用长期所有者：0.23.0 用 `server.paseo`，
- * 0.22.4（无 `server.paseo`）走 `paseoClient` 自有长连接，绝不把 `context.paseo`
- * 透传给后台任务或模块字段。
+ * （control.retry）的后台 job 必须改用长期所有者 `server.paseo`，绝不把 `context.paseo`
+ * 透传给后台任务或模块字段。R228 起 0.22.4 无 `server.paseo` 的回退路径已删除：
+ * 缺失、null 或空壳 `server.paseo` 在 `contribute(server)` 入口即 fail-closed。
  */
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -27,7 +27,7 @@ const ACCOUNTS = [
   { id: "acct-b", email: "acct-b@example.test", name: null, disabled: false, quota: null },
 ];
 
-type Mode = "0.23.0" | "0.22.4";
+type Mode = "0.23.0" | "missing-paseo";
 type Scenario = "switch" | "retry";
 
 interface Host {
@@ -413,9 +413,6 @@ async function runScenario(
       if (mode === "0.23.0") {
         if (scenario === "switch") assert.ok(host.calls.serviceList > 0, "0.23.0 切号必须使用长命 server.paseo 列会话");
         assert.ok(host.calls.serviceReload > 0, "0.23.0 切号/恢复必须使用长命 server.paseo 重载会话");
-      } else if (scenario === "switch") {
-        assert.ok(host.calls.clientFetchAgents > 0, "0.22.4 无 server.paseo 时时列会话走 paseoClient 自有长连接");
-        assert.ok(host.calls.clientRefreshAgent > 0, "0.22.4 无 server.paseo 时重载会话走 paseoClient 自有长连接");
       }
     }
   } finally {
@@ -436,12 +433,59 @@ test("R220 D-B1/S-B1: 0.23.0 scoped context.paseo is destroyed after RPC return 
   await runScenario("0.23.0", "retry");
 });
 
-test("R220 D-B1/S-B1: 0.22.4 host has no server.paseo — manual switch background job uses paseoClient long-lived connection", { timeout: 25_000 }, async () => {
-  await runScenario("0.22.4", "switch");
+async function expectContributeFailClosed(variant: "missing" | "null" | "empty"): Promise<void> {
+  const host = await createHost("missing-paseo", "switch");
+  const prevHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = host.home;
+  ACTIVE = host;
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    installStubs();
+    const handlers = new Map<string, (input: any, context: any) => any>();
+    const hooks = new Map<string, (...args: any[]) => any>();
+    const server: any = {
+      host: { id: "host-r228", label: "host-r228" },
+      dataDir: host.dataDir,
+      notifications: { send: async () => ({ status: "suppressed", reason: "test" }) },
+      registerSettings: () => ({ read: async () => ({ status: "ready", revision: "1", values: {} }), subscribe: () => () => {} }),
+      handle: (contract: any, handler: any) => { handlers.set(contract.name, handler); },
+      addHook: (name: string, handler: any) => { hooks.set(name, handler); },
+      registerUsageSource: () => {},
+      registerProvider: () => {},
+      registerTunnelProvider: () => () => {},
+      authentication: {},
+    };
+    if (variant === "null") server.paseo = null;
+    if (variant === "empty") server.paseo = {};
+
+    let thrown: unknown;
+    try {
+      cleanup = contribute(server) as unknown as () => Promise<void>;
+    } catch (error) {
+      thrown = error;
+    }
+    assert.ok(thrown instanceof Error, `contribute(server) must fail closed when server.paseo is ${variant}`);
+    assert.match((thrown as Error).message, /server\.paseo/);
+    assert.equal(handlers.size, 0, "no RPC/subscription handler may be registered before the service-handle check");
+    assert.equal(hooks.size, 0, "no lifecycle hook may be registered before the service-handle check");
+    assert.equal(host.calls.clientFetchAgents + host.calls.clientRefreshAgent, 0, "no own-loopback fallback may be attempted");
+  } finally {
+    try { await cleanup?.(); } catch { /* teardown best-effort */ }
+    ACTIVE = null;
+    uninstallStubs();
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    await rm(host.home, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+test("R228 fail-closed: contribute(server) without server.paseo throws before registering handlers or dialing own loopback", { timeout: 25_000 }, async () => {
+  await expectContributeFailClosed("missing");
 });
 
-test("R220 D-B1/S-B1: 0.22.4 host has no server.paseo — manual retry recovery background job uses paseoClient long-lived connection", { timeout: 25_000 }, async () => {
-  await runScenario("0.22.4", "retry");
+test("R228 fail-closed: contribute(server) rejects null or empty server.paseo handles", { timeout: 25_000 }, async () => {
+  await expectContributeFailClosed("null");
+  await expectContributeFailClosed("empty");
 });
 
 test("R220 D-B2/S-B2 ⑫: 0.23.0 quota-stop hook 在 >250 行且 >600 KiB 回合上经长命服务句柄续页读取并准确登记最大 seqEnd", { timeout: 25_000 }, async () => {

@@ -91,20 +91,16 @@ test("R220 D-B2/S-B2 ②: >600 KiB 回合按 512 KiB 页字节预算跨页补齐
   assert.ok(Buffer.byteLength(JSON.stringify(result.entries), "utf8") > 600 * 1024);
 });
 
-test("R220 D-B2/S-B2 ③: 0.22.4 无 timeline.pages/fetchAgentTimelinePages 时平滑回退原 fetchAgentTimeline，完整窗口语义不变", async () => {
+test("R228 timeline fail-closed: no timeline.pages/fetchAgentTimelinePages rejects instead of falling back to single-page fetchAgentTimeline", async () => {
   const host = new BoundedTimelineHost().setHistory("s1", hugeSingleTurnHistory());
   const client = makeTimelineClient(host, "0.22.4");
-  const result = await client.fetchTailTimeline("s1") as any;
-
-  assert.equal(host.legacyCalls.length, 1, "旧宿主只调用一次原 fetchAgentTimeline");
+  await assert.rejects(
+    () => client.fetchTailTimeline("s1"),
+    /fetchAgentTimelinePages|分页|server\.paseo/,
+    "R228 移除 0.22.4 单页回退：没有任何 pages() 分页能力时必须 fail-closed",
+  );
+  assert.equal(host.legacyCalls.length, 0, "绝不调用旧单次 fetchAgentTimeline 回退入口");
   assert.equal(host.servicePagesCalls.length, 0);
-  assert.equal(host.legacyCalls[0].direction, "tail");
-  assert.equal(host.legacyCalls[0].limit, 24, "兼容旧默认 limit=24");
-  assert.equal(host.legacyCalls[0].wholeTurns, true);
-  assert.equal(result.complete, true);
-  assert.equal(result.truncated, false);
-  assert.equal(result.entries.length, 301);
-  assert.equal(result.entries[0].seqEnd, 1);
 });
 
 test("R220 D-B2/S-B2 ④: maxEntries / maxBytes / timeoutMs / signal 显式保护上限触发时返回 truncated，绝不超过预算", async () => {

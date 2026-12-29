@@ -217,17 +217,17 @@ test("a rejected patch keeps the override effective and reports not-clean", asyn
   }
 });
 
-test("without an API the loopback client is used; an unreachable daemon fails closed", { timeout: 20_000 }, async () => {
+test("R228 fail-closed: without server.paseo config RPCs are unavailable; cleanup backs up and fails closed", { timeout: 20_000 }, async () => {
   const { home, restore } = await fakeHome("legacy-norpc-");
   try {
-    // Simulate an unreachable daemon without opening real sockets (the real client reconnects
-    // internally, which would keep the test process alive).
+    // R228 removes the 0.22.4 own-loopback fallback: without `server.paseo` the config RPCs
+    // reject before dialing. The unreachable override proves cleanup never tries to connect.
     class UnreachableClient extends PaseoLocalClient {
       async connect(): Promise<never> { throw new Error("daemon unreachable"); }
     }
     const unreachable = new UnreachableClient();
     await writeConfig(home, { antigravity: { command: hostBridgeCommand(unreachable.dataDir, join(unreachable.dataDir, "runtime", "agy-bridge.mjs")) } });
-    // Detection falls back to the persisted file; the patch cannot connect and must fail closed.
+    // Detection falls back to the persisted file; the patch RPC is unavailable and must fail closed.
     const result = await cleanupLegacyOverrides(unreachable, {});
     assert.equal(result.clean, false);
     assert.ok(result.error);
