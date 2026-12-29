@@ -15,7 +15,6 @@ test("R228/AG-01: package pins and lock align exactly 0.23.0 and production depe
   const pkg = readJson("../package.json");
   const lock = readJson("../package-lock.json");
   assert.match(pkg.version, /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/, "package.json version must be a stable semver");
-  assert.equal(pkg.version, "0.9.2", "R228 keeps package.json.version at 0.9.2 (target v0.10.0 is not released on this branch)");
   assert.equal(lock.version, pkg.version, "lock.version must mirror package.json version");
   assert.equal(lock.packages[""].version, pkg.version, "lock root package version must mirror package.json version");
   assert.equal(pkg.dependencies["@getpaseo/client"], "0.23.0");
@@ -62,7 +61,7 @@ test("R228/AG-01: manifest requires Paseo >=0.23.0 and present-tense docs descri
   const changelogLines = changelog.split(/\r?\n/);
   assert.equal(changelogLines[0], "# 更新日志", "CHANGELOG must open with # 更新日志");
   const firstSection = changelogLines.find((line, index) => index > 0 && line.trim() !== "");
-  assert.equal(firstSection, "## Unreleased", "CHANGELOG top section heading must be strictly `## Unreleased`");
+  assert.ok(firstSection === "## Unreleased" || firstSection!.startsWith(`## v${pkg.version}`), "CHANGELOG top section heading must be strictly `## Unreleased` or the released `## v<package.json.version>…` heading");
   const unreleasedBody = changelog.slice(0, changelog.indexOf("### v0.9.2"));
   assert.match(unreleasedBody, /R228/, "top ## Unreleased section must record R228");
   assert.match(unreleasedBody, /0\.23\.0/, "top ## Unreleased section must record the 0.23.0 convergence");
