@@ -38,7 +38,6 @@ test("recognizes only the built-in antigravity provider and lists its sessions",
   assert.equal(isAntigravityProvider("antigravity-other"), false);
   assert.equal(isAntigravityProvider("codex"), false);
 
-  const client = new PaseoLocalClient();
   const fakeApi = {
     agents: {
       async list() {
@@ -54,15 +53,15 @@ test("recognizes only the built-in antigravity provider and lists its sessions",
       },
     },
   } as unknown as HostApi;
+  const client = new PaseoLocalClient({ serviceApi: fakeApi });
 
-  const sessions = await client.listAntigravitySessions(fakeApi);
+  const sessions = await client.listAntigravitySessions();
   assert.deepEqual(sessions, [
     { id: "a1", title: "legacy", status: "idle", archived: false, modelId: "model-1", waitingOn: null, backgroundWorkCount: null, attentionReason: null },
   ]);
 });
 
 test("v0.7.1: session summaries pass the host's idle-guard fields through (waitingOn, backgroundWork.count, attentionReason)", async () => {
-  const client = new PaseoLocalClient();
   const fakeApi = {
     agents: {
       async list() {
@@ -82,8 +81,9 @@ test("v0.7.1: session summaries pass the host's idle-guard fields through (waiti
       },
     },
   } as unknown as HostApi;
+  const client = new PaseoLocalClient({ serviceApi: fakeApi });
 
-  const sessions = await client.listAntigravitySessions(fakeApi);
+  const sessions = await client.listAntigravitySessions();
   assert.deepEqual(sessions.map((s) => [s.id, s.waitingOn, s.backgroundWorkCount, s.attentionReason]), [
     ["w", 2, 2, "permission"],
     ["b", null, 1, null],
@@ -372,9 +372,6 @@ test("every managed reload re-stages the bridge before the host starts it", asyn
   const fakeHome = await mkdtemp(join(tmpdir(), "paseo-reload-bridge-"));
   process.env.PASEO_HOME = fakeHome;
   try {
-    const client = new PaseoLocalClient();
-    const bridge = await ensureStableBridgeFile(client.dataDir);
-    await writeFile(bridge, "obsolete");
     let reloads = 0;
     const api = {
       agents: { ref: () => ({
@@ -385,9 +382,12 @@ test("every managed reload re-stages the bridge before the host starts it", asyn
         },
       }) },
     } as unknown as HostApi;
-    await client.reloadAgent("managed-stale", api);
+    const client = new PaseoLocalClient({ serviceApi: api });
+    const bridge = await ensureStableBridgeFile(client.dataDir);
+    await writeFile(bridge, "obsolete");
+    await client.reloadAgent("managed-stale");
     await rm(bridge);
-    await client.reloadAgent("managed-missing", api);
+    await client.reloadAgent("managed-missing");
     assert.equal(reloads, 2);
   } finally {
     if (prevHome === undefined) delete process.env.PASEO_HOME;
@@ -401,7 +401,6 @@ test("reloadAgent passes daemon RPC errors through untouched and rejects unconfi
   const fakeHome = await mkdtemp(join(tmpdir(), "paseo-reload-errors-"));
   process.env.PASEO_HOME = fakeHome;
   try {
-    const client = new PaseoLocalClient();
     // DaemonRpcError is not exported by @getpaseo/client; reproduce its observable shape.
     const rpcError = Object.assign(new Error("Request failed requestType=agent.reload"), {
       name: "DaemonRpcError",
@@ -420,15 +419,16 @@ test("reloadAgent passes daemon RPC errors through untouched and rejects unconfi
         },
       }) },
     } as unknown as HostApi;
+    const client = new PaseoLocalClient({ serviceApi: api });
 
     // The exact same error instance must surface to callers (no wrapping/swallowing).
-    await assert.rejects(() => client.reloadAgent("s1", api), (err) => err === rpcError);
+    await assert.rejects(() => client.reloadAgent("s1"), (err) => err === rpcError);
     behavior = "plain";
-    await assert.rejects(() => client.reloadAgent("s1", api), (err) => err === plainError);
+    await assert.rejects(() => client.reloadAgent("s1"), (err) => err === plainError);
     behavior = "null";
-    await assert.rejects(() => client.reloadAgent("s1", api), /Paseo 未确认会话重载。/);
+    await assert.rejects(() => client.reloadAgent("s1"), /Paseo 未确认会话重载。/);
     behavior = "false";
-    await assert.rejects(() => client.reloadAgent("s1", api), /Paseo 未确认会话重载。/);
+    await assert.rejects(() => client.reloadAgent("s1"), /Paseo 未确认会话重载。/);
   } finally {
     if (prevHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = prevHome;

@@ -24,7 +24,7 @@ import { hostHealthLogLine } from "./server/host-health.ts";
 import { BackendError, ManagedBackend } from "./server/managed-backend.ts";
 import { AccountNotifier } from "./server/notifications.ts";
 import { createOpenBeforeHook, LAUNCH_READY_TIMEOUT_MS } from "./server/open-hook.ts";
-import { asCommandArray, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, PaseoLocalClient, type HostApi } from "./server/paseo-client.ts";
+import { asCommandArray, isAntigravityProvider, isSessionBusy, isStandardAgyLaunchCommand, isTimelineTruncated, PaseoLocalClient, type PaseoApi } from "./server/paseo-client.ts";
 import { createQuotaReadLogger } from "./server/quota-read-log.ts";
 import { ACTIVE_FRESH_MAX_AGE_MS, activeReadRetryDelayMs, isWindowUsable, QuotaStore, REFRESH_ACCOUNT_SYNC_TIMEOUT_MS, resolveGroupForModel, type ElectionSampleSummary, type NormalizedAccountQuota, type NormalizedGroup, type StandbySample } from "./server/quota-store.ts";
 import { RuntimeBroker } from "./server/runtime-broker.ts";
@@ -531,7 +531,12 @@ export default function contribute(server: PluginServerContext) {
     }, 180);
   };
 
-  const paseoClient = new PaseoLocalClient();
+  // R220/S-B1: the one long-lived host owner for background jobs. 0.23.0+ exposes the plugin
+  // service handle as `server.paseo`; 0.22.x has no such property, so PaseoLocalClient uses its
+  // own persistent loopback connection. A caller-scoped `context.paseo` is never stored or
+  // handed to any background job / module field (it dies when that RPC handler returns).
+  const servicePaseo = (server as { paseo?: PaseoApi }).paseo;
+  const paseoClient = new PaseoLocalClient({ serviceApi: servicePaseo });
   const dataDir = paseoClient.dataDir;
   const wincred = new WinCredService({ dataDir });
   // AG-01：tick 读取经节流门（退避缓存命中静默、实际失败首条+每第10条、恢复 1 条 info）。
@@ -965,11 +970,11 @@ export default function contribute(server: PluginServerContext) {
     bridges: () => broker.snapshot(),
     getRuntimeAuthEvidence: (agentId, notBefore) => broker.authEvidence(agentId, notBefore),
     closeBridges: (timeoutMs) => broker.closeAll(timeoutMs),
-    listSessions: (api) => paseoClient.listAntigravitySessions(api),
+    listSessions: () => paseoClient.listAntigravitySessions(),
     fetchAgent: (id) => paseoClient.fetchAgent(id),
-    fetchTailTimeline: (id) => paseoClient.fetchTailTimeline(id),
+    fetchTailTimeline: (id, options) => paseoClient.fetchTailTimeline(id, options),
     cancelAgent: (id) => paseoClient.cancelAgent(id),
-    reloadAgent: (id, api) => paseoClient.reloadAgent(id, api),
+    reloadAgent: (id) => paseoClient.reloadAgent(id),
     sendResumeMessage: (agentId, messageId, text) => paseoClient.sendResumeMessage(agentId, messageId, text),
     getAccountByEmail: (email) => {
       const acct = quotaStore.findAccountByEmail(email);
@@ -1303,7 +1308,7 @@ export default function contribute(server: PluginServerContext) {
    * clean any legacy config override through the official hot-applying patch, and enable the wrap
    * only for the standard agy ACP launch. Idempotent; retried by the tick until it succeeds.
    */
-  async function reconcileLaunchMode(api?: HostApi, force = false): Promise<void> {
+  async function reconcileLaunchMode(force = false): Promise<void> {
     try {
       const configPath = join(paseoClient.home, "config.json");
       if (!force && launchReconcileCache && wrapBridgePath) {
@@ -1332,7 +1337,7 @@ export default function contribute(server: PluginServerContext) {
         configReadable = false;
       }
       if (command && isLegacyBridgeCommand(command, dataDir)) {
-        const cleanup = await cleanupLegacyOverrides(paseoClient, { api });
+        const cleanup = await cleanupLegacyOverrides(paseoClient);
         if (cleanup.restored.length) {
           // 派单 144-A AG03：整条告警经共享日志漏斗（主目录整段 ~，凭据/邮箱隐藏），备份绝对路径不再裸打。
           console.warn(sanitizeLogText(
@@ -2411,6 +2416,9 @@ export default function contribute(server: PluginServerContext) {
             agent.status !== "idle" || agent.activeTurn || agent.lastUserMessageAt !== entry.expectedLastUserAt) {
           continue;
         }
+        // R220/S-B2: a protection-budget-truncated window cannot authoritatively establish the
+        // last turn boundary / seqEnd; leave this backfill entry unconfirmed instead of guessing.
+        if (isTimelineTruncated(tail)) continue;
         const turnId = tail.entries.filter((e) => e.turnId).at(-1)?.turnId ?? `snapshot:${entry.expectedLastUserAt}`;
         checkedTurnByAgent.set(entry.id, turnId);
         const seqEnd = tail.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0);
@@ -2453,13 +2461,14 @@ export default function contribute(server: PluginServerContext) {
   });
 
   handleSanitized(control, async (input, context) => {
+    void context; // R220: handler-scoped context.paseo is never used or stored; background work uses the long-lived service owner.
     await initialized;
     if (input.action === "refresh" || input.action === "recheck") {
       if (exclusive || authorization || engine.inFlight) throw new Error("请在当前操作完成后刷新额度。");
       const startedAt = performance.now();
       // v0.7.0: an explicit manual refresh is one of the sanctioned full re-reconcile points
       // (startup / config change / bridge anomaly / manual operation).
-      await reconcileLaunchMode(undefined, true).catch(() => undefined);
+      await reconcileLaunchMode(true).catch(() => undefined);
       await quotaStore.syncAccounts(REFRESH_ACCOUNT_SYNC_TIMEOUT_MS).catch(() => undefined);
       const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
       const task = input.action === "recheck"
@@ -2555,7 +2564,6 @@ export default function contribute(server: PluginServerContext) {
           targetEmail: target.email,
           auto: false,
           allowInterrupt: true,
-          api: context.paseo,
         });
         void engine.waitSettled().then((settled) => {
           if (settled?.phase === "ready") return clearAccountFailure(settled.accountId);
@@ -2564,19 +2572,19 @@ export default function contribute(server: PluginServerContext) {
         clearDecision(true);
         resetAutoSwitchBackoff();
         resetSoftSwitchCooldown();
-        await engine.retryRecovery(context.paseo);
+        await engine.retryRecovery();
       } else if (input.action === "skip-recovery") {
         clearDecision(true);
         resetAutoSwitchBackoff();
         resetSoftSwitchCooldown();
-        await engine.skipUnverifiedRecovery(input.operationId, context.paseo);
+        await engine.skipUnverifiedRecovery(input.operationId);
       } else if (input.action === "reload-session") {
         if (!input.agentId) throw new Error("缺少需要重新加载的会话编号。");
         const agentId = input.agentId;
         if (hostProblem) throw new Error(hostProblem);
         if (!launchManaged()) throw new Error("本机接管未就绪，暂不能重新加载会话。");
         if (authorization || engine.inFlight) throw new Error("请先完成当前操作。");
-        await paseoClient.reloadAgent(agentId, context.paseo);
+        await paseoClient.reloadAgent(agentId);
         // Briefly wait (<= 3s) for the fresh bridge to report ready + email, then clear the
         // skipped/isolated outcome so the red badge disappears immediately.
         const deadline = Date.now() + 3_000;
@@ -2588,7 +2596,7 @@ export default function contribute(server: PluginServerContext) {
         if (reloadedBridge?.ready && reloadedBridge.email && sameEmail(reloadedBridge.email, activeEmail)) {
           await engine.markSessionReloaded(agentId, reloadedBridge.email).catch(() => undefined);
         }
-        sessionsCache = await paseoClient.listAntigravitySessions(context.paseo).catch(() => sessionsCache);
+        sessionsCache = await paseoClient.listAntigravitySessions().catch(() => sessionsCache);
       } else if (input.action === "remove") {
         if (busy) throw new Error("请先完成当前操作。");
         const target = pickAccount();

@@ -1,7 +1,7 @@
 import { copyFile, mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { awaitWithAbort } from "./await-with-abort.ts";
-import { asCommandArray, isAgyExecutablePath, type HostApi, type PaseoLocalClient } from "./paseo-client.ts";
+import { asCommandArray, isAgyExecutablePath, type PaseoLocalClient } from "./paseo-client.ts";
 
 // The loopback client reconnects internally; bound every RPC so a temporarily unreachable daemon
 // can never hang plugin initialization (the open hook has its own 10 s readiness cap).
@@ -96,7 +96,7 @@ export interface LegacyCleanupResult {
  */
 export async function cleanupLegacyOverrides(
   client: PaseoLocalClient,
-  options: { api?: HostApi; now?: () => number; platform?: NodeJS.Platform } = {},
+  options: { now?: () => number; platform?: NodeJS.Platform } = {},
 ): Promise<LegacyCleanupResult> {
   const platform = options.platform ?? process.platform;
   const now = options.now ?? Date.now;
@@ -104,19 +104,10 @@ export async function cleanupLegacyOverrides(
 
   let providers: Record<string, { command?: unknown }> | undefined;
   try {
-    if (options.api) {
-      const { config } = await options.api.config.get();
-      providers = config.providers as Record<string, { command?: unknown }> | undefined;
-    } else {
-      const { config } = await withRpcTimeout(
-        (async () => {
-          const daemonClient = await client.connect();
-          return daemonClient.getDaemonConfig();
-        })(),
-        RPC_DETECT_TIMEOUT_MS,
-      );
-      providers = config.providers as Record<string, { command?: unknown }> | undefined;
-    }
+    // R220/S-B1: config reads/writes use the same long-lived owner (server.paseo on 0.23.0+,
+    // persistent loopback client on 0.22.x); no caller-scoped handler API is threaded through.
+    const { config } = await withRpcTimeout(client.getDaemonConfig(), RPC_DETECT_TIMEOUT_MS);
+    providers = config.providers as Record<string, { command?: unknown }> | undefined;
   } catch {
     // RPC unavailable: fall back to the persisted file (the daemon loads it at startup).
     try {
@@ -153,11 +144,7 @@ export async function cleanupLegacyOverrides(
   }
 
   try {
-    if (options.api) {
-      await client.patchConfigProviders(patch, options.api);
-    } else {
-      await withRpcTimeout(client.patchConfigProviders(patch), RPC_PATCH_TIMEOUT_MS);
-    }
+    await withRpcTimeout(client.patchConfigProviders(patch), RPC_PATCH_TIMEOUT_MS);
   } catch {
     return { clean: false, restored: [], backupPath, error: "官方配置接口未确认旧启动覆写还原。" };
   }

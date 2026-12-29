@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight, isSessionBusy, timelineHasMessageId, timelineTurnConsumed, type AgentDetail, type HostApi, type ManagedSessionSummary, type TimelineTail } from "./paseo-client.ts";
+import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight, isSessionBusy, isTimelineTruncated, timelineHasMessageId, timelineTurnConsumed, type AgentDetail, type ManagedSessionSummary, type TimelineTail, type TimelineTailOptions } from "./paseo-client.ts";
 import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota, type WindowReading } from "./quota-store.ts";
 import type { BridgeSnapshot, RuntimeAuthEvidence } from "./runtime-broker.ts";
 import { gateBlockedTurnId, nextQuotaStopSeq, writeQuotaStopSpool, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord, type QuotaStopSpoolEntry, type QuotaStopSpoolRecord } from "./blocked-prompts.ts";
@@ -207,11 +207,12 @@ export interface TransactionDeps {
    */
   getRuntimeAuthEvidence?: (agentId: string, notBefore: number) => RuntimeAuthEvidence | undefined;
   closeBridges: (timeoutMs?: number) => Promise<string[] | void>;
-  listSessions: (api?: HostApi) => Promise<ManagedSessionSummary[]>;
+  listSessions: () => Promise<ManagedSessionSummary[]>;
   fetchAgent: (agentId: string) => Promise<AgentDetail | null>;
-  fetchTailTimeline: (agentId: string) => Promise<TimelineTail>;
+  /** R220/S-B2: optional bounded-window request (target turn / evidence / budget). */
+  fetchTailTimeline: (agentId: string, options?: TimelineTailOptions) => Promise<TimelineTail>;
   cancelAgent: (agentId: string) => Promise<void>;
-  reloadAgent: (agentId: string, api?: HostApi) => Promise<void>;
+  reloadAgent: (agentId: string) => Promise<void>;
   sendResumeMessage: (agentId: string, messageId: string, text: string) => Promise<void>;
   getAccountByEmail: (email: string | null | undefined) => { id: string; email: string; needsAuth?: boolean } | undefined;
   fetchFreshQuota: (accountId: string) => Promise<NormalizedAccountQuota>;
@@ -264,7 +265,6 @@ export interface SwitchRequest {
   allowInterrupt?: boolean;
   softSwitch?: boolean;
   requiredGroups?: string[];
-  api?: HostApi;
 }
 
 /**
@@ -858,7 +858,7 @@ export class SwitchEngine {
       }, "entry", true, { trust: priorEmail === null ? "unknown" : "other" });
       if (this.#disposed || !this.#ownsReservation(token)) throw new Error("插件正在停止。");
       this.#degradedRecoveryTxId = null;
-      void this.#startJob(() => this.#runSwitch(tx, req.api), token);
+      void this.#startJob(() => this.#runSwitch(tx), token);
       handedOff = true;
     } finally {
       if (!handedOff) this.#releaseReservation(token);
@@ -890,7 +890,6 @@ export class SwitchEngine {
     failedDetail: string,
     reasonCode: string,
     current: string | null,
-    api?: HostApi,
     preserveIfAlreadyRecovery?: boolean,
     startKind: CommitKind = "progress",
   ): Promise<void> {
@@ -966,11 +965,11 @@ export class SwitchEngine {
           },
         }, "entry", true, { trust: "other" });
         if (!entry.ok) return;
-        await this.#runSwitch(entry.tx ?? reset, api);
+        await this.#runSwitch(entry.tx ?? reset);
         return;
       }
       await this.#commitExisting(tx, ["recovery", "reloading", "draining", "switching", "resuming"], applyReset, "progress", { trust: "other" });
-      await this.#runSwitch(reset, api);
+      await this.#runSwitch(reset);
       return;
     }
 
@@ -991,8 +990,8 @@ export class SwitchEngine {
     );
   }
 
-  async #recoverPostWriteReload(tx: SwitchTransaction, api?: HostApi, prepruned?: { uncertainIds: string[] }): Promise<void> {
-    const verifyRes = await this.#reloadAndVerify(tx, api, prepruned);
+  async #recoverPostWriteReload(tx: SwitchTransaction, prepruned?: { uncertainIds: string[] }): Promise<void> {
+    const verifyRes = await this.#reloadAndVerify(tx, prepruned);
     if (verifyRes.allVerified || this.#disposed) return;
 
     await this.#handleIncompleteReload(
@@ -1004,7 +1003,6 @@ export class SwitchEngine {
           detail,
           reasonCode,
           current,
-          api,
         );
         return "stop";
       },
@@ -1210,13 +1208,13 @@ export class SwitchEngine {
    * 第一类 3 s 入口提交（reloading）的 apply 基础；信任 "target" 只在该入口提交成功后发布。
    * 入口失败抛错：调用方（maybeAutoRecover）捕获后保持原 recovery 账本/旧投影并释放锁。
    */
-  async #commitRecoveryReloadEntry(tx: SwitchTransaction, api?: HostApi): Promise<{ tx: SwitchTransaction; uncertainIds: string[] }> {
+  async #commitRecoveryReloadEntry(tx: SwitchTransaction): Promise<{ tx: SwitchTransaction; uncertainIds: string[] }> {
     if (this.#isDegradedRecoveryTx(tx.id)) {
       await this.#waitForDegradedNaturalIdle(tx.id);
       if (this.#disposed) throw new Error("插件正在停止。");
     }
     const outcomes: SwitchTransaction["outcomes"] = structuredClone(tx.outcomes);
-    const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
+    const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes);
     const prunedBase: SwitchTransaction = { ...pruneRes.tx, outcomes };
     if (this.#disposed) throw new Error("插件正在停止。");
     const committed = await this.#commitOrThrow<SwitchTransaction>({
@@ -1239,7 +1237,7 @@ export class SwitchEngine {
     return { tx: committed.tx ?? prunedBase, uncertainIds: [...pruneRes.uncertainIds] };
   }
 
-  async retryRecovery(api?: HostApi): Promise<void> {
+  async retryRecovery(): Promise<void> {
     const token = this.#reserve("当前有切换操作正在进行。", "当前有切换操作正在进行。");
     let handedOff = false;
     try {
@@ -1257,9 +1255,9 @@ export class SwitchEngine {
       const targetExcluded = Boolean(tx.excludedAccountIds?.includes(tx.accountId));
       if (sameEmail(current, tx.targetEmail) && !targetExcluded) {
         // 凭据/当前登录已核验为目标账号：先裁剪归档会话，再由第一类入口提交 reloading 并原子发布 target 信任/白名单。
-        const preparedReload = await this.#commitRecoveryReloadEntry(tx, api);
+        const preparedReload = await this.#commitRecoveryReloadEntry(tx);
         if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
-        void this.#startJob(() => this.#recoverPostWriteReload(preparedReload.tx, api, { uncertainIds: preparedReload.uncertainIds }), token);
+        void this.#startJob(() => this.#recoverPostWriteReload(preparedReload.tx, { uncertainIds: preparedReload.uncertainIds }), token);
         handedOff = true;
         return;
       }
@@ -1284,7 +1282,7 @@ export class SwitchEngine {
         const resumingFallback = fallbackCommit.tx ?? tx;
         if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
         void this.#startJob(() =>
-          this.#escalateTargetFailureFromRecovery(resumingFallback, "原目标账号切号失败。", "recovery-fallback", current, api),
+          this.#escalateTargetFailureFromRecovery(resumingFallback, "原目标账号切号失败。", "recovery-fallback", current),
           token,
         );
         handedOff = true;
@@ -1313,7 +1311,7 @@ export class SwitchEngine {
         }, "entry", true, { trust: current === null ? "unknown" : "other" });
         const committedReset = resetCommit.tx ?? reset;
         if (this.#disposed || !this.#ownsReservation(token)) throw new Error("当前有切换操作正在进行。");
-        void this.#startJob(() => this.#runSwitch(committedReset, api), token);
+        void this.#startJob(() => this.#runSwitch(committedReset), token);
         handedOff = true;
         return;
       }
@@ -1328,7 +1326,7 @@ export class SwitchEngine {
    * but only while the machine is genuinely logged into the target account and no anomalous
    * session is still running inside an old-account bridge process.
    */
-  async skipUnverifiedRecovery(operationId?: string, api?: HostApi): Promise<void> {
+  async skipUnverifiedRecovery(operationId?: string): Promise<void> {
     const token = this.#reserve("当前有切换操作正在进行。", "当前有切换操作正在进行。");
     try {
       const tx = this.transaction;
@@ -1351,7 +1349,7 @@ export class SwitchEngine {
       }
 
       const outcomes: SwitchTransaction["outcomes"] = { ...tx.outcomes };
-      const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
+      const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes);
       const currentTx = pruneRes.tx;
       if (this.#disposed || !this.#ownsReservation(token) || this.transaction?.id !== tx.id || this.transaction.phase !== "recovery") {
         throw new Error("当前有切换操作正在进行。");
@@ -1465,7 +1463,7 @@ export class SwitchEngine {
           return;
         }
         if (this.#disposed || !this.#ownsReservation(token)) return;
-        const job = this.#startJob(() => this.#recoverPostWriteReload(preparedReload.tx, undefined, { uncertainIds: preparedReload.uncertainIds }), token);
+        const job = this.#startJob(() => this.#recoverPostWriteReload(preparedReload.tx, { uncertainIds: preparedReload.uncertainIds }), token);
         handedOff = true;
         await job;
         return;
@@ -1482,7 +1480,6 @@ export class SwitchEngine {
             "原目标账号切号失败。",
             "auto-recovery-fallback",
             current,
-            undefined,
             true,
             "entry",
           ),
@@ -1793,7 +1790,18 @@ export class SwitchEngine {
     let timelineSeqEnd = 0;
     let originalMessageId: string | undefined;
     let modelId: string | undefined;
-    const tail = await this.#deps.fetchTailTimeline(record.agentId).catch(() => null);
+    const tailOptions: TimelineTailOptions = record.text
+      ? {
+          // R220/S-B2: search back across bounded pages until the rejected message's own
+          // unconsumed user_message is found (it may sit pages before a tool-heavy tail).
+          evidence: (window) => window.entries.some((entry) =>
+            entry.item.type === "user_message" &&
+            entry.item.text === record.text &&
+            Boolean(entry.turnId) &&
+            !timelineTurnConsumed(window, entry.turnId!, entry.seqEnd)),
+        }
+      : { evidence: () => true };
+    const tail = await this.#deps.fetchTailTimeline(record.agentId, tailOptions).catch(() => null);
     if (tail?.agent && !tail.agent.archivedAt) {
       modelId = tail.agent.model ?? undefined;
       if (record.text) {
@@ -1824,6 +1832,14 @@ export class SwitchEngine {
       }));
       this.#deps.onChanged?.();
       return true;
+    }
+
+    // R220/S-B2 fail-closed: a protection-budget-truncated window could not authoritatively
+    // locate the rejected message boundary. Never fabricate timelineSeqEnd=0 / drop the
+    // original messageId dedup boundary; keep the durable spool record for a later round
+    // (ingestBlockedPrompts only acks when this returns true).
+    if (record.text && isTimelineTruncated(tail) && timelineSeqEnd === 0 && originalMessageId === undefined) {
+      return false;
     }
 
     // Two spool records describing the SAME rejected message (e.g. the host retried one send
@@ -1885,8 +1901,15 @@ export class SwitchEngine {
     const notices = this.#deps.state.current.pendingResumes.filter((r) => r.origin === "quota-notice" && !r.confirmed);
     if (!notices.length) return;
     for (const notice of notices) {
-      const tail = await this.#deps.fetchTailTimeline(notice.agentId).catch(() => null);
-      if (!tail?.agent || tail.agent.archivedAt) {
+      // Only the live agent snapshot is consumed here; the first bounded page already carries it.
+      const tail = await this.#deps.fetchTailTimeline(notice.agentId, { evidence: () => true }).catch(() => null);
+      if (!tail?.agent) {
+        // R220/S-B2 fail-closed: truncated window without a snapshot is unknown, not archived.
+        if (tail && isTimelineTruncated(tail)) continue;
+        await this.#removePending(notice.agentId, notice.turnId, true);
+        continue;
+      }
+      if (tail.agent.archivedAt) {
         await this.#removePending(notice.agentId, notice.turnId, true);
         continue;
       }
@@ -2019,26 +2042,39 @@ export class SwitchEngine {
     const staleCandidates = this.#deps.state.current.pendingResumes.filter((r) => r.dispatchState === "needs-user-check");
     if (!staleCandidates.length) return;
     for (const r of staleCandidates) {
-      const tail = await this.#deps.fetchTailTimeline(r.agentId).catch(() => null);
+      // r2: an externalized textRef is hydrated for authoritative text matching; a missing
+      // sidecar falls back to id-only evidence and never invents a match.
+      const comparable = r.origin === "gate-blocked" && r.text === undefined && r.textRef
+        ? await this.#hydrateResumeText(r)
+        : r;
+      const evidence = (window: TimelineTail): boolean => r.origin === "gate-blocked"
+        ? timelineHasMessageId(window, r.messageId) || gateBlockedAlreadyRedelivered(window, comparable ?? r)
+        : timelineHasMessageId(window, r.messageId) || hasNewActivityAfterTurn(window, r.turnId, r.lastUserMessageAt);
+      // R220/S-B2: gate-blocked evidence can only exist newer than the rejected boundary;
+      // regular resumes target their original turn. Both stop searching once covered.
+      const syntheticTurnId = r.turnId.startsWith("snapshot:");
+      const tailOptions: TimelineTailOptions = r.origin === "gate-blocked"
+        ? { throughSeqEnd: r.timelineSeqEnd, evidence }
+        : syntheticTurnId
+          ? {}
+          : { targetTurnId: r.turnId, evidence };
+      const tail = await this.#deps.fetchTailTimeline(r.agentId, tailOptions).catch(() => null);
       if (!tail) continue;
-      if (!tail.agent || tail.agent.archivedAt) {
+      if (!tail.agent) {
+        if (isTimelineTruncated(tail)) continue;
         await this.#removePending(r.agentId, r.turnId, true);
         continue;
       }
-      if (r.origin === "gate-blocked") {
-        // Synthetic gate turnIds never appear in the timeline; only authoritative redelivery
-        // evidence settles them (hasNewActivityAfterTurn would misfire on any active turn).
-        // r2: an externalized textRef is hydrated for authoritative text matching; a missing
-        // sidecar falls back to id-only evidence and never invents a match.
-        const comparable = r.text === undefined && r.textRef ? await this.#hydrateResumeText(r) : r;
-        if (timelineHasMessageId(tail, r.messageId) || gateBlockedAlreadyRedelivered(tail, comparable ?? r)) {
-          await this.#removePending(r.agentId, r.turnId, true);
-        }
+      if (tail.agent.archivedAt) {
+        await this.#removePending(r.agentId, r.turnId, true);
         continue;
       }
-      if (timelineHasMessageId(tail, r.messageId) || hasNewActivityAfterTurn(tail, r.turnId, r.lastUserMessageAt)) {
+      if (evidence(tail)) {
         await this.#removePending(r.agentId, r.turnId, true);
+        continue;
       }
+      // Absence of evidence is authoritative only for a complete window; a truncated window
+      // (R220 fail-closed) keeps the needs-user-check entry untouched.
     }
   }
 
@@ -2103,7 +2139,7 @@ export class SwitchEngine {
     await this.#settleCanceled(tx, detail, kind);
   }
 
-  async #runSwitch(initialTx: SwitchTransaction, api?: HostApi): Promise<void> {
+  async #runSwitch(initialTx: SwitchTransaction): Promise<void> {
     let currentTx = initialTx;
     const originPriorEmail = currentTx.originPriorEmail ?? currentTx.priorEmail;
     const originPriorAccountId = currentTx.originPriorAccountId ??
@@ -2285,7 +2321,7 @@ export class SwitchEngine {
         }
 
         const [sessions, bridges] = await Promise.all([
-          this.#deps.listSessions(api).catch(() => null),
+          this.#deps.listSessions().catch(() => null),
           Promise.resolve(this.#deps.bridges()),
         ]);
         if (!sessions) {
@@ -2416,7 +2452,7 @@ export class SwitchEngine {
       // Final instantaneous idle check right before shutting down bridges on a soft switch.
       if (isPreCommitSoftSwitch()) {
         const bridgesBusy = this.#deps.bridges().some((b) => b.busy);
-        const idleCheckSessions = bridgesBusy ? null : await this.#deps.listSessions(api).catch(() => null);
+        const idleCheckSessions = bridgesBusy ? null : await this.#deps.listSessions().catch(() => null);
         if (idleCheckSessions) latestSessions = idleCheckSessions;
         const sessionsBusy = !idleCheckSessions || idleCheckSessions.some(
           (s) => !s.archived && isSessionBusy(s),
@@ -2606,7 +2642,7 @@ export class SwitchEngine {
       }, "progress", true, { trust: "target" });
       currentTx = reloadCommit.tx ?? currentTx;
 
-      const verifyRes = await this.#reloadAndVerify(currentTx, api);
+      const verifyRes = await this.#reloadAndVerify(currentTx);
       if (verifyRes.allVerified) return;
       currentTx = verifyRes.tx;
       const incomplete = await this.#handleIncompleteReload(
@@ -2635,7 +2671,11 @@ export class SwitchEngine {
       const turnId = agent?.activeTurn?.turnId;
       const nativeIds = bridge?.sessionIds.length ? [...bridge.sessionIds] : (nativeMap[session.id] ?? []);
       if (!agent || !turnId || !nativeIds.length) return;
-      const tail = await this.#deps.fetchTailTimeline(session.id).catch(() => null);
+      // R220/S-B2: only the newest snapshot's max seqEnd is needed here. The tail page always
+      // carries the newest rows (even when paging would later truncate older pages), so one page
+      // is authoritative for the boundary and the interrupt/drain critical path is never delayed
+      // by walking a multi-megabyte running turn.
+      const tail = await this.#deps.fetchTailTimeline(session.id, { evidence: () => true }).catch(() => null);
       const seqEnd = tail?.entries.reduce((max, e) => Math.max(max, e.seqEnd), 0) ?? 0;
 
       await this.#deps.cancelAgent(session.id);
@@ -2715,11 +2755,23 @@ export class SwitchEngine {
     );
     if (!unconfirmed.length) return;
     for (const row of unconfirmed) {
-      const tail = await this.#deps.fetchTailTimeline(row.agentId).catch(() => null);
-      const completedNormally = tail?.entries.some((e) => e.turnId === row.turnId && e.item.type === "turn_completed");
+      const completedEvidence = (window: TimelineTail): boolean =>
+        window.entries.some((e) => e.turnId === row.turnId && e.item.type === "turn_completed");
+      // R220/S-B2: cover the whole target turn through the newest page so an early
+      // turn_completed is found even when a later huge turn fills the tail pages.
+      const tail = await this.#deps.fetchTailTimeline(row.agentId, {
+        targetTurnId: row.turnId,
+        evidence: completedEvidence,
+      }).catch(() => null);
+      const completedNormally = Boolean(tail && completedEvidence(tail));
       const stillRunningOriginal = Boolean(
         tail?.agent && (tail.agent.activeTurn?.turnId === row.turnId || tail.agent.status === "running"),
       );
+      // R220/S-B2 fail-closed: when a protection budget truncated the evidence window and we
+      // neither saw turn_completed nor a live original turn, keep the row unconfirmed instead
+      // of guessing completion or blindly resuming (avoids duplicate continuation). A null
+      // fetch failure keeps the historical conservative-confirm behavior.
+      if (isTimelineTruncated(tail) && !completedNormally && !stillRunningOriginal) continue;
       await this.#deps.state.update((draft) => {
         const idx = draft.pendingResumes.findIndex((r) => r.agentId === row.agentId && r.turnId === row.turnId);
         if (idx === -1) return;
@@ -2742,9 +2794,15 @@ export class SwitchEngine {
     const dropKeys = new Set<string>();
     for (const row of unconfirmed) {
       const key = resumeDedupKey(row.agentId, row.turnId);
-      const tail = await this.#deps.fetchTailTimeline(row.agentId).catch(() => null);
-      const completedNormally = Boolean(tail?.entries.some((e) => e.turnId === row.turnId && e.item.type === "turn_completed"));
+      const completedEvidence = (window: TimelineTail): boolean =>
+        window.entries.some((e) => e.turnId === row.turnId && e.item.type === "turn_completed");
+      const tail = await this.#deps.fetchTailTimeline(row.agentId, {
+        targetTurnId: row.turnId,
+        evidence: completedEvidence,
+      }).catch(() => null);
+      const completedNormally = Boolean(tail && completedEvidence(tail));
       if (completedNormally) dropKeys.add(key);
+      else if (isTimelineTruncated(tail)) continue; // R220/S-B2 fail-closed: hold unconfirmed, neither drop nor resume
       else confirmKeys.add(key);
     }
     return { confirmKeys: [...confirmKeys], dropKeys: [...dropKeys] };
@@ -2760,9 +2818,8 @@ export class SwitchEngine {
   async #pruneInactiveTxIds(
     tx: SwitchTransaction,
     outcomes: SwitchTransaction["outcomes"],
-    api?: HostApi,
   ): Promise<{ tx: SwitchTransaction; pruned: boolean; uncertainIds: string[] }> {
-    const sessions = await this.#deps.listSessions(api).catch(() => null);
+    const sessions = await this.#deps.listSessions().catch(() => null);
     if (sessions === null) return { tx, pruned: false, uncertainIds: [] };
     const uncertainIds: string[] = [];
     const sessionById = new Map(sessions.map((s) => [s.id, s]));
@@ -2803,7 +2860,6 @@ export class SwitchEngine {
 
   async #reloadAndVerify(
     tx: SwitchTransaction,
-    api?: HostApi,
     prepruned?: { uncertainIds: string[] },
   ): Promise<{ allVerified: boolean; outcomes: SwitchTransaction["outcomes"]; tx: SwitchTransaction; uncertainIds: string[]; verifyStartedAt: number }> {
     const verifyStartedAt = this.#now();
@@ -2821,7 +2877,7 @@ export class SwitchEngine {
       currentTx = tx;
       uncertainIds = new Set(prepruned.uncertainIds);
     } else {
-      const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes, api);
+      const pruneRes = await this.#pruneInactiveTxIds(tx, outcomes);
       currentTx = pruneRes.tx;
       uncertainIds = new Set(pruneRes.uncertainIds);
     }
@@ -2897,7 +2953,7 @@ export class SwitchEngine {
             return;
           }
           try {
-            await this.#deps.reloadAgent(id, api);
+            await this.#deps.reloadAgent(id);
             outcomes[id] = await this.#waitForBridge(id, currentTx.targetEmail, expectedNatives, 10_000);
           } catch (error) {
             const kind = classifyReloadError(error);
@@ -3072,21 +3128,40 @@ export class SwitchEngine {
       });
       resume = { ...resume, dispatchState: "pending" };
     } else if (resume.dispatchState === "dispatched") {
-      const tail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+      const gateOrigin = resume.origin === "gate-blocked";
+      const dispatchedEvidence = (window: TimelineTail): boolean => {
+        if (timelineHasMessageId(window, resume.messageId)) return true;
+        if (gateOrigin) return gateBlockedAlreadyRedelivered(window, resume);
+        return hasNewActivityAfterTurn(window, resume.turnId, resume.lastUserMessageAt);
+      };
+      // R220/S-B2: sent-message/redelivery evidence may sit pages before a tool-heavy tail.
+      // Gate resumes only need entries newer than the rejected boundary (throughSeqEnd);
+      // regular resumes cover their original target turn through the newest page.
+      const syntheticTurnId = resume.turnId.startsWith("snapshot:");
+      const dispatchedOptions: TimelineTailOptions = gateOrigin || syntheticTurnId
+        ? { throughSeqEnd: resume.timelineSeqEnd, evidence: dispatchedEvidence }
+        : { targetTurnId: resume.turnId, evidence: dispatchedEvidence };
+      const tail = await this.#deps.fetchTailTimeline(resume.agentId, dispatchedOptions).catch(() => null);
       if (tail && timelineHasMessageId(tail, resume.messageId)) {
         await this.#markSent(resume);
         return;
       }
-      if (resume.origin === "gate-blocked") {
-        // A gate-blocked message is settled by authoritative redelivery evidence only — a new
-        // unrelated turn does not invalidate it (synthetic turnId never appears in timeline).
-        if (tail && (!tail.agent || tail.agent.archivedAt || gateBlockedAlreadyRedelivered(tail, resume))) {
+      if (tail) {
+        const truncated = isTimelineTruncated(tail);
+        const archivedOrGone = Boolean(tail.agent?.archivedAt) || (!tail.agent && !truncated);
+        if (gateOrigin) {
+          // A gate-blocked message is settled by authoritative redelivery evidence only — a new
+          // unrelated turn does not invalidate it (synthetic turnId never appears in timeline).
+          if (archivedOrGone || gateBlockedAlreadyRedelivered(tail, resume)) {
+            await this.#removePending(resume.agentId, resume.turnId, true);
+            return;
+          }
+        } else if (archivedOrGone || hasNewActivityAfterTurn(tail, resume.turnId, resume.lastUserMessageAt)) {
           await this.#removePending(resume.agentId, resume.turnId, true);
           return;
         }
-      } else if (tail && (!tail.agent || tail.agent.archivedAt || hasNewActivityAfterTurn(tail, resume.turnId, resume.lastUserMessageAt))) {
-        await this.#removePending(resume.agentId, resume.turnId, true);
-        return;
+        // Absence in a truncated window is not authoritative: keep the dispatched row (below may
+        // still surface the bounded 60s needs-user-check hint) instead of falsely settling it.
       }
       if (resume.dispatchedAt && this.#now() - resume.dispatchedAt >= DISPATCH_CHECK_TIMEOUT_MS) {
         await this.#deps.state.update((draft) => {
@@ -3127,12 +3202,32 @@ export class SwitchEngine {
       if (!returned) return;
     }
 
-    const tail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+    const activityEvidence = (window: TimelineTail): boolean =>
+      hasNewActivityAfterTurn(window, resume.turnId, resume.lastUserMessageAt);
+    // Backfilled "snapshot:<timestamp>" rows have no real timeline turnId to page back to:
+    // keep the historical whole-turn tail window for them (agent activity fields still decide).
+    const resumeWindowOptions: TimelineTailOptions = resume.turnId.startsWith("snapshot:")
+      ? {}
+      : { targetTurnId: resume.turnId, evidence: activityEvidence };
+    const tail = await this.#deps.fetchTailTimeline(resume.agentId, resumeWindowOptions).catch(() => null);
     const agent = tail?.agent;
-    if (!agent || agent.archivedAt || hasNewActivityAfterTurn(tail, resume.turnId, resume.lastUserMessageAt)) {
+    if (!tail) {
       await this.#removePending(resume.agentId, resume.turnId, true);
       return;
     }
+    if (!agent) {
+      // R220/S-B2 fail-closed: a truncated window without a live snapshot is unknown, not gone.
+      if (isTimelineTruncated(tail)) return;
+      await this.#removePending(resume.agentId, resume.turnId, true);
+      return;
+    }
+    if (agent.archivedAt || hasNewActivityAfterTurn(tail, resume.turnId, resume.lastUserMessageAt)) {
+      await this.#removePending(resume.agentId, resume.turnId, true);
+      return;
+    }
+    // R220/S-B2 fail-closed: cannot rule out hidden newer activity in a truncated window;
+    // keep the pending resume for a later complete read instead of sending/dropping it.
+    if (isTimelineTruncated(tail)) return;
     if (agent.activeTurn || agent.pendingPermissions?.length || !["idle", "closed", "error"].includes(agent.status)) {
       return;
     }
@@ -3179,9 +3274,10 @@ export class SwitchEngine {
       if (item && item.dispatchState === "pending") item.dispatchState = "prepared";
     });
 
-    const latestTail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+    const latestTail = await this.#deps.fetchTailTimeline(resume.agentId, resumeWindowOptions).catch(() => null);
     if (!latestTail?.agent || latestTail.agent.status !== "idle" || latestTail.agent.activeTurn ||
-        hasNewActivityAfterTurn(latestTail, resume.turnId, resume.lastUserMessageAt)) {
+        hasNewActivityAfterTurn(latestTail, resume.turnId, resume.lastUserMessageAt) ||
+        isTimelineTruncated(latestTail)) {
       await this.#deps.state.update((draft) => {
         const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
         if (item && item.dispatchState === "prepared") item.dispatchState = "pending";
@@ -3247,19 +3343,40 @@ export class SwitchEngine {
   ): Promise<void> {
     // Undeliverable payloads (empty/oversized) are surfaced for manual handling, never auto-sent.
     if (resume.gateUndeliverable) return;
-    const tail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+    const redeliveryEvidence = (window: TimelineTail): boolean =>
+      timelineHasMessageId(window, resume.messageId) || gateBlockedAlreadyRedelivered(window, resume);
+    // R220/S-B2: prior-redelivery evidence can only exist newer than the rejected message
+    // boundary (timelineSeqEnd). Cover that whole range across bounded pages before deciding.
+    const windowOptions: TimelineTailOptions = {
+      throughSeqEnd: resume.timelineSeqEnd,
+      evidence: redeliveryEvidence,
+    };
+    const tail = await this.#deps.fetchTailTimeline(resume.agentId, windowOptions).catch(() => null);
     const agent = tail?.agent;
-    if (!agent || agent.archivedAt) {
+    if (!tail) {
       await this.#removePending(resume.agentId, resume.turnId, true);
       return;
     }
-    if (timelineHasMessageId(tail, resume.messageId) || gateBlockedAlreadyRedelivered(tail, resume)) {
+    if (!agent) {
+      // R220/S-B2 fail-closed: truncated window without a live snapshot is unknown, not gone.
+      if (isTimelineTruncated(tail)) return;
+      await this.#removePending(resume.agentId, resume.turnId, true);
+      return;
+    }
+    if (agent.archivedAt) {
+      await this.#removePending(resume.agentId, resume.turnId, true);
+      return;
+    }
+    if (redeliveryEvidence(tail)) {
       console.warn("[antigravity-accounts] gate-blocked superseded " + JSON.stringify({
         agentId: resume.agentId, turnId: resume.turnId,
       }));
       await this.#removePending(resume.agentId, resume.turnId, true);
       return;
     }
+    // R220/S-B2 fail-closed: when the evidence window is truncated and no redelivery proof was
+    // found, absence is not authoritative — keep pending and do not risk a duplicate send.
+    if (isTimelineTruncated(tail)) return;
     if (agent.activeTurn || agent.pendingPermissions?.length || !["idle", "closed", "error"].includes(agent.status)) {
       return;
     }
@@ -3302,9 +3419,9 @@ export class SwitchEngine {
       if (item && item.dispatchState === "pending") item.dispatchState = "prepared";
     });
 
-    const latestTail = await this.#deps.fetchTailTimeline(resume.agentId).catch(() => null);
+    const latestTail = await this.#deps.fetchTailTimeline(resume.agentId, windowOptions).catch(() => null);
     if (!latestTail?.agent || latestTail.agent.status !== "idle" || latestTail.agent.activeTurn ||
-        timelineHasMessageId(latestTail, resume.messageId) || gateBlockedAlreadyRedelivered(latestTail, resume)) {
+        redeliveryEvidence(latestTail) || isTimelineTruncated(latestTail)) {
       await this.#deps.state.update((draft) => {
         const item = draft.pendingResumes.find((r) => r.agentId === resume.agentId && r.turnId === resume.turnId);
         if (item && item.dispatchState === "prepared") item.dispatchState = "pending";

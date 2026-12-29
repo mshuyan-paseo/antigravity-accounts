@@ -26,6 +26,8 @@ export interface HarnessOptions {
   sleep?: (ms: number) => Promise<void>;
   /** 可选备用选举替身（默认无候选）；用于验证 targetExcluded 自动恢复入口边界。 */
   electFallbackTarget?: TransactionDeps["electFallbackTarget"];
+  /** R220：按测试需要覆盖个别依赖（例如接入真实 timeline 窗口读取器 / 注入 spool）。 */
+  depsOverrides?: Partial<TransactionDeps>;
 }
 
 export function makeHarness(options: HarnessOptions) {
@@ -134,8 +136,7 @@ export function makeHarness(options: HarnessOptions) {
       const a = agents.get(id); if (a) { a.status = "idle"; a.activeTurn = null; }
       const b = bridges.get(id); if (b) b.busy = false;
     },
-    reloadAgent: async (id, api) => {
-      void api;
+    reloadAgent: async (id) => {
       reloadCalls.push(id);
       reloadTimes.push(now);
       if (reloadFailIds.has(id)) throw new Error("reload failed");
@@ -158,6 +159,7 @@ export function makeHarness(options: HarnessOptions) {
     electFallbackTarget: options.electFallbackTarget ?? (async () => null),
     onChanged: () => { publisher.republish(); },
     onCredentialTrust: (credential) => { publisher.setStartupCredential(credential); },
+    ...(options.depsOverrides ?? {}),
   } as TransactionDeps;
   engine = new SwitchEngine(deps);
   return {

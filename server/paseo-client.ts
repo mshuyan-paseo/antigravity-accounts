@@ -32,6 +32,8 @@ export { normalizeLocalIpcEndpoint };
 export type { LocalIpcEndpoint };
 
 export type HostApi = PluginHandlerContext["paseo"];
+/** Semantic alias: the long-lived `server.paseo` service handle (0.23.0+) shares this PaseoApi surface. */
+export type PaseoApi = HostApi;
 export type DaemonHostClient = ReturnType<typeof createLeanHostClient>;
 
 export interface ManagedSessionSummary {
@@ -108,8 +110,11 @@ export interface AgentDetail {
 }
 
 export interface TimelineEntry {
+  /** 0.23.0 timeline entries carry seqStart alongside seqEnd; legacy fixtures may omit it. */
+  seqStart?: number;
   turnId?: string | null;
   seqEnd: number;
+  timestamp?: string;
   item: {
     type: string;
     clientMessageId?: string;
@@ -124,6 +129,87 @@ export interface TimelineEntry {
 export interface TimelineTail {
   agent?: AgentDetail | null;
   entries: readonly TimelineEntry[];
+  /**
+   * R220: whether the requested whole-turn/evidence window was read completely
+   * (history start / target turn start / requested evidence reached). Real readers always set
+   * this explicit flag; legacy test doubles without it are treated as complete.
+   */
+  complete?: boolean;
+  /** R220: true when a safety budget stopped paging before the requested window was complete. */
+  truncated?: boolean;
+  /** R220: why the bounded reader stopped (diagnostics only; never contains message content). */
+  stopReason?: TimelineStopReason;
+  /** R220: number of bounded timeline pages fetched (1 for the legacy single-call fallback). */
+  pages?: number;
+}
+
+export type TimelineStopReason =
+  | "history-start"
+  | "turn-covered"
+  | "seq-covered"
+  | "evidence"
+  | "legacy"
+  | "max-entries"
+  | "max-bytes"
+  | "timeout"
+  | "aborted"
+  | "page-error";
+
+/**
+ * R220/S-B2 bounded timeline window options. The paged 0.23.0 reader walks bounded pages
+ * (200 rows / small byte budget on the wire) until the requested whole-turn/evidence window is
+ * covered, history ends, or one of these explicit safety budgets is reached.
+ */
+export interface TimelineTailOptions {
+  /** Per-page row limit for paged readers (default 200; legacy fallback keeps its old default 24). */
+  limit?: number;
+  /** Hard cap on the number of accumulated entries (default 2000). */
+  maxEntries?: number;
+  /** Hard cap on the UTF-8 JSON byte size of accumulated entries (default 4 MiB). */
+  maxBytes?: number;
+  /** Overall wall-clock budget covering all pages (default 10 000 ms). */
+  timeoutMs?: number;
+  /** External abort signal; aborts between pages and cancels any in-flight page request. */
+  signal?: AbortSignal;
+  /**
+   * Target turn whose start boundary must be covered (all entries from that turn through the
+   * newest page are returned). When omitted and no evidence/seq boundary is given, the reader
+   * covers the oldest turn touched by the tail page (whole-turn tail window).
+   */
+  targetTurnId?: string;
+  /**
+   * Cover every entry with seqEnd > this boundary. The reader completes once the oldest
+   * accumulated entry reaches the boundary (or history starts), even when evidence is absent —
+   * e.g. gate-blocked redelivery evidence can only exist newer than the rejected message seqEnd.
+   */
+  throughSeqEnd?: number;
+  /**
+   * Optional evidence predicate evaluated after every page over the accumulated window.
+   * Returning true stops paging as complete. When neither targetTurnId nor throughSeqEnd is
+   * supplied, the reader keeps searching older pages until the predicate holds, history ends,
+   * or a protection budget stops it (never pretending absence is authoritative when truncated).
+   */
+  evidence?: (window: TimelineTail) => boolean;
+}
+
+export const TIMELINE_PAGED_LIMIT = 200;
+export const TIMELINE_LEGACY_TAIL_LIMIT = 24;
+export const TIMELINE_WINDOW_DEFAULT_MAX_ENTRIES = 2000;
+export const TIMELINE_WINDOW_DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
+export const TIMELINE_WINDOW_DEFAULT_TIMEOUT_MS = 10_000;
+
+/** R220/S-B2: explicit truncation test — legacy doubles without flags count as complete. */
+export function isTimelineTruncated(tail: Pick<TimelineTail, "complete" | "truncated"> | null | undefined): boolean {
+  return Boolean(tail && (tail.truncated === true || tail.complete === false));
+}
+
+/** UTF-8 JSON byte size of one timeline entry (R220 maxBytes budget accounting). */
+function timelineEntryByteLength(entry: TimelineEntry): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(entry), "utf8");
+  } catch {
+    return 0;
+  }
 }
 
 const PROVIDER_ID = "antigravity";
@@ -556,6 +642,13 @@ export class PaseoLocalClient {
    * a successful open or a changed pipe name clears it.
    */
   #staleOwnerEndpoint: string | null = null;
+  /**
+   * R220/S-B1: the host's long-lived plugin service handle (`server.paseo`, 0.23.0+).
+   * When absent (0.22.x) every hosted operation falls back to this client's own persistent
+   * loopback SDK connection — both are long-lived owners; a caller-scoped `context.paseo`
+   * must never be stored here or passed into a background job.
+   */
+  readonly #serviceApi: PaseoApi | null;
 
   constructor(options: {
     platform?: NodeJS.Platform;
@@ -565,6 +658,8 @@ export class PaseoLocalClient {
     systemNodePaths?: readonly string[];
     /** Shared sanitized/throttled SDK logger (defaults to the shared factory). */
     sdkLogger?: SanitizedSdkLogger;
+    /** R220/S-B1: long-lived host service handle (`server.paseo` on 0.23.0+); undefined on 0.22.x. */
+    serviceApi?: PaseoApi | null;
   } = {}) {
     this.#platform = options.platform ?? process.platform;
     this.#execPath = options.execPath ?? process.execPath;
@@ -574,6 +669,7 @@ export class PaseoLocalClient {
     this.#whichNodePaths = options.whichNodePaths;
     this.#systemNodePaths = options.systemNodePaths;
     this.#sdkLogger = options.sdkLogger ?? createSanitizedSdkLogger();
+    this.#serviceApi = options.serviceApi ?? null;
   }
 
   async connect(): Promise<DaemonHostClient> {
@@ -614,7 +710,8 @@ export class PaseoLocalClient {
     }
   }
 
-  async listAntigravitySessions(api?: HostApi): Promise<ManagedSessionSummary[]> {
+  async listAntigravitySessions(): Promise<ManagedSessionSummary[]> {
+    const api = this.#serviceApi;
     if (api) {
       const sessions: ManagedSessionSummary[] = [];
       const seenCursors = new Set<string>();
@@ -686,13 +783,367 @@ export class PaseoLocalClient {
     return (res?.agent as AgentDetail | undefined) ?? null;
   }
 
-  async fetchTailTimeline(agentId: string, limit = 24): Promise<TimelineTail> {
-    const client = await this.connect();
-    const page = await client.fetchAgentTimeline(agentId, { direction: "tail", limit, wholeTurns: true });
-    return {
-      agent: (page.agent as AgentDetail | undefined) ?? null,
-      entries: page.entries as readonly TimelineEntry[],
+  /**
+   * R220/S-B2 unified tail-timeline reader.
+   *
+   * - 0.23.0+: the long-lived service handle's `timeline.pages()` (preferred) or the SDK's
+   *   `fetchAgentTimelinePages()` is walked page by page (`direction:"tail"`, `limit:200`,
+   *   `wholeTurns:true`) until the requested whole-turn/evidence window is covered, history
+   *   starts, or an explicit protection budget stops it. The result always carries explicit
+   *   `complete` / `truncated` flags (and `stopReason`).
+   * - 0.22.x: neither API exists, so the original single `fetchAgentTimeline` call is preserved
+   *   as a legacy complete window (typed locally so the pinned 0.22.4 TypeScript still compiles).
+   */
+  async fetchTailTimeline(agentId: string, optionsOrLimit?: TimelineTailOptions | number): Promise<TimelineTail> {
+    const options: TimelineTailOptions = typeof optionsOrLimit === "number"
+      ? { limit: optionsOrLimit }
+      : (optionsOrLimit ?? {});
+    const servicePages = this.#serviceTimelinePages(agentId);
+    if (servicePages) return this.#readPagedTimeline(agentId, servicePages, options);
+    const client = await this.connect() as unknown as {
+      fetchAgentTimelinePages?: (agentId: string, options: Record<string, unknown>) => AsyncIterable<unknown>;
     };
+    if (typeof client.fetchAgentTimelinePages === "function") {
+      const pages = client.fetchAgentTimelinePages.bind(client);
+      return this.#readPagedTimeline(
+        agentId,
+        (pageOptions) => pages(agentId, pageOptions),
+        options,
+      );
+    }
+    return this.#readLegacyTailTimeline(client, agentId, options);
+  }
+
+  /** 0.23.0 service handle `agents.ref(id).timeline.pages`; null on 0.22.x / partial doubles. */
+  #serviceTimelinePages(agentId: string): ((options: Record<string, unknown>) => AsyncIterable<unknown>) | null {
+    const api = this.#serviceApi as unknown as {
+      agents?: { ref?: (id: string) => { timeline?: { pages?: (options: Record<string, unknown>) => AsyncIterable<unknown> } } | null };
+    } | null;
+    if (!api) return null;
+    try {
+      const handle = api.agents?.ref?.(agentId);
+      const timeline = handle?.timeline;
+      const pages = timeline?.pages;
+      if (typeof pages === "function") return (options) => pages.call(timeline, options);
+    } catch {
+      // Malformed/partial service handle: fall through to the persistent SDK connection.
+    }
+    return null;
+  }
+
+  /**
+   * Walks bounded paged timeline payloads and accumulates them into one chronological window.
+   * Budgets are hard caps: while paging older, a page that would exceed maxEntries/maxBytes is
+   * discarded and the already accumulated newest pages are returned as truncated. The first
+   * (newest) page is trimmed from its oldest side if it alone exceeds budget — newest entries
+   * (and the agent snapshot) survive; completeness is then explicitly false.
+   */
+  async #readPagedTimeline(
+    agentId: string,
+    createIterable: (options: Record<string, unknown>) => AsyncIterable<unknown>,
+    options: TimelineTailOptions,
+  ): Promise<TimelineTail> {
+    const limit = typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.floor(options.limit)
+      : TIMELINE_PAGED_LIMIT;
+    const maxEntries = typeof options.maxEntries === "number" && Number.isFinite(options.maxEntries) && options.maxEntries > 0
+      ? Math.floor(options.maxEntries)
+      : TIMELINE_WINDOW_DEFAULT_MAX_ENTRIES;
+    const maxBytes = typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : TIMELINE_WINDOW_DEFAULT_MAX_BYTES;
+    const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.max(1, Math.floor(options.timeoutMs))
+      : TIMELINE_WINDOW_DEFAULT_TIMEOUT_MS;
+    const externalSignal = options.signal;
+
+    let agent: AgentDetail | null = null;
+    let entries: TimelineEntry[] = [];
+    let bytes = 0;
+    let pages = 0;
+    if (externalSignal?.aborted) {
+      return { agent: null, entries: [], complete: false, truncated: true, stopReason: "aborted", pages: 0 };
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let externallyAborted = false;
+    let abortReject: ((error: Error) => void) | null = null;
+    const abortPromise = new Promise<never>((_, reject) => { abortReject = reject; });
+    // Avoid unhandled rejections when the iteration finishes without racing the abort promise.
+    abortPromise.catch(() => undefined);
+    const onControllerAbort = () => abortReject?.(new Error(timedOut ? "timeline-window-timeout" : "timeline-window-aborted"));
+    controller.signal.addEventListener("abort", onControllerAbort, { once: true });
+    const onExternalAbort = () => {
+      externallyAborted = true;
+      controller.abort();
+    };
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    const partial = (reason: TimelineStopReason): TimelineTail => ({
+      agent,
+      entries,
+      complete: false,
+      truncated: true,
+      stopReason: reason,
+      pages,
+    });
+    const complete = (reason: TimelineStopReason, resultEntries: readonly TimelineEntry[]): TimelineTail => ({
+      agent,
+      entries: resultEntries,
+      complete: true,
+      truncated: false,
+      stopReason: reason,
+      pages,
+    });
+    const entryKey = (entry: TimelineEntry): string =>
+      `${entry.seqStart ?? ""}|${entry.seqEnd}|${entry.turnId ?? ""}|${entry.item?.type ?? ""}`;
+    const sortChronological = (list: TimelineEntry[]): TimelineEntry[] =>
+      list.sort((a, b) => (a.seqEnd - b.seqEnd) || ((a.seqStart ?? a.seqEnd) - (b.seqStart ?? b.seqEnd)));
+    const windowHash = (): TimelineTail => ({ agent, entries, complete: true, truncated: false, pages });
+    // Initial whole-turn target: the oldest turn touched by the (untrimmed) newest page.
+    let defaultRequiredTurnId: string | null | undefined;
+
+    let iterator: AsyncIterator<unknown> | null = null;
+    try {
+      const iterable = createIterable({
+        direction: "tail",
+        limit,
+        wholeTurns: true,
+        timeoutMs,
+        signal: controller.signal,
+      });
+      iterator = iterable[Symbol.asyncIterator]();
+      for (;;) {
+        let step: IteratorResult<unknown>;
+        try {
+          step = await Promise.race([iterator.next(), abortPromise]);
+        } catch (error) {
+          if (timedOut || externallyAborted || controller.signal.aborted) {
+            return partial(timedOut ? "timeout" : "aborted");
+          }
+          if (pages === 0) throw error;
+          return partial("page-error");
+        }
+        if (step.done) {
+          // The source ended without another page: history is exhausted; anything accumulated
+          // is the complete tail from the beginning of history.
+          return complete("history-start", entries);
+        }
+        const page = step.value as {
+          agent?: unknown;
+          entries?: unknown;
+          hasOlder?: unknown;
+        } | null;
+        pages += 1;
+        if (agent === null && page?.agent) agent = page.agent as AgentDetail;
+        const rawEntries = Array.isArray(page?.entries) ? page!.entries as TimelineEntry[] : [];
+        if (pages === 1) {
+          const sized = rawEntries.map((item) => ({ item, size: timelineEntryByteLength(item) }));
+          let total = 0;
+          for (const row of sized) total += row.size;
+          let firstPageBudgetStop: TimelineStopReason | null = null;
+          if (sized.length > maxEntries || total > maxBytes) {
+            const keptNewestFirst: TimelineEntry[] = [];
+            let keptBytes = 0;
+            for (let i = sized.length - 1; i >= 0; i--) {
+              if (keptNewestFirst.length >= maxEntries) {
+                firstPageBudgetStop = "max-entries";
+                break;
+              }
+              if (keptBytes + sized[i]!.size > maxBytes) {
+                firstPageBudgetStop = "max-bytes";
+                break;
+              }
+              keptNewestFirst.push(sized[i]!.item);
+              keptBytes += sized[i]!.size;
+            }
+            keptNewestFirst.reverse();
+            entries = keptNewestFirst;
+            bytes = keptBytes;
+            if (!firstPageBudgetStop) firstPageBudgetStop = sized.length > maxEntries ? "max-entries" : "max-bytes";
+          } else {
+            entries = rawEntries;
+            bytes = total;
+          }
+          if (defaultRequiredTurnId === undefined) {
+            defaultRequiredTurnId = entries.find((e) => Boolean(e.turnId))?.turnId ?? null;
+          }
+          if (options.evidence && options.evidence(windowHash())) {
+            return complete("evidence", entries);
+          }
+          if (firstPageBudgetStop) return partial(firstPageBudgetStop);
+        } else {
+          const existingKeys = new Set(entries.map(entryKey));
+          const additions: TimelineEntry[] = [];
+          let addedBytes = 0;
+          for (const candidate of rawEntries) {
+            const key = entryKey(candidate);
+            if (existingKeys.has(key)) continue;
+            existingKeys.add(key);
+            additions.push(candidate);
+            addedBytes += timelineEntryByteLength(candidate);
+          }
+          if (entries.length + additions.length > maxEntries) return partial("max-entries");
+          if (bytes + addedBytes > maxBytes) return partial("max-bytes");
+          if (additions.length) {
+            entries = sortChronological([...additions, ...entries]);
+            bytes += addedBytes;
+          }
+          if (options.evidence && options.evidence(windowHash())) {
+            return complete("evidence", entries);
+          }
+        }
+
+        const hasOlder = page?.hasOlder === true;
+        const stop = this.#evaluateTimelineWindowStop(options, entries, hasOlder, defaultRequiredTurnId, agent, pages);
+        if (stop) return stop;
+
+        // Budget already at the cap: no older page can be added without exceeding it.
+        if (entries.length >= maxEntries) return partial("max-entries");
+        if (bytes >= maxBytes) return partial("max-bytes");
+      }
+    } catch (error) {
+      if (timedOut || externallyAborted || controller.signal.aborted) {
+        return partial(timedOut ? "timeout" : "aborted");
+      }
+      if (pages === 0) throw error;
+      return partial("page-error");
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      controller.signal.removeEventListener("abort", onControllerAbort);
+      if (iterator && typeof iterator.return === "function") {
+        // Fire-and-forget: a badly behaved iterator awaiting a hung RPC must not defeat timeoutMs.
+        void Promise.resolve(iterator.return()).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Evaluates the requested window stop condition after a page was accepted. Returns a final
+   * result when the window is complete for the caller's purpose; null means keep paging older.
+   */
+  #evaluateTimelineWindowStop(
+    options: TimelineTailOptions,
+    entries: TimelineEntry[],
+    hasOlder: boolean,
+    defaultRequiredTurnId: string | null | undefined,
+    agent: AgentDetail | null,
+    pages: number,
+  ): TimelineTail | null {
+    const finished = (reason: TimelineStopReason, resultEntries: readonly TimelineEntry[]): TimelineTail => ({
+      agent,
+      entries: resultEntries,
+      complete: true,
+      truncated: false,
+      stopReason: reason,
+      pages,
+    });
+    if (options.throughSeqEnd !== undefined) {
+      // Entries are chronological: once the oldest accumulated entry is at/before the boundary,
+      // every entry newer than the boundary is present (and no evidence can exist older).
+      if (entries.length > 0 && entries[0]!.seqEnd <= options.throughSeqEnd) {
+        return finished("seq-covered", entries);
+      }
+      if (!hasOlder) return finished("history-start", entries);
+      return null;
+    }
+    if (options.targetTurnId !== undefined) {
+      const target = options.targetTurnId;
+      const idx = entries.findIndex((e) => e.turnId === target);
+      if (idx >= 0) {
+        // idx > 0 proves a preceding (older) entry exists in the accumulated window; !hasOlder
+        // proves history starts at the target turn's first entry. Otherwise wholeTurns may have
+        // truncated the target turn mid-way and an older page is needed.
+        if (idx > 0 || !hasOlder) return finished("turn-covered", entries.slice(idx));
+        return null;
+      }
+      if (!hasOlder) return finished("history-start", entries);
+      return null;
+    }
+    if (options.evidence) {
+      // Evidence-only search: absence is authoritative only at the start of history.
+      if (!hasOlder) return finished("history-start", entries);
+      return null;
+    }
+    // Default whole-turn tail: cover the oldest turn touched by the newest page.
+    const required = defaultRequiredTurnId;
+    if (!required) {
+      if (!hasOlder) return finished("history-start", entries);
+      return null;
+    }
+    const idx = entries.findIndex((e) => e.turnId === required);
+    if (idx >= 0 && (idx > 0 || !hasOlder)) return finished("turn-covered", entries.slice(idx));
+    if (!hasOlder) return finished("history-start", entries);
+    return null;
+  }
+
+  /** 0.22.x fallback: original single bounded-less `fetchAgentTimeline` tail read, explicitly typed here. */
+  async #readLegacyTailTimeline(
+    client: unknown,
+    agentId: string,
+    options: TimelineTailOptions,
+  ): Promise<TimelineTail> {
+    const legacy = client as {
+      fetchAgentTimeline(agentId: string, callOptions: Record<string, unknown>): Promise<{ agent?: unknown; entries?: unknown }>;
+    };
+    const limit = typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.floor(options.limit)
+      : TIMELINE_LEGACY_TAIL_LIMIT;
+    const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.max(1, Math.floor(options.timeoutMs))
+      : TIMELINE_WINDOW_DEFAULT_TIMEOUT_MS;
+    if (options.signal?.aborted) {
+      return { agent: null, entries: [], complete: false, truncated: true, stopReason: "aborted", pages: 0 };
+    }
+    let timedOut = false;
+    let externallyAborted = false;
+    let rejectAbort: ((error: Error) => void) | null = null;
+    const abortPromise = new Promise<never>((_, reject) => { rejectAbort = reject; });
+    abortPromise.catch(() => undefined);
+    const onAbort = () => {
+      externallyAborted = true;
+      rejectAbort?.(new Error("timeline-window-aborted"));
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      rejectAbort?.(new Error("timeline-window-timeout"));
+    }, timeoutMs);
+    try {
+      const page = await Promise.race([
+        legacy.fetchAgentTimeline(agentId, { direction: "tail", limit, wholeTurns: true, timeout: timeoutMs }),
+        abortPromise,
+      ]);
+      return {
+        agent: (page?.agent as AgentDetail | undefined) ?? null,
+        entries: (Array.isArray(page?.entries) ? page.entries : []) as readonly TimelineEntry[],
+        complete: true,
+        truncated: false,
+        stopReason: "legacy",
+        pages: 1,
+      };
+    } catch (error) {
+      if (timedOut || externallyAborted) {
+        return {
+          agent: null,
+          entries: [],
+          complete: false,
+          truncated: true,
+          stopReason: timedOut ? "timeout" : "aborted",
+          pages: 0,
+        };
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   async cancelAgent(agentId: string): Promise<void> {
@@ -710,8 +1161,9 @@ export class PaseoLocalClient {
   }
 
   /** Every managed reload launches behind the wrap bridge, so the stable bridge file must exist first. */
-  async reloadAgent(agentId: string, api?: HostApi): Promise<void> {
+  async reloadAgent(agentId: string): Promise<void> {
     await this.#prepareBridge();
+    const api = this.#serviceApi;
     if (api) {
       const res = await api.agents.ref(agentId).reload();
       if (!res) throw new Error("Paseo 未确认会话重载。");
@@ -753,18 +1205,26 @@ export class PaseoLocalClient {
 
   /**
    * Official daemon config patch (persisted AND hot-applied by the daemon; no file watcher exists).
-   * Uses the handler-scoped API when available, otherwise the persistent loopback client.
+   * Uses the long-lived service handle when the host provides one, otherwise the persistent loopback client.
    */
   async patchConfigProviders(
     providers: Record<string, { command: string[] }>,
-    api?: HostApi,
   ): Promise<void> {
+    const api = this.#serviceApi;
     if (api) {
       await api.config.patch({ providers });
       return;
     }
     const client = await this.connect();
     await client.patchDaemonConfig({ providers } as never);
+  }
+
+  /** Reads the effective daemon config from the same long-lived owner (service handle or loopback client). */
+  async getDaemonConfig(): Promise<{ config: { providers?: Record<string, { command?: unknown }> } }> {
+    const api = this.#serviceApi;
+    if (api) return (await api.config.get()) as { config: { providers?: Record<string, { command?: unknown }> } };
+    const client = await this.connect();
+    return (await client.getDaemonConfig()) as unknown as { config: { providers?: Record<string, { command?: unknown }> } };
   }
 
   async loadConfig(): Promise<LoadedHostConfig> {

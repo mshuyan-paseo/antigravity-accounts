@@ -120,8 +120,9 @@ test("cleanup restores the original agy command, backs up the file first, and ve
     await writeConfig(home, providers);
     const original = await readFile(join(home, "config.json"), "utf8");
     const { api, calls } = fakeApi(home);
+    const hosted = new PaseoLocalClient({ serviceApi: api, env: { ...process.env, PASEO_HOME: home } });
 
-    const result = await cleanupLegacyOverrides(client, { api, now: () => Date.UTC(2026, 11, 9, 1, 2, 3) });
+    const result = await cleanupLegacyOverrides(hosted, { now: () => Date.UTC(2026, 11, 9, 1, 2, 3) });
     assert.equal(result.clean, true);
     assert.deepEqual(result.restored.sort(), ["antigravity", "forms-executor"]);
     assert.ok(result.backupPath);
@@ -135,7 +136,7 @@ test("cleanup restores the original agy command, backs up the file first, and ve
     assert.equal(after.daemon.listen, "127.0.0.1:1");
 
     // Idempotent: a second run finds nothing and writes nothing new.
-    const again = await cleanupLegacyOverrides(client, { api });
+    const again = await cleanupLegacyOverrides(hosted);
     assert.equal(again.clean, true);
     assert.deepEqual(again.restored, []);
     assert.equal(again.backupPath, undefined);
@@ -153,7 +154,8 @@ test("cleanup never touches user-customized commands", async () => {
     await writeConfig(home, { antigravity: { command: custom } });
     const before = await readFile(join(home, "config.json"), "utf8");
     const { api, calls } = fakeApi(home);
-    const result = await cleanupLegacyOverrides(client, { api });
+    const hosted = new PaseoLocalClient({ serviceApi: api, env: { ...process.env, PASEO_HOME: home } });
+    const result = await cleanupLegacyOverrides(hosted);
     assert.equal(result.clean, true);
     assert.deepEqual(result.restored, []);
     assert.equal(calls.length, 0);
@@ -169,7 +171,8 @@ test("cleanup falls back to the persisted file when the config RPC is unavailabl
     const tail = [HOST_AGY, "acp"];
     await writeConfig(home, { antigravity: { command: hostBridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs"), tail) } });
     const { api, calls } = fakeApi(home, { failGet: true });
-    const result = await cleanupLegacyOverrides(client, { api });
+    const hosted = new PaseoLocalClient({ serviceApi: api, env: { ...process.env, PASEO_HOME: home } });
+    const result = await cleanupLegacyOverrides(hosted);
     assert.equal(result.clean, true);
     assert.deepEqual(result.restored, ["antigravity"]);
     assert.equal(calls.length, 1);
@@ -182,13 +185,14 @@ test("missing or corrupt config never crashes and leaves wrap disabled", async (
   const { home, client, restore } = await fakeHome("legacy-missing-");
   try {
     const { api } = fakeApi(home, { failGet: true });
-    const missing = await cleanupLegacyOverrides(client, { api });
+    const hosted = new PaseoLocalClient({ serviceApi: api, env: { ...process.env, PASEO_HOME: home } });
+    const missing = await cleanupLegacyOverrides(hosted);
     assert.equal(missing.clean, false);
     assert.ok(missing.error);
 
     await mkdir(home, { recursive: true });
     await writeFile(join(home, "config.json"), "{corrupt", "utf8");
-    const corrupt = await cleanupLegacyOverrides(client, { api });
+    const corrupt = await cleanupLegacyOverrides(hosted);
     assert.equal(corrupt.clean, false);
     assert.ok(corrupt.error);
   } finally {
@@ -202,7 +206,8 @@ test("a rejected patch keeps the override effective and reports not-clean", asyn
     await writeConfig(home, { antigravity: { command: hostBridgeCommand(client.dataDir, join(client.dataDir, "runtime", "agy-bridge.mjs")) } });
     const before = await readFile(join(home, "config.json"), "utf8");
     const { api } = fakeApi(home, { failPatch: true });
-    const result = await cleanupLegacyOverrides(client, { api });
+    const hosted = new PaseoLocalClient({ serviceApi: api, env: { ...process.env, PASEO_HOME: home } });
+    const result = await cleanupLegacyOverrides(hosted);
     assert.equal(result.clean, false);
     assert.ok(result.error);
     assert.ok(result.backupPath, "backup is still taken before the attempted write");
