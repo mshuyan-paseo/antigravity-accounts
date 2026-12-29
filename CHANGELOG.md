@@ -1,6 +1,6 @@
 # 更新日志
 
-### Unreleased
+### v0.9.2（2026-12-29）
 
 - **R220（Wave 2A）`antigravity-accounts` 0.23.0 手动切号后台服务句柄收口与有界时间线窗口适配（分支 `feat/r220-0230-service-api-and-pages`，基于 `origin/main` `v0.9.1` / `4f3791be98cebaa05eecbc74f3c60a148b77c8c3`，版本保持 `0.9.1`，仅开发/测试/推送分支，不发版）**：
   - **`D-B1`/`S-B1` 长命服务句柄单一所有者**：`index.server.ts` `contribute(server)` 最外层解析 `const servicePaseo = (server as { paseo?: PaseoApi }).paseo;` 并注入 `new PaseoLocalClient({ serviceApi: servicePaseo })`；0.23.0+ 的会话列表/重载/配置读写/时间线分页优先走长命 `server.paseo`，0.22.x 无该属性时由既有长命 `paseoClient` 自有连接承担。`TransactionDeps`（`listSessions`/`reloadAgent`）、`SwitchRequest`、`startSwitch`/`retryRecovery`/`skipUnverifiedRecovery` 及 `#runSwitch`/`#recoverPostWriteReload`/`#reloadAndVerify`/`#pruneInactiveTxIds`/`#escalateTargetFailureFromRecovery`/`#commitRecoveryReloadEntry` 等私有方法彻底移除 handler 透传 `api?: HostApi`，`context.paseo` 不再进入任何后台 job 或模块字段；`paseoClient` 的 `listAntigravitySessions()`/`reloadAgent()`/`patchConfigProviders()` 改为仅使用长命所有者，新增 `getDaemonConfig()`，`cleanupLegacyOverrides(client, { now?, platform? })` 同步移除 `api` 选项。`dataDir` 仍由 `paseoClient.dataDir`（`<PASEO_HOME>/plugin-data/antigravity-accounts`）决定，存储路径零变更；`server.paseo` 在 0.23.0 由宿主提供，不猜测 `server.host` 语义。
