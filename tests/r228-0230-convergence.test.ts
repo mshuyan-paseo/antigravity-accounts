@@ -235,7 +235,7 @@ test("R228 sdk-mock: DirectoryFieldValueSchema is verbatim faithful to installed
     }
   }
 
-  const protocolSource = readRepoFile("node_modules/@getpaseo/protocol/dist/provider-config.js");
+  const protocolSource = readFileSync(fileURLToPath(import.meta.resolve("@getpaseo/protocol/provider-config")), "utf8");
   const protocolLines = protocolSource.split(/\r?\n/);
   const verbatim = protocolLines.slice(45, 49).join("\n");
   assert.match(verbatim, /^export const DirectoryFieldValueSchema = z\.discriminatedUnion\("mode", \[/);
