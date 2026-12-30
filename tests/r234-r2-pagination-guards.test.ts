@@ -56,6 +56,16 @@ const BLANK_CURSORS: { label: string; value: string }[] = [
   { label: "NBSP 全角空格 BOM 混合", value: "\u00A0\u3000\uFEFF" },
   { label: "垂直制表与换页 U+000B/U+000C", value: "\v\f" },
   { label: "行分隔与段分隔 U+2028/U+2029", value: "\u2028\u2029" },
+  { label: "NEL U+0085", value: "\u0085" },
+  { label: "零宽空格 ZWSP U+200B", value: "\u200B" },
+  { label: "零宽非连接符 ZWNJ U+200C", value: "\u200C" },
+  { label: "零宽连接符 ZWJ U+200D", value: "\u200D" },
+  { label: "词连接符 WORD JOINER U+2060", value: "\u2060" },
+  { label: "蒙古文元音分隔符 U+180E", value: "\u180E" },
+  { label: "软连字符 U+00AD", value: "\u00AD" },
+  { label: "空格 ZWSP 空格混合", value: " \u200B " },
+  { label: "NBSP ZWSP NBSP 混合", value: "\u00A0\u200B\u00A0" },
+  { label: "NEL 与全部新增格式字符混合", value: "\u0085\u200B\u200C\u200D\u2060\u180E\u00AD" },
 ];
 
 for (const { label, value } of BLANK_CURSORS) {
@@ -81,6 +91,7 @@ const VALID_OPAQUE_CURSORS: { label: string; value: string }[] = [
   { label: "首尾空格制表包裹", value: "  opaque:cursor/+=?&%20\t" },
   { label: "首尾 NBSP 全角空格 BOM 包裹", value: "\u00A0\u3000\uFEFFopaque-cursor\uFEFF\u3000\u00A0" },
   { label: "内部含空白且首尾混合空白", value: " \t opaque cursor \u00A0/\u3000keep \r\n" },
+  { label: "含可见字符与零宽/软连字符/词连接符/蒙古文分隔符", value: "vis\u200Bible\u00ADcursor\u2060keep\u180Etail" },
 ];
 
 for (const { label, value } of VALID_OPAQUE_CURSORS) {
@@ -283,7 +294,7 @@ test("R234 R2 S1: 重复 agent.id 以后页最新快照覆盖旧快照（idle→
           }),
         },
         { agent: antigravityAgent("id-b", { title: "agent-b old", status: "idle" }) },
-        { agent: antigravityAgent("same-page", { title: "same old", status: "idle", provider: "antigravity" }) },
+        { agent: antigravityAgent("cross-page", { title: "cross old", status: "idle", provider: "antigravity" }) },
         { agent: { id: "non-ag", title: "codex", status: "running", provider: "codex" } },
       ],
       pageInfo: { hasMore: true, nextCursor: "cursor-1" },
@@ -300,7 +311,7 @@ test("R234 R2 S1: 重复 agent.id 以后页最新快照覆盖旧快照（idle→
             attentionReason: "permission",
           }),
         },
-        { agent: antigravityAgent("same-page", { title: "same new", status: "running", provider: "antigravity" }) },
+        { agent: antigravityAgent("cross-page", { title: "cross new", status: "running", provider: "antigravity" }) },
         { agent: antigravityAgent("id-a", { title: "agent-a latest", status: "idle", model: "model-latest" }) },
         { agent: antigravityAgent("id-c", { title: "agent-c", status: "idle", provider: "antigravity" }) },
       ],
@@ -315,7 +326,7 @@ test("R234 R2 S1: 重复 agent.id 以后页最新快照覆盖旧快照（idle→
   assert.equal(calls, 2);
   assert.deepEqual(
     sessions.map((session) => session.id),
-    ["id-a", "id-b", "same-page", "id-c"],
+    ["id-a", "id-b", "cross-page", "id-c"],
     "each agent.id appears once in first-appearance order",
   );
 
@@ -333,7 +344,51 @@ test("R234 R2 S1: 重复 agent.id 以后页最新快照覆盖旧快照（idle→
   assert.equal(latestA.modelId, "model-latest");
   assert.equal(latestA.status, "idle");
 
-  const samePage = sessions.find((session) => session.id === "same-page")!;
-  assert.equal(samePage.title, "same new", "duplicates within one page also keep the last snapshot");
-  assert.equal(samePage.status, "running");
+  const latestCrossPage = sessions.find((session) => session.id === "cross-page")!;
+  assert.equal(latestCrossPage.title, "cross new", "a later page snapshot for cross-page overrides the old one");
+  assert.equal(latestCrossPage.status, "running");
+});
+
+test("R234 R3 S1-R2: 真正同一页 entries 内重复 agent.id（前 idle 后 running）仅返回 1 条且保留后者 running 状态", async () => {
+  let calls = 0;
+  const api = serviceApi(async () => {
+    calls += 1;
+    return {
+      entries: [
+        {
+          agent: antigravityAgent("duplicate-in-page", {
+            title: "first-idle",
+            status: "idle",
+            model: "model-idle",
+            waitingOn: null,
+            backgroundWork: null,
+            attentionReason: null,
+          }),
+        },
+        {
+          agent: antigravityAgent("duplicate-in-page", {
+            title: "second-running",
+            status: "running",
+            model: "model-running",
+            waitingOn: 2,
+            backgroundWork: { count: 1 },
+            attentionReason: "permission",
+          }),
+        },
+      ],
+      pageInfo: { hasMore: false, nextCursor: null },
+    };
+  });
+  const client = new PaseoLocalClient({ serviceApi: api });
+  const sessions = await client.listAntigravitySessions();
+
+  assert.equal(calls, 1, "a terminal page with an in-page duplicate must stay a single request");
+  assert.equal(sessions.length, 1, "the same agent.id twice inside one page yields exactly one summary");
+  assert.equal(sessions[0]!.id, "duplicate-in-page", "insertion order follows first appearance");
+  assert.equal(sessions[0]!.status, "running", "the later in-page running snapshot must override the earlier idle one");
+  assert.equal(sessions[0]!.title, "second-running");
+  assert.equal(sessions[0]!.modelId, "model-running");
+  assert.equal(sessions[0]!.waitingOn, 2);
+  assert.equal(sessions[0]!.backgroundWorkCount, 1);
+  assert.equal(sessions[0]!.attentionReason, "permission");
 });

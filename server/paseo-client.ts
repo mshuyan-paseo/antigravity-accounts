@@ -799,9 +799,10 @@ export class PaseoLocalClient {
         });
       }
       const rawCursor = pageInfo.nextCursor;
-      // R234/F-AG1 + R2/M1: reject every whitespace-only cursor (spaces, tabs, newlines, NBSP,
-      // ideographic space, BOM, ...) while keeping a valid opaque cursor byte-for-byte intact.
-      const nextCursor = typeof rawCursor === "string" && rawCursor.trim().length > 0 ? rawCursor : undefined;
+      // R234/F-AG1 + R2/M1 + R3/M1-R2: reject cursors with no visible characters after stripping
+      // every Unicode White_Space (incl. NEL), Cf format/zero-width control and U+180E, while
+      // keeping a valid opaque cursor byte-for-byte intact.
+      const nextCursor = typeof rawCursor === "string" && rawCursor.replace(/[\p{White_Space}\p{Cf}\u180E]+/gu, "").length > 0 ? rawCursor : undefined;
       // R234/F-AG1: never return a silently truncated snapshot; callers use this list as the
       // authority for idle/required-model-group decisions (soft switch, cold reclaim, fallback).
       if (!pageInfo.hasMore) break;
