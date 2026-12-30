@@ -1,6 +1,6 @@
 # 更新日志
 
-## Unreleased
+## v0.10.2（2026-12-30）
 
 - **R234 / F-AG1 最终收敛全审第 2 批（`FINAL-AUDIT-B2.md`）保护类缺陷——`listAntigravitySessions()` 分页钉死不可变排序 `created_at ASC` 并 fail-closed（分支 `feat/r234-ag-immutable-pagination`，基于 `origin/main == origin/dev == v0.10.1^{} == 7bc4f492e656433dfc0c4fea7477a6ed2674c3d5`，隔离克隆 `artifacts/work-ag-fag1/repo`，`package.json.version` 保持 `0.10.1`，仅推功能分支待跨机终审，不发版、不打 tag、不推 `main`/`dev`、不安装/重载插件）**：
   - **根因**：Paseo `0.23.1` `agents.list` 默认按易变 `updated_at DESC, id ASC` 做键集分页；`server/paseo-client.ts` 的 `listAntigravitySessions()` 只传 `filter`/`page:{limit:100,cursor}`/`timeout` 而未传 `sort`。活跃会话超过 100 且某运行中 AG 会话在首页返回后被更新（`updated_at` 增大）时，该会话前移到游标之前并从后续页消失；返回数组直接整体替换 `sessionsCache`，软切/冷归位依赖 `liveSessions` 推导 `activeRunningSessions`、`allAgIdle` 与 `modelIds`，可能把仍有运行中 AG 会话的主机误判为空闲或漏掉必选模型组。
