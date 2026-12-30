@@ -14,7 +14,7 @@ import { scoreQuotaPhysics, type KResolver } from "./server/election-scoring.ts"
 import { AccountProvider } from "./server/account-provider.ts";
 import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
-import { ColdReclaimNegativeCache } from "./server/cold-reclaim-cache.ts";
+import { ColdReclaimNegativeCache, coldReclaimRosterFingerprint, hasUnsampledStandbyCandidate } from "./server/cold-reclaim-cache.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { awaitWithAbort } from "./server/await-with-abort.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
@@ -622,6 +622,8 @@ export default function contribute(server: PluginServerContext) {
   let lastColdProbeAt = 0;
   // R240 D-A2：冷空闲归位负向 keep 的 15 分钟新鲜缓存；失效点见 record/reuse 与下方显式 clear()。
   const coldReclaimNegativeCache = new ColdReclaimNegativeCache();
+  // R1-M1：周期 syncAccounts 观测到的账号名册/授权元数据指纹；变化即显式失效负缓存（内部代际递增）。
+  let lastAccountRosterFingerprint: string | null = null;
   let lastCandidateSampleAt = 0;
   let lastActivePollAt = 0;
   let lastActivePollAccountId: string | null = null;
@@ -1556,6 +1558,11 @@ export default function contribute(server: PluginServerContext) {
       if (!quotaStore.accounts().length || now - lastSyncedAccountsAt >= 60_000) {
         await quotaStore.syncAccounts().catch(() => undefined);
         lastSyncedAccountsAt = now;
+        const rosterFingerprint = coldReclaimRosterFingerprint(quotaStore.accounts());
+        if (lastAccountRosterFingerprint !== null && rosterFingerprint !== lastAccountRosterFingerprint) {
+          coldReclaimNegativeCache.clear();
+        }
+        lastAccountRosterFingerprint = rosterFingerprint;
       }
 
       if (!exclusive && !authorization && !engine.inFlight) {
@@ -1997,6 +2004,9 @@ export default function contribute(server: PluginServerContext) {
     const coldEnabled = state.coldIdleReclaimEnabled !== false;
     // Capture the generation epoch at eligibility evaluation; any later real turn end / manual switch / toggle bumps it.
     const coldEligibilityGeneration = coldIdleGeneration;
+    // R1-M1/S1：负缓存独立绑定内部失效代际与当前完整账号名册指纹；clear() 后旧在途探测自动失配。
+    const coldCacheGeneration = coldReclaimNegativeCache.generation;
+    const rosterFingerprint = coldReclaimRosterFingerprint(quotaStore.accounts());
     const withColdReclaimMeta = (decision: ElectionDecision): ElectionDecision => (
       decision.switchMode === "cold-idle-reclaim"
         ? { ...decision, coldIdleGeneration: coldEligibilityGeneration, auditTriggerSource: "cold-idle-reclaim" }
@@ -2032,8 +2042,12 @@ export default function contribute(server: PluginServerContext) {
       electionLogGate.reset();
       return preCheck;
     }
-    // Hard (exhausted / 429 / invalid) or soft (low-pressure) decisions and leaving cold-idle
-    // eligibility never inherit a previous cold negative verdict: the next cold evaluation must be live.
+    // R1-S3 precise pressure contract: `pressure` is derived only from current required quota readings —
+    // "low" = min remaining <=10%, "exhausted" = confirmed zero/<=0 or confirmed quota error. Therefore
+    // pressure !== "ok" selects the existing low-pressure soft path or exhausted hard/wait path; both
+    // bypass the cold-idle branch entirely and never consult this cache. A raw quota-read HTTP 429 is a
+    // QuotaStore read failure/backoff, not a pressure value and not a cold-cache bypass. Clear here so a
+    // later evaluation that returns to pressure === "ok" must start from a live cold probe.
     if (preCheck.pressure !== "ok") coldReclaimNegativeCache.clear();
     if (!coldIdleReclaimEligible) coldReclaimNegativeCache.clear();
 
@@ -2049,10 +2063,11 @@ export default function contribute(server: PluginServerContext) {
         if (cachedCold.action === "switch" && cachedCold.switchMode === "cold-idle-reclaim") {
           coldReclaimNegativeCache.clear();
           reusedCold = withColdReclaimMeta(cachedCold);
-        } else {
+        } else if (!hasUnsampledStandbyCandidate(cached)) {
           // R240 D-A2：仍新鲜的缓存已判负向 keep 时直接复用该结论，跳过无收益的全量 live 探测。
+          // R1-M1：新增/缺配额候选（skipped/no-quota）或名册指纹变化时严禁复用。
           reusedCold = coldReclaimNegativeCache.reuse({
-            now, accountId: currentAccountId, generation: coldEligibilityGeneration, decision: cachedCold,
+            now, accountId: currentAccountId, generation: coldCacheGeneration, rosterFingerprint, decision: cachedCold,
           });
         }
         if (reusedCold) {
@@ -2080,7 +2095,8 @@ export default function contribute(server: PluginServerContext) {
             decision: liveCold,
             samples: sampled,
             accountId: currentAccountId,
-            generation: coldEligibilityGeneration,
+            rosterFingerprint,
+            generation: coldCacheGeneration,
             now: probeNow,
           });
           const finalizedLiveCold = withColdReclaimMeta(liveCold);
@@ -2637,6 +2653,8 @@ export default function contribute(server: PluginServerContext) {
         }
         quotaStore.invalidateAccount(target.id);
         await backend.removeAccount(target.id);
+        // R1-M1：账号移除成功后立刻失效冷归位负缓存（clear 递增内部代际，旧在飞探测不得回填）。
+        coldReclaimNegativeCache.clear();
         // R198 r1: removed accounts must never leave a ghost failureBackoff entry behind.
         if (stateStore.isAvailable && !stateStore.isQuarantined) {
           await stateStore.update((draft) => { delete draft.failureBackoff[target.id]; }).catch(() => undefined);
@@ -2669,6 +2687,8 @@ export default function contribute(server: PluginServerContext) {
           const result = input.action === "submit-authorization"
             ? await backend.submitAuthorizationCode(input.code!, item.state)
             : await backend.completeAuthorization();
+          // R1-M1：确认的授权提交/完成（含重授权）是显式账号状态变更事件，立即失效并递增代际。
+          coldReclaimNegativeCache.clear();
           quotaStore.invalidateAccount(result.id);
           await quotaStore.syncAccounts();
           if (item.targetId && result.id !== item.targetId) {

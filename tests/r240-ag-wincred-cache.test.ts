@@ -321,38 +321,50 @@ test("R240 D-A1: 常规 tick 等待上界收敛（3s）且超时不拖住调用�
       },
     });
     assert.ok(TICK_EMAIL_READ_TIMEOUT_MS > 0 && TICK_EMAIL_READ_TIMEOUT_MS < 10_000, "tick read bound must be strictly below the 10s helper timeout");
-    // Explicit path still uses the default wait (no shortened timeout): verify via a second normal read that is not bounded by tick.
+    // The REAL production tick reader wired to the same real WinCredService whose helper is hanging.
     const reader = createTickReadEmailReader((options) => svc.readEmail(options));
     const errors: string[] = [];
+    const infos: string[] = [];
     const originalError = console.error;
+    const originalInfo = console.info;
     console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+    console.info = (...args: unknown[]) => { infos.push(args.map(String).join(" ")); };
     try {
-      // Service-level deterministic bound: a hanging read with a tiny timeout rejects as WinCredError UNAVAILABLE without waiting for the helper.
       const started = performance.now();
+      // Actually await the hanging reader: it must return within the real 3s tick bound with the prior email.
+      const kept = await reader("prior@example.test");
+      const elapsedMs = performance.now() - started;
+      assert.equal(kept, "prior@example.test", "a timed-out tick must keep the previous active email");
+      assert.ok(elapsedMs >= TICK_EMAIL_READ_TIMEOUT_MS - 100, `tick must wait up to its real bound before giving up (elapsed=${Math.round(elapsedMs)}ms)`);
+      assert.ok(elapsedMs < 5_000, `tick must not be stuck for the 10s helper timeout (elapsed=${Math.round(elapsedMs)}ms)`);
+      assert.equal(errors.length, 1, "one timed-out tick logs exactly one timeout error");
+      assert.ok(errors[0]!.includes("tick readEmail failed"), "keeps the actionable tick error prefix");
+      assert.ok(errors[0]!.includes("stage=timeout action=read timeout=3000ms"), `error carries the converged timeout diagnostic: ${errors[0]}`);
+      assert.equal(infos.length, 0, "a timeout is not a recovery");
+      assert.equal(reads, 1, "the hanging helper was launched exactly once");
+      // The timeout must not poison either cache: the underlying single flight is still pending (no positive cache),
+      // and a direct caller with a tiny wait still gets a real wait timeout rather than a cached old email/failure-cache hit.
       await assert.rejects(() => svc.readEmail({ timeoutMs: 30 }), (err: WinCredError) => {
         assert.equal(err.code, "UNAVAILABLE");
+        assert.equal(err.fromFailureCache, false, "tick wait timeout must not be recorded as a helper failure-cache hit");
         assert.match(err.message, /stage=timeout action=read timeout=30ms/);
         return true;
       });
-      assert.ok(performance.now() - started < 2_000, "bounded read must reject promptly");
-      assert.equal(reads, 1, "bounded wait still uses the single in-flight helper process");
-      // The tick reader passes the converged bound (not the old unbounded 10s wait default).
-      let seen: any;
-      const tickReader = createTickReadEmailReader(async (options) => { seen = options; return "tick@example.test"; });
-      assert.equal(await tickReader("prior@example.test"), "tick@example.test");
-      assert.equal(seen.force, false);
-      assert.equal(seen.timeoutMs, TICK_EMAIL_READ_TIMEOUT_MS, "tick reader must request the converged bounded wait");
-      assert.ok(TICK_EMAIL_READ_TIMEOUT_MS < 10_000);
-      // A timed-out tick keeps the previous active email rather than blocking/throwing out of runTick.
-      const kept = await tickReader("prior@example.test");
-      assert.equal(kept, "tick@example.test");
+      assert.equal(reads, 1, "bounded waits still share the same one in-flight helper process");
+      // Explicit force joins the same in-flight probe and completes when the real helper finally answers.
+      never.resolve(JSON.stringify({ status: "ok", email: "recovered@example.test" }));
+      assert.equal(await svc.readEmail({ force: true }), "recovered@example.test");
+      assert.equal(reads, 1, "tick timeout must not cause a duplicate helper launch; force joins the same in-flight result");
+      // Only now is the positive cache populated from the real completion; the next tick recovers and logs exactly once.
+      assert.equal(await reader("prior@example.test"), "recovered@example.test");
+      assert.equal(reads, 1, "recovered email is served by the positive cache without another helper launch");
+      assert.equal(errors.length, 1, "recovery adds no timeout error");
+      assert.equal(infos.length, 1, "the next successful tick emits exactly one recovery log");
+      assert.ok(infos[0]!.includes("tick readEmail recovered after 1 consecutive failure"));
     } finally {
       console.error = originalError;
+      console.info = originalInfo;
     }
-    // Underlying promise is still the same single flight; explicit force joins it and remains able to complete with full helper timeout (>=10s).
-    never.resolve(JSON.stringify({ status: "ok", email: "recovered@example.test" }));
-    assert.equal(await svc.readEmail({ force: true }), "recovered@example.test");
-    assert.equal(reads, 1, "tick timeout must not cause a duplicate helper launch; force joins the same in-flight result");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
