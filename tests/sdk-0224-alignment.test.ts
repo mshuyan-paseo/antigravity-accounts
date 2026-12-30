@@ -3,6 +3,8 @@
 // 锁文件/清单/现时态文档必须与真实已安装宿主 0.23.1 同代，且本分支只收敛功能、不发版。
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { fileURLToPath, URL } from "node:url";
 import test from "node:test";
 
@@ -34,7 +36,42 @@ test("R240/AG-01: package pins and lock align exactly 0.23.1 and production depe
   assert.equal(lock.packages["node_modules/@getpaseo/client"].dependencies["@getpaseo/relay"], "0.23.1");
   assert.equal(lock.packages["node_modules/@getpaseo/plugin"].peerDependencies["@getpaseo/client"], "0.23.1");
   assert.equal(lock.packages["node_modules/@getpaseo/plugin"].peerDependencies["@getpaseo/protocol"], "0.23.1");
-  const installed = (name: string) => JSON.parse(read(`../node_modules/@getpaseo/${name}/package.json`)).version;
+  const requireFromTest = createRequire(import.meta.url);
+  const installed = (name: string): string => {
+    const specifier = `@getpaseo/${name}`;
+    const readManifest = (path: string): Record<string, unknown> | undefined => {
+      try {
+        const manifest = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+        return manifest?.name === specifier ? manifest : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    try {
+      const manifestPath = requireFromTest.resolve(`${specifier}/package.json`);
+      const manifest = readManifest(manifestPath);
+      if (manifest) return String(manifest.version);
+    } catch {
+      // Package exports may hide package.json; resolve the installed entry instead.
+    }
+    try {
+      let dir = dirname(requireFromTest.resolve(specifier));
+      for (;;) {
+        const manifest = readManifest(join(dir, "package.json"));
+        if (manifest) return String(manifest.version);
+        const parent = dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    } catch {
+      // Some packages (e.g. wildcard-only exports) expose no root entry; use Node's search paths.
+    }
+    for (const searchPath of requireFromTest.resolve.paths(specifier) ?? []) {
+      const manifest = readManifest(join(searchPath, specifier, "package.json"));
+      if (manifest) return String(manifest.version);
+    }
+    throw new Error(`Cannot resolve installed ${specifier}/package.json`);
+  };
   for (const name of SDK_PACKAGES) assert.equal(installed(name), "0.23.1", `installed @getpaseo/${name} must be exactly 0.23.1`);
   // Production dependency surface: only the runtime client + ws. Test/dev tooling (plugin SDK,
   // typescript, playwright-core, react*, esbuild, zod-for-tests, @types/*) must never leak here.
