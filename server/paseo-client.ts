@@ -44,6 +44,17 @@ export type DaemonHostClient = ReturnType<typeof createLeanHostClient>;
 export const SERVICE_PASEO_REQUIRED_MESSAGE =
   "Paseo 0.23.0+ 宿主必须提供真实的 server.paseo 服务句柄（缺少 agents.list/agents.ref/config.get/config.patch）。";
 
+/**
+ * R234/F-AG1: immutable keyset order for every `agents.list` page. Paseo 0.23.1 defaults to
+ * `updated_at DESC, id ASC`; a running AG session updated between pages would move ahead of
+ * the cursor and vanish from later pages, so an idle/required-group decision could miss it.
+ * Pinning `created_at ASC` keeps each session's cursor position stable for the whole scan.
+ */
+export const AGENT_LIST_IMMUTABLE_SORT = [{ key: "created_at", direction: "asc" }] as const;
+
+/** R234/F-AG1: hard ceiling for one session scan (100 per page); exceeding it fails closed. */
+const AGENT_LIST_MAX_PAGES = 500;
+
 /** Validates and returns the real `server.paseo` handle, throwing fail-closed otherwise. */
 export function requireServicePaseo(server: unknown): PaseoApi {
   const candidate = (server as { paseo?: unknown } | null | undefined)?.paseo as {
@@ -755,32 +766,43 @@ export class PaseoLocalClient {
       (candidate) => typeof (candidate as unknown as { agents?: { list?: unknown } }).agents?.list === "function",
     );
     const sessions: ManagedSessionSummary[] = [];
+    const seenAgentIds = new Set<string>();
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
-    do {
+    let pages = 0;
+    for (;;) {
       const page = await api.agents.list({
         filter: { includeArchived: false, includeBackground: true },
+        sort: [...AGENT_LIST_IMMUTABLE_SORT],
         page: { limit: 100, cursor },
         timeout: 3_000,
       });
+      pages += 1;
       for (const { agent } of page.entries) {
-        if (isAntigravityProvider(agent.provider)) {
-          sessions.push({
-            id: agent.id,
-            title: agent.title ?? agent.id,
-            status: agent.status,
-            archived: Boolean(agent.archivedAt),
-            modelId: modelOf(agent.provider, agent.model),
-            ...idleGuardFields(agent),
-          });
-        }
+        if (!isAntigravityProvider(agent.provider)) continue;
+        // R234/F-AG1: concurrent pagination may surface the same session twice; count it once.
+        if (seenAgentIds.has(agent.id)) continue;
+        seenAgentIds.add(agent.id);
+        sessions.push({
+          id: agent.id,
+          title: agent.title ?? agent.id,
+          status: agent.status,
+          archived: Boolean(agent.archivedAt),
+          modelId: modelOf(agent.provider, agent.model),
+          ...idleGuardFields(agent),
+        });
       }
-      cursor = page.pageInfo?.nextCursor ?? undefined;
-      if (cursor) {
-        if (seenCursors.has(cursor)) throw new Error("Paseo 会话分页异常。");
-        seenCursors.add(cursor);
-      }
-    } while (cursor);
+      const hasMore = page.pageInfo?.hasMore;
+      const nextCursor = typeof page.pageInfo?.nextCursor === "string" && page.pageInfo.nextCursor.length > 0 ? page.pageInfo.nextCursor : undefined;
+      // R234/F-AG1: never return a silently truncated snapshot; callers use this list as the
+      // authority for idle/required-model-group decisions (soft switch, cold reclaim, fallback).
+      if (hasMore === true && !nextCursor) throw new Error("Paseo 会话分页异常。");
+      if (hasMore === false || !nextCursor) break;
+      if (seenCursors.has(nextCursor)) throw new Error("Paseo 会话分页异常。");
+      seenCursors.add(nextCursor);
+      if (pages >= AGENT_LIST_MAX_PAGES) throw new Error("Paseo 会话分页异常。");
+      cursor = nextCursor;
+    }
     return sessions;
   }
 
