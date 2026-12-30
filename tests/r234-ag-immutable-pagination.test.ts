@@ -313,7 +313,7 @@ test("R234 F-AG1: hasMore:false 且 nextCursor:null 时正常结束并返回当�
   assert.equal(sessions[1]!.status, "running");
 });
 
-test("R234 F-AG1: 跨页重复的 agent.id 按首次出现去重，不重复计数 AG 会话", async () => {
+test("R234 F-AG1/R2 S1: 跨页重复的 agent.id 去重后仅计一次，顺序保持首次出现", async () => {
   const pages = [
     {
       entries: [

@@ -66,7 +66,7 @@ test("R228 fail-closed: PaseoLocalClient.listAntigravitySessions without server.
     return {
       fetchAgents: async () => ({
         entries: [{ agent: { id: "a1", title: "legacy", status: "idle", provider: "antigravity/model-1" } }],
-        pageInfo: { nextCursor: null },
+        pageInfo: { hasMore: false, nextCursor: null },
       }),
     };
   };

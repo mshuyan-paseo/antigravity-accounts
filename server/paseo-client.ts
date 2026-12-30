@@ -765,8 +765,7 @@ export class PaseoLocalClient {
       "listAntigravitySessions",
       (candidate) => typeof (candidate as unknown as { agents?: { list?: unknown } }).agents?.list === "function",
     );
-    const sessions: ManagedSessionSummary[] = [];
-    const seenAgentIds = new Set<string>();
+    const sessionsById = new Map<string, ManagedSessionSummary>();
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
     let pages = 0;
@@ -778,12 +777,19 @@ export class PaseoLocalClient {
         timeout: 3_000,
       });
       pages += 1;
+      const pageInfo = page?.pageInfo;
+      if (!page || typeof page !== "object" || Array.isArray(page) || !Array.isArray(page.entries)) {
+        throw new Error("Paseo 会话分页异常。");
+      }
+      if (!pageInfo || typeof pageInfo !== "object" || Array.isArray(pageInfo) || typeof pageInfo.hasMore !== "boolean") {
+        throw new Error("Paseo 会话分页异常。");
+      }
       for (const { agent } of page.entries) {
         if (!isAntigravityProvider(agent.provider)) continue;
-        // R234/F-AG1: concurrent pagination may surface the same session twice; count it once.
-        if (seenAgentIds.has(agent.id)) continue;
-        seenAgentIds.add(agent.id);
-        sessions.push({
+        // R234/F-AG1 + R2/S1: concurrent pagination may surface the same session twice. Keep
+        // one entry in first-appearance order, but let the latest snapshot win so a later
+        // running state overrides an earlier idle copy.
+        sessionsById.set(agent.id, {
           id: agent.id,
           title: agent.title ?? agent.id,
           status: agent.status,
@@ -792,18 +798,20 @@ export class PaseoLocalClient {
           ...idleGuardFields(agent),
         });
       }
-      const hasMore = page.pageInfo?.hasMore;
-      const nextCursor = typeof page.pageInfo?.nextCursor === "string" && page.pageInfo.nextCursor.length > 0 ? page.pageInfo.nextCursor : undefined;
+      const rawCursor = pageInfo.nextCursor;
+      // R234/F-AG1 + R2/M1: reject every whitespace-only cursor (spaces, tabs, newlines, NBSP,
+      // ideographic space, BOM, ...) while keeping a valid opaque cursor byte-for-byte intact.
+      const nextCursor = typeof rawCursor === "string" && rawCursor.trim().length > 0 ? rawCursor : undefined;
       // R234/F-AG1: never return a silently truncated snapshot; callers use this list as the
       // authority for idle/required-model-group decisions (soft switch, cold reclaim, fallback).
-      if (hasMore === true && !nextCursor) throw new Error("Paseo 会话分页异常。");
-      if (hasMore === false || !nextCursor) break;
+      if (!pageInfo.hasMore) break;
+      if (!nextCursor) throw new Error("Paseo 会话分页异常。");
       if (seenCursors.has(nextCursor)) throw new Error("Paseo 会话分页异常。");
       seenCursors.add(nextCursor);
       if (pages >= AGENT_LIST_MAX_PAGES) throw new Error("Paseo 会话分页异常。");
       cursor = nextCursor;
     }
-    return sessions;
+    return [...sessionsById.values()];
   }
 
   async fetchAgent(agentId: string): Promise<AgentDetail | null> {

@@ -160,7 +160,7 @@ async function createHost(mode: Mode, scenario: Scenario, timelineHost?: Bounded
         calls.serviceList += 1;
         return {
           entries: [{ agent: { id: "s1", title: "s1", status: "idle", provider: "antigravity/gemini-4-neon", model: "gemini-4-neon" } }],
-          pageInfo: { nextCursor: null },
+          pageInfo: { hasMore: false, nextCursor: null },
         };
       },
       ref: (id: string) => ({
@@ -190,7 +190,7 @@ async function createHost(mode: Mode, scenario: Scenario, timelineHost?: Bounded
       if (mode === "0.23.0") throw new Error("R220: 0.23.0 background session list must use server.paseo");
       return {
         entries: [{ agent: { id: "s1", title: "s1", status: "idle", provider: "antigravity/gemini-4-neon", model: "gemini-4-neon" } }],
-        pageInfo: { nextCursor: null },
+        pageInfo: { hasMore: false, nextCursor: null },
       };
     },
     refreshAgent: async (id: string) => {

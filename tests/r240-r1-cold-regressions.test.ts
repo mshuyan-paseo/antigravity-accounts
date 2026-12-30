@@ -320,7 +320,7 @@ async function withColdHarness(
       return {
         fetchAgents: async () => ({
           entries: [{ agent: { id: "s1", title: "s1", status: "idle", provider: "antigravity/gemini-4-neon", model: "gemini-4-neon" } }],
-          pageInfo: { nextCursor: null },
+          pageInfo: { hasMore: false, nextCursor: null },
         }),
         cancelAgent: async () => {},
         sendAgentMessage: async () => {},
@@ -341,7 +341,7 @@ async function withColdHarness(
       agents: {
         list: async () => ({
           entries: [{ agent: { id: "s1", title: "s1", status: "idle", provider: "antigravity/gemini-4-neon", model: "gemini-4-neon" } }],
-          pageInfo: { nextCursor: null },
+          pageInfo: { hasMore: false, nextCursor: null },
         }),
         ref: (id: string) => ({
           reload: async () => { reloadLive(id); return { agent: agentDetail(id), project: null }; },

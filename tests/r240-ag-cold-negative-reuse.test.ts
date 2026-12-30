@@ -108,7 +108,7 @@ test("R240 D-A2 behavior: 冷归位首轮负向 keep 后，≥300s 且 <15min �
       return {
         fetchAgents: async () => ({
           entries: [{ agent: { id: "s1", title: "s1", status: "idle", provider: "antigravity/gemini-4-neon", model: "gemini-4-neon" } }],
-          pageInfo: { nextCursor: null },
+          pageInfo: { hasMore: false, nextCursor: null },
         }),
         getDaemonConfig: async () => ({ config: { providers: {} } }),
         patchDaemonConfig: async () => ({ config: { providers: {} } }),
@@ -130,7 +130,7 @@ test("R240 D-A2 behavior: 冷归位首轮负向 keep 后，≥300s 且 <15min �
         agents: {
           list: async () => ({
             entries: [{ agent: { id: "s1", title: "s1", status: "idle", provider: "antigravity/gemini-4-neon", model: "gemini-4-neon" } }],
-            pageInfo: { nextCursor: null },
+            pageInfo: { hasMore: false, nextCursor: null },
           }),
           ref: () => ({ reload: async () => ({}), timeline: { pages: () => (async function* () {})() } }),
         },

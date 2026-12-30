@@ -48,7 +48,7 @@ test("recognizes only the built-in antigravity provider and lists its sessions",
             { agent: { id: "a3", title: "forms-model", status: "idle", provider: "antigravity-forms/model-3" } },
             { agent: { id: "a4", title: "other", status: "idle", provider: "codex" } },
           ],
-          pageInfo: { nextCursor: null },
+          pageInfo: { hasMore: false, nextCursor: null },
         };
       },
     },
@@ -76,7 +76,7 @@ test("v0.7.1: session summaries pass the host's idle-guard fields through (waiti
             // Explicit nulls are kept as null, never as undefined.
             { agent: { id: "n", title: "nulls", status: "idle", provider: "antigravity/model-1", waitingOn: null, backgroundWork: null, attentionReason: null } },
           ],
-          pageInfo: { nextCursor: null },
+          pageInfo: { hasMore: false, nextCursor: null },
         };
       },
     },
@@ -105,7 +105,7 @@ test("R228 fail-closed: the bare PaseoLocalClient without server.paseo cannot li
   let connects = 0;
   const fakeClient = {
     async fetchAgents() {
-      return { entries, pageInfo: { nextCursor: null } };
+      return { entries, pageInfo: { hasMore: false, nextCursor: null } };
     },
   };
   class BareClient extends PaseoLocalClient {
