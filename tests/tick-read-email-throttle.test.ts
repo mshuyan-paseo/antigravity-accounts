@@ -90,7 +90,11 @@ test("AG-01-B2 behavior: 默认退避下 25 tick 仅首条 error、缓存命中�
 
     // 再次失败：重新从首条开始。
     state.mode = "fail";
-    clock.now += 16_000; // 越过成功缓存 TTL
+    // R240 D-A1: positive cache TTL is 120s; still cached at 119_999ms, real failure only at >=120_000ms.
+    clock.now += 119_999;
+    assert.equal(await reader("user@example.test"), "user@example.test");
+    assert.equal(errors.length, 1, "120s 成功缓存内不重复探测、不新增 error");
+    clock.now += 1; // 累计 120_000ms：TTL 到期真实探测失败
     assert.equal(await reader("user@example.test"), "user@example.test");
     assert.equal(errors.length, 2, "恢复后再失败重新输出首条 error");
   } finally {
@@ -128,7 +132,11 @@ test("AG-01-B2 threshold: 零退避注入下 25 次实际探测失败仅第 1/10
     assert.ok(infos[0]!.includes("25"), "恢复日志携带此前连续失败次数");
 
     state.mode = "fail";
-    clock.now += 16_000;
+    // R240 D-A1: 120s positive cache; 119_999ms remains cached without a probe, >=120_000ms probes and fails.
+    clock.now += 119_999;
+    assert.equal(await reader("user@example.test"), "user@example.test");
+    assert.equal(errors.length, 3, "120s 成功缓存内不追加 error");
+    clock.now += 1;
     await reader("user@example.test");
     assert.equal(errors.length, 4, "清零后再失败重新首条");
     assert.ok(errors[3]!.includes("consecutive failures: 1"), "新失败 streak 从 1 重新计数");

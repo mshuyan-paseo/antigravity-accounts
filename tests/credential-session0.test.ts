@@ -240,7 +240,13 @@ test("R59-B1: 结构化 1312 沿用现有退避与日志节流——25 tick 有�
 
     // 恢复后再失败：重新从首条开始并再次结构化阻塞。
     state.mode = "session0";
-    clock.now += 16_000;
+    // R240 D-A1: 120s positive cache. 119_999ms still serves the recovered email without probing.
+    clock.now += 119_999;
+    assert.equal(await reader("user@example.test"), "user@example.test");
+    assert.equal(errors.length, 1, "120s 成功缓存内不探测、不新增错误日志");
+    assert.equal(infos.length, 1, "缓存命中不是新的恢复事件");
+    assert.equal(accessOf(svc), undefined);
+    clock.now += 1; // 累计 120_000ms：TTL 到期后的真实探测失败才重新进入结构化阻塞
     assert.equal(await reader("user@example.test"), "user@example.test");
     assert.equal(errors.length, 2);
     assert.deepEqual(accessOf(svc), { status: "session0-unavailable", win32Code: 1312 });
@@ -249,7 +255,7 @@ test("R59-B1: 结构化 1312 沿用现有退避与日志节流——25 tick 有�
   }
 });
 
-test("R59-S2/R59-E3: 可读→1312→可读——15s 成功缓存内不误报，TTL 到期实际失败才阻塞，实际成功自动清除，非 1312 实际错误不冒用提示", async () => {
+test("R240/R59-S2/R59-E3: 可读→1312→可读——120s 成功缓存内不误报，TTL 到期实际失败才阻塞，实际成功自动清除，非 1312 实际错误不冒用提示", async () => {
   const dir = await mkdtemp(join(tmpdir(), "r59-transition-"));
   try {
     const { svc, state, clock } = makeFake(dir, { mode: "ok" });
@@ -257,12 +263,12 @@ test("R59-S2/R59-E3: 可读→1312→可读——15s 成功缓存内不误报，
     assert.equal(accessOf(svc), undefined);
 
     state.mode = "session0";
-    clock.now += 10_000; // 成功缓存 TTL(15s) 内：不探测、不误报。
+    clock.now += 119_999; // R240 D-A1：成功缓存 TTL(120s) 内：不探测、不误报。
     assert.equal(await svc.readEmail({ force: false }), "user@example.test");
     assert.equal(state.probes, 1);
     assert.equal(accessOf(svc), undefined);
 
-    clock.now += 6_000; // TTL 到期：实际探测失败 → 结构化阻塞。
+    clock.now += 1; // 累计 120_000ms：TTL 到期，实际探测失败 → 结构化阻塞。
     await assert.rejects(() => svc.readEmail({ force: false }), (err: any) => err.code === "SESSION0_UNAVAILABLE" && err.win32Code === 1312);
     assert.equal(state.probes, 2);
     assert.deepEqual(accessOf(svc), { status: "session0-unavailable", win32Code: 1312 });

@@ -56,7 +56,14 @@ test("WinCredService caches readEmail, invalidates on write, and validates input
     assert.equal(await svc.readEmail(), "first@example.test");
     assert.equal(readCalls, 1);
 
-    now += 20_000;
+    // R240 D-A1: positive TTL is 120s; one normal 30s tick no longer penetrates the cache.
+    now += 30_000;
+    assert.equal(await svc.readEmail(), "first@example.test");
+    assert.equal(readCalls, 1);
+    now = 1_000 + 119_999;
+    assert.equal(await svc.readEmail(), "first@example.test");
+    assert.equal(readCalls, 1);
+    now = 1_000 + 120_000;
     assert.equal(await svc.readEmail(), "first@example.test");
     assert.equal(readCalls, 2);
 

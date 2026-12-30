@@ -67,8 +67,12 @@ test("AG-01-B1: readEmail 持续 UNAVAILABLE——25 次 30s 间隔内助手拉�
     now = BASE + 1_200_000; // 越过任何 nextRetryAt（force 探测失败也计入退避，窗口已延长）
     assert.equal(await svc.readEmail({ force: false }), "user@example.test");
     mode = "fail";
-    now += 16_000; // 越过成功缓存 15s TTL
+    // R240 D-A1: successful positive cache TTL is 120s. Still cached at 119_999ms, real probe only at >=120_000ms.
+    now += 119_999;
     const afterRecovery = probes;
+    assert.equal(await svc.readEmail({ force: false }), "user@example.test");
+    assert.equal(probes, afterRecovery, "120s TTL 内成功缓存仍命中，不得拉起助手");
+    now += 1; // 累计 120_000ms：成功缓存 TTL 到期，必须真实探测
     await assert.rejects(() => svc.readEmail({ force: false }), (err: WinCredError) => err.code === "UNAVAILABLE");
     assert.equal(probes, afterRecovery + 1);
     const immediate = probes;

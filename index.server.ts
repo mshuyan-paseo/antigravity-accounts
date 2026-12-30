@@ -14,6 +14,7 @@ import { scoreQuotaPhysics, type KResolver } from "./server/election-scoring.ts"
 import { AccountProvider } from "./server/account-provider.ts";
 import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
+import { ColdReclaimNegativeCache } from "./server/cold-reclaim-cache.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { awaitWithAbort } from "./server/await-with-abort.ts";
 import { cleanupLegacyOverrides, isLegacyBridgeCommand } from "./server/legacy-config.ts";
@@ -34,7 +35,7 @@ import { SwitchPublisher } from "./server/switch-publisher.ts";
 import { autoContinueLogChannel, electionLogChannel, hostHealthLogChannel, openRetryLogChannel, type PluginLogChannel } from "./server/telemetry-channel.ts";
 import { CONTINUATION_PROMPT, SwitchEngine } from "./server/transaction.ts";
 import { createAntigravityUsageSource, GENTLE_RECHECK_TIMEOUT_MS } from "./server/usage-source.ts";
-import { WinCredError, WinCredService } from "./server/wincred.ts";
+import { TICK_EMAIL_READ_TIMEOUT_MS, WinCredError, WinCredService } from "./server/wincred.ts";
 import { control, getSnapshot, resumeQuotaTurns, statusUpdates, type Snapshot } from "./shared/contracts.ts";
 
 const AUTH_LIFETIME_MS = 4 * 60_000;
@@ -206,11 +207,12 @@ export async function attemptAccountProviderStart(
  * WinCredService（readFailureBackoffMs），本门只约束日志出口，与 election-log-gate 同类根因
  * （每 tick 重复相同行冲爆宿主 500 行日志缓冲）的 readEmail 出口根治。
  */
-export function createTickReadEmailReader(readEmail: (options: { force?: boolean }) => Promise<string | null>) {
+export function createTickReadEmailReader(readEmail: (options: { force?: boolean; timeoutMs?: number }) => Promise<string | null>) {
   let consecutiveFailures = 0;
   return async function readActiveEmailForTick(currentEmail: string | null): Promise<string | null> {
     try {
-      const email = await readEmail({ force: false });
+      // R240 D-A1：周期 tick 只等待收敛后的 3s 上界；显式切号/写入仍走默认完整助手超时。
+      const email = await readEmail({ force: false, timeoutMs: TICK_EMAIL_READ_TIMEOUT_MS });
       if (consecutiveFailures > 0) {
         console.info("[antigravity-accounts] tick readEmail recovered after " + consecutiveFailures + " consecutive failure(s)");
         consecutiveFailures = 0;
@@ -618,6 +620,8 @@ export default function contribute(server: PluginServerContext) {
   } | null = null;
   let lastAuditedFallbackTxId: string | null = null;
   let lastColdProbeAt = 0;
+  // R240 D-A2：冷空闲归位负向 keep 的 15 分钟新鲜缓存；失效点见 record/reuse 与下方显式 clear()。
+  const coldReclaimNegativeCache = new ColdReclaimNegativeCache();
   let lastCandidateSampleAt = 0;
   let lastActivePollAt = 0;
   let lastActivePollAccountId: string | null = null;
@@ -681,6 +685,7 @@ export default function contribute(server: PluginServerContext) {
     lastDecision = null;
     lastDecisionAccountId = null;
     electionLogGate.reset();
+    coldReclaimNegativeCache.clear();
     if (resetSampleAt) lastCandidateSampleAt = 0;
     // 派单 109-B（F4）：离开全耗尽等待零延迟同步守卫文件（runTick finally 兜底保留）。
     refreshSwitchGuard();
@@ -2022,10 +2027,15 @@ export default function contribute(server: PluginServerContext) {
       ...rankingExtras(now),
     });
     if (preCheck.reasonCode === "cooldown" || preCheck.reasonCode === "current-state-unverified") {
+      coldReclaimNegativeCache.clear();
       // Back to a healthy/unverified state: end any steady episode so the next steady exit logs immediately.
       electionLogGate.reset();
       return preCheck;
     }
+    // Hard (exhausted / 429 / invalid) or soft (low-pressure) decisions and leaving cold-idle
+    // eligibility never inherit a previous cold negative verdict: the next cold evaluation must be live.
+    if (preCheck.pressure !== "ok") coldReclaimNegativeCache.clear();
+    if (!coldIdleReclaimEligible) coldReclaimNegativeCache.clear();
 
     const cached = cachedStandbySamples(currentAccountId);
     if (preCheck.pressure === "ok") {
@@ -2035,10 +2045,19 @@ export default function contribute(server: PluginServerContext) {
           cooldown: state.cooldown, lastUsedAt: state.lastUsedAt, forceZeroSwitch: false,
           idleSoftSwitchEligible: false, coldIdleReclaimEligible: true, ...rankingExtras(now),
         });
+        let reusedCold: ElectionDecision | null = null;
         if (cachedCold.action === "switch" && cachedCold.switchMode === "cold-idle-reclaim") {
-          const finalizedCold = withColdReclaimMeta(cachedCold);
-          emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), finalizedCold.reasonCode, finalizedCold);
-          return finalizedCold;
+          coldReclaimNegativeCache.clear();
+          reusedCold = withColdReclaimMeta(cachedCold);
+        } else {
+          // R240 D-A2：仍新鲜的缓存已判负向 keep 时直接复用该结论，跳过无收益的全量 live 探测。
+          reusedCold = coldReclaimNegativeCache.reuse({
+            now, accountId: currentAccountId, generation: coldEligibilityGeneration, decision: cachedCold,
+          });
+        }
+        if (reusedCold) {
+          emitElectionLog(currentAccountId, electionExitSummary(cached, "fast-path"), reusedCold.reasonCode, reusedCold);
+          return reusedCold;
         }
         if (now - lastColdProbeAt >= COLD_PROBE_COOLDOWN_MS) {
           lastColdProbeAt = now;
@@ -2054,6 +2073,15 @@ export default function contribute(server: PluginServerContext) {
             now: probeNow, currentAccountId, currentQuota: probeQuota, requiredModelIds: modelIds, candidates: sampled,
             cooldown: stateStore.current.cooldown, lastUsedAt: stateStore.current.lastUsedAt, forceZeroSwitch: false,
             idleSoftSwitchEligible: false, coldIdleReclaimEligible: true, ...rankingExtras(probeNow),
+          });
+          // Only a completed live evaluation may seed the negative cache; its freshness is bounded
+          // by both the verdict time and every supporting reading's existing 15-minute freshness.
+          coldReclaimNegativeCache.record({
+            decision: liveCold,
+            samples: sampled,
+            accountId: currentAccountId,
+            generation: coldEligibilityGeneration,
+            now: probeNow,
           });
           const finalizedLiveCold = withColdReclaimMeta(liveCold);
           emitElectionLog(currentAccountId, coldSampleSummary ?? electionExitSummary(sampled, "fast-path"), finalizedLiveCold.reasonCode, finalizedLiveCold);
@@ -2466,6 +2494,8 @@ export default function contribute(server: PluginServerContext) {
     await initialized;
     if (input.action === "refresh" || input.action === "recheck") {
       if (exclusive || authorization || engine.inFlight) throw new Error("请在当前操作完成后刷新额度。");
+      // R240 D-A2：手动刷新/复查是显式强制实测点，立即作废冷归位负向缓存（即使随后刷新失败也不复用旧结论）。
+      coldReclaimNegativeCache.clear();
       const startedAt = performance.now();
       // v0.7.0: an explicit manual refresh is one of the sanctioned full re-reconcile points
       // (startup / config change / bridge anomaly / manual operation).

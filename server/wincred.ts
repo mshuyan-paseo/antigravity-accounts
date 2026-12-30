@@ -14,6 +14,12 @@ const execFileAsync = promisify(execFile);
 const winCredHash = createHash("sha256").update(WIN_CRED_HELPER).digest("hex").slice(0, 12);
 const helperTimeoutMs = 10_000;
 const compilerTimeoutMs = 25_000;
+/**
+ * R240 D-A1：常规 tick 读取只等待至多 3s，不再让周期控制面被单次 10s 助手超时同步拖住。
+ * 这是调用方等待上界；真实助手进程仍由 service 拥有并共享同一在途 Promise（至多 helperTimeoutMs），
+ * 显式切号/写入等 force 路径继续等待完整默认超时。
+ */
+export const TICK_EMAIL_READ_TIMEOUT_MS = 3_000;
 
 type Operation = "read" | "write" | "agy-pids";
 
@@ -110,7 +116,11 @@ export function isSession0CredentialDiagnostic(diagnostic: string): boolean {
   return diagnostic.split(" | ").some((part) => /^credential-helper win32 [A-Za-z][A-Za-z0-9.]{0,79} win32=1312$/i.test(part.trim()));
 }
 
-const emailCacheTtlMs = 15_000;
+/**
+ * R240 D-A1：正向邮箱缓存 TTL 从 15s 放宽至 120s（> 30s 常规 tick 周期）。
+ * writeAccount/invalidateCache 仍立即失效并脱离旧在途读取，任何迟到结果都不得回填缓存。
+ */
+const emailCacheTtlMs = 120_000;
 
 /**
  * AG-01（派单 134-C，audit-133-g1 必修）：readEmail 持续失败（如公司-笔记本 Session 0
@@ -149,6 +159,9 @@ export class WinCredService {
   #emailCache: { email: string | null; at: number } | null = null;
   #readFailure: { count: number; nextRetryAt: number; lastError: WinCredError } | null = null;
   #credentialAccess: CredentialAccessView | undefined;
+  /** Monotonic cache generation bumped by invalidateCache(); stale in-flight probes may not write shared state. */
+  #cacheEpoch = 0;
+  #readInFlight: { epoch: number; promise: Promise<string | null> } | null = null;
 
   constructor(options: {
     dataDir: string;
@@ -179,8 +192,12 @@ export class WinCredService {
   }
 
   invalidateCache(): void {
+    this.#cacheEpoch += 1;
     this.#emailCache = null;
     this.#readFailure = null;
+    // Detach any in-flight probe: a read started before the write/invalidation must neither be joined
+    // by later callers nor repopulate the cache with its (possibly stale) observation.
+    this.#readInFlight = null;
   }
 
   async ensureCompiled(): Promise<string> {
@@ -192,13 +209,14 @@ export class WinCredService {
     return this.#compiling;
   }
 
-  async readEmail(options: { force?: boolean } = {}): Promise<string | null> {
+  async readEmail(options: { force?: boolean; timeoutMs?: number } = {}): Promise<string | null> {
+    const force = options.force === true;
     const now = this.#now();
-    if (!options.force && this.#emailCache && now - this.#emailCache.at < emailCacheTtlMs) {
+    if (!force && this.#emailCache && now - this.#emailCache.at < emailCacheTtlMs) {
       return this.#emailCache.email;
     }
     // AG-01：退避窗内不拉起凭据助手，直接抛带只读标记的缓存错误（保留原错误类型与 code）。
-    if (!options.force && this.#readFailure && now < this.#readFailure.nextRetryAt) {
+    if (!force && this.#readFailure && now < this.#readFailure.nextRetryAt) {
       const cached = this.#readFailure.lastError;
       const retryInMs = Math.max(0, this.#readFailure.nextRetryAt - now);
       throw new WinCredError(cached.code, `failure-cache hit; retry in ${retryInMs}ms; last: ${cached.message}`, {
@@ -206,8 +224,48 @@ export class WinCredService {
         ...(cached.win32Code !== undefined ? { win32Code: cached.win32Code } : {}),
       });
     }
+    // R240 D-A1 single-flight: every concurrent caller (normal or force) shares the one real helper probe.
+    let inFlight = this.#readInFlight;
+    if (!inFlight || inFlight.epoch !== this.#cacheEpoch) {
+      const epoch = this.#cacheEpoch;
+      const entry: { epoch: number; promise: Promise<string | null> } = { epoch, promise: Promise.resolve(null) };
+      entry.promise = (async () => {
+        try {
+          return await this.#probeEmail(epoch);
+        } finally {
+          if (this.#readInFlight === entry) this.#readInFlight = null;
+        }
+      })();
+      this.#readInFlight = entry;
+      inFlight = entry;
+    }
+    const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
+      ? Math.min(helperTimeoutMs, Math.max(1, Math.floor(options.timeoutMs)))
+      : undefined;
+    return timeoutMs === undefined ? inFlight.promise : this.#awaitWithin(inFlight.promise, timeoutMs);
+  }
+
+  /**
+   * Bounded caller wait for a shared in-flight read. The underlying probe keeps running under the
+   * service's normal 10s helper timeout and still records real failures/positive cache normally.
+   */
+  async #awaitWithin(promise: Promise<string | null>, timeoutMs: number): Promise<string | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new WinCredError("UNAVAILABLE", `stage=timeout action=read timeout=${timeoutMs}ms`));
+      }, timeoutMs);
+    });
     try {
-      const result = await this.#invoke(["read"], "read");
+      return await Promise.race([promise, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  async #probeEmail(epoch: number): Promise<string | null> {
+    try {
+      const result = await this.#invoke(["read"], "read", epoch);
       let email: string | null;
       if (result.status === "not-found") {
         email = null;
@@ -216,20 +274,26 @@ export class WinCredService {
       } else {
         throw new WinCredError("INVALID_RESPONSE", result.status === "unknown-format" ? "stage=parse action=read exit=0 status=unknown-format" : "stage=parse action=read exit=0 invalid read result");
       }
-      this.#emailCache = { email, at: this.#now() };
-      this.#readFailure = null;
-      this.#credentialAccess = undefined;
-      return email;
-    } catch (error) {
-      // 实际探测失败：1312 在 #invoke 已置结构化阻塞；其他真实错误不得继续冒用 1312 提示。
-      if (!(error instanceof WinCredError && error.code === "SESSION0_UNAVAILABLE")) {
+      if (epoch === this.#cacheEpoch) {
+        this.#emailCache = { email, at: this.#now() };
+        this.#readFailure = null;
         this.#credentialAccess = undefined;
       }
-      // 真实探测失败：记录负缓存并按退避表排定下次重试（封顶末档）；成功即清零。
-      if (error instanceof WinCredError && this.#readFailureBackoffMs.length > 0) {
-        const count = (this.#readFailure?.count ?? 0) + 1;
-        const delay = this.#readFailureBackoffMs[Math.min(count - 1, this.#readFailureBackoffMs.length - 1)] ?? 300_000;
-        this.#readFailure = { count, nextRetryAt: this.#now() + delay, lastError: error };
+      return email;
+    } catch (error) {
+      // A probe detached by invalidateCache()/writeAccount() reports to its own callers only; it must
+      // never overwrite the newer cache epoch's failure/session state.
+      if (epoch === this.#cacheEpoch) {
+        // 实际探测失败：1312 在 #invoke 已置结构化阻塞；其他真实错误不得继续冒用 1312 提示。
+        if (!(error instanceof WinCredError && error.code === "SESSION0_UNAVAILABLE")) {
+          this.#credentialAccess = undefined;
+        }
+        // 真实探测失败：记录负缓存并按退避表排定下次重试（封顶末档）；成功即清零。
+        if (error instanceof WinCredError && this.#readFailureBackoffMs.length > 0) {
+          const count = (this.#readFailure?.count ?? 0) + 1;
+          const delay = this.#readFailureBackoffMs[Math.min(count - 1, this.#readFailureBackoffMs.length - 1)] ?? 300_000;
+          this.#readFailure = { count, nextRetryAt: this.#now() + delay, lastError: error };
+        }
       }
       throw error;
     }
@@ -248,6 +312,8 @@ export class WinCredService {
     try {
       result = await this.#invoke(["write", accountJsonPath, accountId], "write");
     } catch (error) {
+      // Detach any read that raced with the failed/uncertain write so its observation cannot become cache truth.
+      this.invalidateCache();
       if (error instanceof WinCredError && error.code === "SESSION0_UNAVAILABLE") {
         this.#credentialAccess = { status: CREDENTIAL_SESSION0_STATUS, win32Code: CREDENTIAL_SESSION0_WIN32 };
       } else {
@@ -255,6 +321,10 @@ export class WinCredService {
       }
       throw error;
     }
+    // The credential changed (or its write completed) while other readEmail callers may have started a
+    // probe against the old credential. Rotate the epoch again so the forced refresh below can never join
+    // such a during-write probe and late results cannot repopulate the stale email.
+    this.invalidateCache();
     this.#credentialAccess = undefined;
     if (result.status === "verified") {
       await this.readEmail({ force: true }).catch(() => undefined);
@@ -341,7 +411,7 @@ export class WinCredService {
     }
   }
 
-  async #invoke(args: readonly string[], operation: Operation): Promise<Record<string, unknown>> {
+  async #invoke(args: readonly string[], operation: Operation, stateEpoch: number = this.#cacheEpoch): Promise<Record<string, unknown>> {
     let raw: string;
     let stderr = "";
     try {
@@ -384,7 +454,9 @@ export class WinCredService {
     }
     if (result.status === "unavailable") {
       if (isSession0CredentialDiagnostic(safeStderr)) {
-        this.#credentialAccess = { status: CREDENTIAL_SESSION0_STATUS, win32Code: CREDENTIAL_SESSION0_WIN32 };
+        if (stateEpoch === this.#cacheEpoch) {
+          this.#credentialAccess = { status: CREDENTIAL_SESSION0_STATUS, win32Code: CREDENTIAL_SESSION0_WIN32 };
+        }
         throw new WinCredError("SESSION0_UNAVAILABLE", detail("exit", "status=unavailable"), { win32Code: CREDENTIAL_SESSION0_WIN32 });
       }
       throw new WinCredError("UNAVAILABLE", detail("exit", "status=unavailable"));

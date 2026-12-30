@@ -6,7 +6,7 @@
  * 2. 后台宿主句柄：缺失或残缺的 `server.paseo` 一律 fail-closed，绝不回退自有环回连接；
  * 3. 尾页时间线：移除 0.22.4 单次 `fetchAgentTimeline` 回退，宿主服务句柄与外部 SDK 连接
  *    都只能经 `pages()` / `fetchAgentTimelinePages()` 分页读取（预算与截断保护沿用 R220）；
- * 4. `sdk-mock.ts` 的 `DirectoryFieldValueSchema` 与已安装 `@getpaseo/protocol` 0.23.0 逐字一致。
+ * 4. `sdk-mock.ts` 的 `DirectoryFieldValueSchema` 与已安装 `@getpaseo/protocol` 0.23.1 逐字一致。
  *
  * 这些用例在未改动的 v0.9.2 基线代码上先失败（旧代码无显式权限、缺失 `server.paseo` 仍走
  * 自有长连接、无分页能力时回退单页 `fetchAgentTimeline`、sdk-mock 缺导出）。
@@ -207,11 +207,11 @@ test("R228 timeline: external own connection adapts through the 0.23.0 fetchAgen
 // Whitelisted sdk-mock addition: DirectoryFieldValueSchema verbatim from protocol
 // ---------------------------------------------------------------------------
 
-test("R228 sdk-mock: DirectoryFieldValueSchema is verbatim faithful to installed @getpaseo/protocol 0.23.0 provider-config", async () => {
+test("R228 sdk-mock: DirectoryFieldValueSchema is verbatim faithful to installed @getpaseo/protocol 0.23.1 provider-config", async () => {
   const mock = await import("../scripts/ui-structure/sdk-mock.ts") as unknown as Record<string, any>;
   const protocol = await import("@getpaseo/protocol/provider-config") as unknown as Record<string, any>;
   assert.equal(typeof mock.DirectoryFieldValueSchema?.safeParse, "function", "sdk-mock must export DirectoryFieldValueSchema");
-  assert.equal(typeof protocol.DirectoryFieldValueSchema?.safeParse, "function", "installed protocol must be 0.23.0 with DirectoryFieldValueSchema");
+  assert.equal(typeof protocol.DirectoryFieldValueSchema?.safeParse, "function", "installed protocol must be 0.23.1 with DirectoryFieldValueSchema");
 
   const samples: unknown[] = [
     { mode: "managed" },
@@ -240,5 +240,5 @@ test("R228 sdk-mock: DirectoryFieldValueSchema is verbatim faithful to installed
   const verbatim = protocolLines.slice(45, 49).join("\n");
   assert.match(verbatim, /^export const DirectoryFieldValueSchema = z\.discriminatedUnion\("mode", \[/);
   const mockSource = readRepoFile("scripts/ui-structure/sdk-mock.ts").replace(/\r\n/g, "\n");
-  assert.ok(mockSource.includes(verbatim), "sdk-mock.ts must carry the exact 4-line DirectoryFieldValueSchema definition from protocol 0.23.0");
+  assert.ok(mockSource.includes(verbatim), "sdk-mock.ts must carry the exact 4-line DirectoryFieldValueSchema definition from protocol 0.23.1");
 });
