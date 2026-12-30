@@ -622,8 +622,18 @@ export default function contribute(server: PluginServerContext) {
   let lastColdProbeAt = 0;
   // R240 D-A2：冷空闲归位负向 keep 的 15 分钟新鲜缓存；失效点见 record/reuse 与下方显式 clear()。
   const coldReclaimNegativeCache = new ColdReclaimNegativeCache();
-  // R1-M1：周期 syncAccounts 观测到的账号名册/授权元数据指纹；变化即显式失效负缓存（内部代际递增）。
+  // R1-M1 / R2-O1：所有直接与周期 syncAccounts 都经此唯一跟踪器更新名册/授权元数据指纹；
+  // 指纹变化即显式失效负缓存（内部代际递增），同一变化只清一次，后续无变化同步不重复多清新鲜负缓存。
   let lastAccountRosterFingerprint: string | null = null;
+  const syncAccountsTracked = async (timeoutMs?: number, outerSignal?: AbortSignal) => {
+    const synced = await quotaStore.syncAccounts(timeoutMs, outerSignal);
+    const rosterFingerprint = coldReclaimRosterFingerprint(synced);
+    if (lastAccountRosterFingerprint !== null && rosterFingerprint !== lastAccountRosterFingerprint) {
+      coldReclaimNegativeCache.clear();
+    }
+    lastAccountRosterFingerprint = rosterFingerprint;
+    return synced;
+  };
   let lastCandidateSampleAt = 0;
   let lastActivePollAt = 0;
   let lastActivePollAccountId: string | null = null;
@@ -997,7 +1007,7 @@ export default function contribute(server: PluginServerContext) {
       checkTargetFreshForSwitch(accountId, requiredGroups, options),
     recordAccountFailure: (accountId, reasonCode) => recordAccountFailure(accountId, reasonCode),
     electFallbackTarget: async ({ priorAccountId, excludedAccountIds, exclusionReasons, requiredGroups }) => {
-      await quotaStore.syncAccounts().catch(() => undefined);
+      await syncAccountsTracked().catch(() => undefined);
       const excludeBaseId = priorAccountId ?? "__none__";
       const skipSet = new Set(excludedAccountIds);
 
@@ -1439,7 +1449,7 @@ export default function contribute(server: PluginServerContext) {
       console.error("[antigravity-accounts] startup readEmail failed:", sanitizeLogText(err instanceof Error ? err.message : String(err), { maxLength: 300, truncationMarker: "" }));
       return null;
     });
-    await quotaStore.syncAccounts().catch((err) => {
+    await syncAccountsTracked().catch((err) => {
       console.error("[antigravity-accounts] startup syncAccounts failed:", sanitizeLogText(err instanceof Error ? err.message : String(err), { maxLength: 300, truncationMarker: "" }));
     });
     lastSyncedAccountsAt = Date.now();
@@ -1556,13 +1566,8 @@ export default function contribute(server: PluginServerContext) {
 
       const now = Date.now();
       if (!quotaStore.accounts().length || now - lastSyncedAccountsAt >= 60_000) {
-        await quotaStore.syncAccounts().catch(() => undefined);
+        await syncAccountsTracked().catch(() => undefined);
         lastSyncedAccountsAt = now;
-        const rosterFingerprint = coldReclaimRosterFingerprint(quotaStore.accounts());
-        if (lastAccountRosterFingerprint !== null && rosterFingerprint !== lastAccountRosterFingerprint) {
-          coldReclaimNegativeCache.clear();
-        }
-        lastAccountRosterFingerprint = rosterFingerprint;
       }
 
       if (!exclusive && !authorization && !engine.inFlight) {
@@ -2063,9 +2068,10 @@ export default function contribute(server: PluginServerContext) {
         if (cachedCold.action === "switch" && cachedCold.switchMode === "cold-idle-reclaim") {
           coldReclaimNegativeCache.clear();
           reusedCold = withColdReclaimMeta(cachedCold);
-        } else if (!hasUnsampledStandbyCandidate(cached)) {
+        } else if (!hasUnsampledStandbyCandidate(cached, cachedCold.requiredGroups, now)) {
           // R240 D-A2：仍新鲜的缓存已判负向 keep 时直接复用该结论，跳过无收益的全量 live 探测。
           // R1-M1：新增/缺配额候选（skipped/no-quota）或名册指纹变化时严禁复用。
+          // R2-M1：与 record 共用完整性校验——缺 weekly/缺 requiredGroup/过期/NaN 部分快照同样视为未命中缓存。
           reusedCold = coldReclaimNegativeCache.reuse({
             now, accountId: currentAccountId, generation: coldCacheGeneration, rosterFingerprint, decision: cachedCold,
           });
@@ -2097,6 +2103,7 @@ export default function contribute(server: PluginServerContext) {
             accountId: currentAccountId,
             rosterFingerprint,
             generation: coldCacheGeneration,
+            requiredGroups: liveCold.requiredGroups,
             now: probeNow,
           });
           const finalizedLiveCold = withColdReclaimMeta(liveCold);
@@ -2226,7 +2233,7 @@ export default function contribute(server: PluginServerContext) {
     if (refreshMeta && !engine.inFlight) {
       await Promise.allSettled([
         wincred.readEmail({ force: false }).then((e) => { activeEmail = e; }),
-        quotaStore.syncAccounts(),
+        syncAccountsTracked(),
         paseoClient.listAntigravitySessions().then((rows) => { sessionsCache = rows; }),
       ]);
     }
@@ -2516,7 +2523,7 @@ export default function contribute(server: PluginServerContext) {
       // v0.7.0: an explicit manual refresh is one of the sanctioned full re-reconcile points
       // (startup / config change / bridge anomaly / manual operation).
       await reconcileLaunchMode(true).catch(() => undefined);
-      await quotaStore.syncAccounts(REFRESH_ACCOUNT_SYNC_TIMEOUT_MS).catch(() => undefined);
+      await syncAccountsTracked(REFRESH_ACCOUNT_SYNC_TIMEOUT_MS).catch(() => undefined);
       const priorityId = quotaStore.findAccountByEmail(activeEmail)?.id;
       const task = input.action === "recheck"
         ? input.accountId && quotaStore.recheckAccount(input.accountId, startedAt)
@@ -2597,7 +2604,7 @@ export default function contribute(server: PluginServerContext) {
       if (input.action === "switch") {
         if (authorization) throw new Error("请先完成账号授权。");
         if (engine.inFlight) throw new Error("请先完成当前切换步骤。");
-        await quotaStore.syncAccounts();
+        await syncAccountsTracked();
         const target = pickAccount();
         const blocked = quotaStore.getUnavailability(target.id);
         if (blocked) throw new Error(blocked.reason);
@@ -2659,7 +2666,7 @@ export default function contribute(server: PluginServerContext) {
         if (stateStore.isAvailable && !stateStore.isQuarantined) {
           await stateStore.update((draft) => { delete draft.failureBackoff[target.id]; }).catch(() => undefined);
         }
-        await quotaStore.syncAccounts();
+        await syncAccountsTracked();
       } else if (input.action === "authorize") {
         if (busy) throw new Error("请先完成当前操作。");
         const targetId = input.accountId ? pickAccount().id : undefined;
@@ -2690,7 +2697,7 @@ export default function contribute(server: PluginServerContext) {
           // R1-M1：确认的授权提交/完成（含重授权）是显式账号状态变更事件，立即失效并递增代际。
           coldReclaimNegativeCache.clear();
           quotaStore.invalidateAccount(result.id);
-          await quotaStore.syncAccounts();
+          await syncAccountsTracked();
           if (item.targetId && result.id !== item.targetId) {
             throw new Error("Google 返回了另一个账号，原账号授权未更新。");
           }

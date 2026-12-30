@@ -60,11 +60,11 @@ test("R240 D-A2 unit: 仅负向 keep（cold-idle-reclaim-not-worthwhile）可缓
   const cache = new mod.ColdReclaimNegativeCache();
   const samples = [sample("b1"), sample("b2")];
   const generation = cache.generation;
-  cache.record({ decision: negative(), samples, accountId: "cur", rosterFingerprint: ROSTER, generation, now: NOW });
+  cache.record({ decision: negative(), samples, accountId: "cur", rosterFingerprint: ROSTER, generation, requiredGroups: ["gemini"], now: NOW });
   assert.ok(cache.reuse({ now: NOW + 1000, accountId: "cur", rosterFingerprint: ROSTER, generation, decision: negative() }), "negative keep is cached");
   // A positive/hard decision must never be served from the negative cache.
   assert.equal(cache.reuse({ now: NOW + 1000, accountId: "cur", rosterFingerprint: ROSTER, generation, decision: negative({ action: "switch", reasonCode: "higher-score", switchMode: "cold-idle-reclaim" }) }), null);
-  cache.record({ decision: negative({ action: "switch", switchMode: "cold-idle-reclaim", reasonCode: "cold-idle-reclaim" }), samples, accountId: "cur", rosterFingerprint: ROSTER, generation, now: NOW });
+  cache.record({ decision: negative({ action: "switch", switchMode: "cold-idle-reclaim", reasonCode: "cold-idle-reclaim" }), samples, accountId: "cur", rosterFingerprint: ROSTER, generation, requiredGroups: ["gemini"], now: NOW });
   assert.equal(cache.reuse({ now: NOW + 1000, accountId: "cur", rosterFingerprint: ROSTER, generation: cache.generation, decision: negative() }), null, "recording a non-negative verdict clears any prior negative entry");
   assert.ok(cache.generation > generation, "non-negative completion also advances invalidation generation");
 });
@@ -74,7 +74,7 @@ test("R240 D-A2 unit: 负向结果在 [recordedAt, recordedAt+15min] 内复用�
   const cache = new mod.ColdReclaimNegativeCache();
   const recorded = negative({ audits: [{ accountId: "b1" }] });
   const generation = cache.generation;
-  cache.record({ decision: recorded, samples: [sample("b1", NOW), sample("b2", NOW)], accountId: "cur", rosterFingerprint: ROSTER, generation, now: NOW });
+  cache.record({ decision: recorded, samples: [sample("b1", NOW), sample("b2", NOW)], accountId: "cur", rosterFingerprint: ROSTER, generation, requiredGroups: ["gemini"], now: NOW });
   const at = (now: number) => cache.reuse({ now, accountId: "cur", rosterFingerprint: ROSTER, generation, decision: negative() });
   assert.ok(at(NOW), "recorded instant is reusable");
   assert.ok(at(NOW + 300_000), ">=300s probe cooldown still inside freshness -> reuse");
@@ -91,7 +91,7 @@ test("R240 D-A2 unit: 当前账号变化或冷归位代际变化（真实回合�
   const mod = await loadCacheModule();
   const cache = new mod.ColdReclaimNegativeCache();
   const generation = cache.generation;
-  cache.record({ decision: negative(), samples: [sample("b1", NOW)], accountId: "cur-a", rosterFingerprint: ROSTER, generation, now: NOW });
+  cache.record({ decision: negative(), samples: [sample("b1", NOW)], accountId: "cur-a", rosterFingerprint: ROSTER, generation, requiredGroups: ["gemini"], now: NOW });
   assert.ok(cache.reuse({ now: NOW + 1000, accountId: "cur-a", rosterFingerprint: ROSTER, generation, decision: negative() }));
   assert.equal(cache.reuse({ now: NOW + 1000, accountId: "cur-b", rosterFingerprint: ROSTER, generation, decision: negative() }), null, "another active account must never reuse this negative verdict");
   assert.equal(cache.reuse({ now: NOW + 1000, accountId: "cur-a", rosterFingerprint: ROSTER, generation: generation + 1, decision: negative() }), null, "generation change (clear/refresh/turn end/manual switch/toggle) invalidates");
@@ -103,7 +103,7 @@ test("R240 D-A2 unit: 对应读数的新鲜窗口早于 verdict 时间到期时�
   const mod = await loadCacheModule();
   const cache = new mod.ColdReclaimNegativeCache();
   const recordAtCurrent = (samples: StandbySample[]) => cache.record({
-    decision: negative(), samples, accountId: "cur", rosterFingerprint: ROSTER, generation: cache.generation, now: NOW,
+    decision: negative(), samples, accountId: "cur", rosterFingerprint: ROSTER, generation: cache.generation, requiredGroups: ["gemini"], now: NOW,
   });
   const reuseAt = (now: number) => cache.reuse({ now, accountId: "cur", rosterFingerprint: ROSTER, generation: cache.generation, decision: negative() });
   // b2's observation is already 60s old: freshness ends at NOW+TTL-60s (inclusive, same as isWindowUsable), not NOW+TTL.
@@ -146,7 +146,7 @@ test("R240 D-A2 wiring: evaluateAutoSwitch 在 live 探测前复用新鲜负向 
   assert.ok(cachedCall >= 0 && reuseCall > cachedCall, "negative cache reuse is evaluated from cachedCold before any live probe");
   assert.ok(probeGate > reuseCall && liveSample > probeGate, "fresh negative reuse returns before the full live probe gate");
   assert.ok(recordCall > liveSample, "only a completed live cold evaluation may record a fresh negative verdict");
-  assert.match(coldBranch.slice(liveSample, probeGate + 2800), /coldReclaimNegativeCache\.record\(\{[\s\S]*?decision:\s*liveCold,[\s\S]*?samples:\s*sampled,[\s\S]*?accountId:\s*currentAccountId,[\s\S]*?rosterFingerprint,[\s\S]*?generation:\s*coldCacheGeneration,[\s\S]*?now:\s*probeNow/, "record captures verdict, supporting samples, current account, captured roster fingerprint and cache generation");
+  assert.match(coldBranch.slice(liveSample, probeGate + 3000), /coldReclaimNegativeCache\.record\(\{[\s\S]*?decision:\s*liveCold,[\s\S]*?samples:\s*sampled,[\s\S]*?accountId:\s*currentAccountId,[\s\S]*?rosterFingerprint,[\s\S]*?generation:\s*coldCacheGeneration,[\s\S]*?requiredGroups:\s*liveCold\.requiredGroups,[\s\S]*?now:\s*probeNow/, "record captures verdict, supporting samples, current account, captured roster fingerprint, cache generation and requiredGroups");
   // Hard / idle-soft paths (low / exhausted) never consult or suppress on the negative cache.
   const afterCold = body.slice(lowStart);
   assert.doesNotMatch(afterCold, /coldReclaimNegativeCache\.reuse/, "low/exhausted decision exits must keep their own live/cached semantics untouched");

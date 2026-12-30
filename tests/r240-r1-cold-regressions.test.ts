@@ -93,14 +93,14 @@ test("R240 R1-M1 unit: reuse 必须同时匹配当前内部 generation、account
   assert.equal(typeof cache.generation, "number", "cache exposes monotonic invalidation generation");
   const generation = cache.generation;
   const roster = "roster-a";
-  cache.record({ decision: negative(), samples: [sample("b1"), sample("b2")], accountId: "cur", rosterFingerprint: roster, generation, now: NOW0 });
+  cache.record({ decision: negative(), samples: [sample("b1"), sample("b2")], accountId: "cur", rosterFingerprint: roster, generation, requiredGroups: ["gemini"], now: NOW0 });
   const ask = (over: Record<string, unknown> = {}) => cache.reuse({ now: NOW0 + 1000, accountId: "cur", rosterFingerprint: roster, generation, decision: negative(), ...over });
   assert.ok(ask());
   assert.equal(ask({ rosterFingerprint: "roster-b" }), null, "changed roster fingerprint must never reuse");
   assert.equal(ask({ accountId: "other" }), null);
   assert.equal(ask({ generation: generation + 1 }), null);
   // Missing/unsampled standby candidates block reuse even when the old entry itself is still fresh.
-  const helper = mod.hasUnsampledStandbyCandidate as (samples: readonly StandbySample[]) => boolean;
+  const helper = (samples: readonly StandbySample[]) => mod.hasUnsampledStandbyCandidate(samples, ["gemini"], NOW0) as boolean;
   assert.equal(helper([sample("b1"), sample("b2")]), false);
   assert.equal(helper([sample("b1"), { accountId: "new", email: "new@example.test", source: "skipped", skipReason: "no-quota" }]), true, "new no-quota candidate blocks");
   assert.equal(helper([sample("b1"), sample("b2", NOW0, { quota: undefined, source: "skipped", skipReason: "no-quota" })]), true);
@@ -116,7 +116,7 @@ test("R240 R1-S1 unit: clear() 递增失效代际，在飞旧 live 探测结束�
   assert.equal(typeof flightGeneration, "number", "clear() must be backed by an observable invalidation generation");
   const recordAt = (generation: number) => cache.record({
     decision: negative(), samples: [sample("b1", NOW0), sample("b2", NOW0)], accountId: "cur",
-    rosterFingerprint: "roster-a", generation, now: NOW0,
+    rosterFingerprint: "roster-a", generation, requiredGroups: ["gemini"], now: NOW0,
   });
   recordAt(flightGeneration);
   assert.ok(cache.reuse({ now: NOW0 + 1, accountId: "cur", rosterFingerprint: "roster-a", generation: flightGeneration, decision: negative() }));
@@ -132,7 +132,7 @@ test("R240 R1-S1 unit: clear() 递增失效代际，在飞旧 live 探测结束�
   recordAt(afterClear);
   assert.ok(cache.reuse({ now: NOW0 + 4, accountId: "cur", rosterFingerprint: "roster-a", generation: afterClear, decision: negative() }));
   // A non-negative completion is itself an invalidation event and advances the generation as well.
-  cache.record({ decision: negative({ action: "switch", switchMode: "cold-idle-reclaim", reasonCode: "cold-idle-reclaim" }), samples: [sample("b1", NOW0)], accountId: "cur", rosterFingerprint: "roster-a", generation: afterClear, now: NOW0 });
+  cache.record({ decision: negative({ action: "switch", switchMode: "cold-idle-reclaim", reasonCode: "cold-idle-reclaim" }), samples: [sample("b1", NOW0)], accountId: "cur", rosterFingerprint: "roster-a", generation: afterClear, requiredGroups: ["gemini"], now: NOW0 });
   assert.ok(cache.generation > afterClear);
   assert.equal(cache.reuse({ now: NOW0 + 5, accountId: "cur", rosterFingerprint: "roster-a", generation: cache.generation, decision: negative() }), null);
 });
@@ -146,10 +146,13 @@ test("R240 R1 wiring: 周期 syncAccounts 检测名册变化显式 clear，remov
   const syncEnd = source.indexOf("if (!exclusive && !authorization && !engine.inFlight)", syncStart);
   assert.ok(tickStart >= 0 && syncStart > tickStart && syncEnd > syncStart);
   const syncRegion = source.slice(syncStart, syncEnd);
-  assert.match(syncRegion, /await quotaStore\.syncAccounts\(\)\.catch\(\(\) => undefined\);/, "periodic sync preserved");
-  assert.match(syncRegion, /const rosterFingerprint = coldReclaimRosterFingerprint\(quotaStore\.accounts\(\)\);/, "periodic sync computes roster fingerprint");
-  assert.match(syncRegion, /if \(lastAccountRosterFingerprint !== null && rosterFingerprint !== lastAccountRosterFingerprint\)\s*\{?\s*coldReclaimNegativeCache\.clear\(\);/, "changed roster/auth metadata explicitly invalidates and advances generation");
-  assert.match(syncRegion, /lastAccountRosterFingerprint = rosterFingerprint;/, "observed roster snapshot updated");
+  assert.match(syncRegion, /await syncAccountsTracked\(\)\.catch\(\(\) => undefined\);/, "periodic sync goes through the single tracked wrapper (R2-O1)");
+  const trackedStart = source.indexOf("const syncAccountsTracked = async");
+  const trackedRegion = source.slice(trackedStart, source.indexOf("};", trackedStart) + 2);
+  assert.match(trackedRegion, /const synced = await quotaStore\.syncAccounts\(timeoutMs, outerSignal\);/, "tracked wrapper owns the real sync calls");
+  assert.match(trackedRegion, /const rosterFingerprint = coldReclaimRosterFingerprint\(synced\);/, "sync computes roster fingerprint");
+  assert.match(trackedRegion, /if \(lastAccountRosterFingerprint !== null && rosterFingerprint !== lastAccountRosterFingerprint\)\s*\{?\s*coldReclaimNegativeCache\.clear\(\);/, "changed roster/auth metadata explicitly invalidates and advances generation");
+  assert.match(trackedRegion, /lastAccountRosterFingerprint = rosterFingerprint;/, "observed roster snapshot updated");
   const removeStart = source.indexOf('} else if (input.action === "remove") {');
   const authorizeStart = source.indexOf('} else if (input.action === "authorize") {', removeStart);
   const removeRegion = source.slice(removeStart, authorizeStart);
@@ -165,9 +168,9 @@ test("R240 R1 wiring: 周期 syncAccounts 检测名册变化显式 clear，remov
   const evalBody = source.slice(evalStart, evalEnd);
   assert.match(evalBody, /const rosterFingerprint = coldReclaimRosterFingerprint\(quotaStore\.accounts\(\)\);/, "evaluation snapshots roster fingerprint");
   assert.match(evalBody, /const coldCacheGeneration = coldReclaimNegativeCache\.generation;/, "evaluation captures cache invalidation generation");
-  assert.match(evalBody, /!hasUnsampledStandbyCandidate\(cached\)/, "any skipped/no-quota standby candidate blocks negative-cache reuse");
+  assert.match(evalBody, /!hasUnsampledStandbyCandidate\(cached, cachedCold\.requiredGroups, now\)/, "any skipped/no-quota/partial required-group standby candidate blocks negative-cache reuse");
   assert.match(evalBody, /reusedCold = coldReclaimNegativeCache\.reuse\(\{\s*now, accountId: currentAccountId, generation: coldCacheGeneration, rosterFingerprint, decision: cachedCold,?\s*\}\);/, "reuse checks account+generation+roster+temporal freshness");
-  assert.match(evalBody, /coldReclaimNegativeCache\.record\(\{\s*decision: liveCold,\s*samples: sampled,\s*accountId: currentAccountId,\s*rosterFingerprint,\s*generation: coldCacheGeneration,\s*now: probeNow,?\s*\}\);/, "live record is bound to the captured roster+generation so stale in-flight completions cannot seed");
+  assert.match(evalBody, /coldReclaimNegativeCache\.record\(\{\s*decision: liveCold,\s*samples: sampled,\s*accountId: currentAccountId,\s*rosterFingerprint,\s*generation: coldCacheGeneration,\s*requiredGroups: liveCold\.requiredGroups,\s*now: probeNow,?\s*\}\);/, "live record is bound to the captured roster+generation+requiredGroups so stale in-flight completions cannot seed");
 });
 
 type Level = "weak" | "moderate" | "boost" | "strong" | "exhausted";

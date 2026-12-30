@@ -10,6 +10,10 @@
  * - 新鲜窗口复用既有 STANDBY_CACHE_MAX_AGE_MS（15 分钟），不新增用户配置项；
  * - 有效截止 = min(判定时刻 + 15 分钟, 每个支撑读数 observedAt + 15 分钟, 读数 resetAt 边界 - 1ms)，
  *   即“对应缓存仍新鲜”才可复用；读数缺失/被跳过/不可用/时钟回拨一律不缓存或失效；
+ * - R2-M1 record 与 reuse 共用唯一 coldReclaimStandbyFreshUntil 完整性/新鲜度校验：逐个备用候选要求
+ *   非 skipped/unavailable/forbidden/restricted、存在 quota、所有当前 requiredGroups 齐全、每组 w5h 与
+ *   weekly 均存在且 remaining 为有限数值、observedAt 有限并按 isWindowUsable(..., now, 15min) 可用；
+ *   任一缺 weekly/缺 requiredGroup/过期/NaN/Infinity 的部分快照都不得缓存或复用旧负缓存；
  * - 绑定当前账号、内部失效代际（generation）与完整候选名册指纹 rosterFingerprint：
  *   R1-M1 新增/删除/重授权/状态或元数据变化都会改变指纹；任何未命中配额缓存的 skipped/无配额候选
  *   由 hasUnsampledStandbyCandidate 单独阻断复用；
@@ -23,7 +27,7 @@
  */
 import { createHash } from "node:crypto";
 import type { ElectionDecision } from "./election.ts";
-import { STANDBY_CACHE_MAX_AGE_MS, type StandbySample } from "./quota-store.ts";
+import { STANDBY_CACHE_MAX_AGE_MS, isWindowUsable, type StandbySample } from "./quota-store.ts";
 
 /** 负向缓存复用既有的 15 分钟选号新鲜度边界（与候选缓存 fresh 窗口同源）。 */
 export const COLD_RECLAIM_NEGATIVE_CACHE_TTL_MS = STANDBY_CACHE_MAX_AGE_MS;
@@ -83,19 +87,61 @@ export function coldReclaimRosterFingerprint(accounts: readonly unknown[]): stri
 }
 
 /**
- * True when any standby candidate lacks a complete usable quota cache entry (new account / no-quota /
- * unavailable / restricted …). Such a candidate cannot be represented by cachedCold; reusing an older
- * negative keep would skip the live probe that could discover its fresh headroom.
+ * R2-M1 single shared integrity + freshness validator for standby quota samples.
+ * Returns the inclusive freshness deadline supported by every requiredGroup window of every sample,
+ * or null when any candidate is incomplete/unusable. Both record() and hasUnsampledStandbyCandidate()
+ * (reuse side) call this exact function with the current requiredGroups and evaluation `now`.
+ *
+ * A candidate is complete only when it is not skipped/unavailable/forbidden/restricted, has a quota,
+ * every requiredGroup exists, and BOTH w5h and weekly exist with finite remaining and observedAt and
+ * are usable under isWindowUsable(reading, now, STANDBY_CACHE_MAX_AGE_MS). QuotaStore accepts partial
+ * snapshots (e.g. only one window), so presence of some readings must never be mistaken for completeness.
  */
-export function hasUnsampledStandbyCandidate(samples: readonly StandbySample[]): boolean {
-  return samples.some((sample) =>
-    sample.source === "skipped" ||
-    sample.unavailability !== undefined ||
-    !sample.quota ||
-    sample.quota.forbidden ||
-    sample.quota.restricted ||
-    !sample.quota.groups.length,
-  );
+export function coldReclaimStandbyFreshUntil(
+  samples: readonly StandbySample[],
+  requiredGroups: readonly string[],
+  now: number,
+  maxAgeMs: number = STANDBY_CACHE_MAX_AGE_MS,
+): number | null {
+  if (!samples.length || !requiredGroups.length) return null;
+  let validUntil = now + maxAgeMs;
+  for (const sample of samples) {
+    if (sample.source === "skipped" || sample.unavailability !== undefined || !sample.quota) return null;
+    const quota = sample.quota;
+    if (quota.forbidden || quota.restricted) return null;
+    for (const groupId of requiredGroups) {
+      const group = quota.groups.find((candidate) => candidate.groupId === groupId);
+      if (!group) return null;
+      for (const reading of [group.w5h, group.weekly]) {
+        if (!reading) return null;
+        if (typeof reading.remaining !== "number" || !Number.isFinite(reading.remaining)) return null;
+        if (typeof reading.observedAt !== "number" || !Number.isFinite(reading.observedAt)) return null;
+        if (reading.resetAt !== null && !Number.isFinite(reading.resetAt)) return null;
+        if (!isWindowUsable(reading, now, maxAgeMs)) return null;
+        // isWindowUsable() already enforced inclusive now - observedAt <= maxAgeMs and reset freshness.
+        validUntil = Math.min(validUntil, reading.observedAt + maxAgeMs);
+        if (reading.resetAt !== null && reading.resetAt > reading.observedAt) {
+          validUntil = Math.min(validUntil, reading.resetAt - 1);
+        }
+      }
+    }
+  }
+  return Math.floor(validUntil);
+}
+
+/**
+ * Reuse-side completeness check: true when any standby candidate is missing/skipped/unavailable/
+ * restricted or its required quota windows are missing, non-finite or stale. Such a candidate cannot
+ * be represented by cachedCold; reusing an older negative keep would skip the live probe that could
+ * discover its fresh headroom. Delegates to the same validator used by record().
+ */
+export function hasUnsampledStandbyCandidate(
+  samples: readonly StandbySample[],
+  requiredGroups: readonly string[],
+  now: number,
+  maxAgeMs: number = STANDBY_CACHE_MAX_AGE_MS,
+): boolean {
+  return coldReclaimStandbyFreshUntil(samples, requiredGroups, now, maxAgeMs) === null;
 }
 
 export interface ColdReclaimNegativeEntry {
@@ -106,36 +152,6 @@ export interface ColdReclaimNegativeEntry {
   readonly recordedAt: number;
   /** Inclusive last timestamp at which the supporting readings are still fresh. */
   readonly validUntil: number;
-}
-
-/**
- * Freshness deadline supported by the readings behind a live cold verdict.
- * Returns null when any standby sample is skipped/unavailable/incomplete, or its readings are not usable.
- */
-function supportingFreshUntil(samples: readonly StandbySample[], now: number, ttlMs: number): number | null {
-  if (!samples.length) return null;
-  let validUntil = now + ttlMs;
-  let sawReading = false;
-  for (const sample of samples) {
-    if (sample.source === "skipped" || sample.unavailability || !sample.quota) return null;
-    const quota = sample.quota;
-    if (quota.forbidden || quota.restricted || !quota.groups.length) return null;
-    for (const group of quota.groups) {
-      for (const reading of [group.w5h, group.weekly]) {
-        if (!reading || reading.remaining === null || !Number.isFinite(reading.remaining)) return null;
-        if (!Number.isFinite(reading.observedAt) || reading.observedAt > now + 5_000) return null;
-        sawReading = true;
-        // Same inclusive freshness semantics as isWindowUsable(): now - observedAt <= ttlMs.
-        validUntil = Math.min(validUntil, reading.observedAt + ttlMs);
-        if (reading.resetAt !== null && Number.isFinite(reading.resetAt) && reading.resetAt > reading.observedAt) {
-          // isWindowUsable() rejects a reading once its reset boundary passed since observation.
-          if (reading.resetAt <= now) return null;
-          validUntil = Math.min(validUntil, reading.resetAt - 1);
-        }
-      }
-    }
-  }
-  return sawReading ? Math.floor(validUntil) : null;
 }
 
 export class ColdReclaimNegativeCache {
@@ -166,6 +182,7 @@ export class ColdReclaimNegativeCache {
     accountId: string;
     generation: number;
     rosterFingerprint: string;
+    requiredGroups: readonly string[];
     now: number;
     ttlMs?: number;
   }): boolean {
@@ -176,7 +193,7 @@ export class ColdReclaimNegativeCache {
       return false;
     }
     const ttlMs = input.ttlMs ?? COLD_RECLAIM_NEGATIVE_CACHE_TTL_MS;
-    const validUntil = supportingFreshUntil(input.samples, input.now, ttlMs);
+    const validUntil = coldReclaimStandbyFreshUntil(input.samples, input.requiredGroups, input.now, ttlMs);
     if (!input.rosterFingerprint || validUntil === null || validUntil < input.now) {
       this.clear();
       return false;
