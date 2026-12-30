@@ -1,6 +1,6 @@
 # 更新日志
 
-## Unreleased
+## v0.10.1（2026-12-30）
 
 - **R240（`D-A1` WinCred 邮箱缓存 TTL 与单飞优化 + `D-A2` 冷空闲归位负向缓存 15min 复用 + SDK `0.23.1` 对齐，分支 `feat/r240-ag-cache-0231`，基于 `origin/main == origin/dev == v0.10.0^{commit} == ba68baa53a25e802416544da0a71717198a49e9c`，隔离克隆 `artifacts/work-r240-ag/repo`，`package.json.version` 保持 `0.10.0`，仅推功能分支，不发版、不打 tag、不推 `main`/`dev`）**：
   - **`D-A1` 正向邮箱缓存 TTL 15s→120s 且写后零陈旧**：`server/wincred.ts` `readEmail` 正常正向成功缓存 TTL 放宽至 `120_000ms`（覆盖 30s 常规 tick，消除每轮 tick 必过期穿透）；`writeAccount` 仍先 `invalidateCache()` 并在 `verified` 后强制 `readEmail({force:true})` 刷新。新增 `#cacheEpoch` 代际与 `#readInFlight` 单飞：正常/`force` 并发调用共享同一在途 Promise，只拉起一次助手、结果一致；并发失败共享同一拒绝且只记一次失败退避。`invalidateCache()`/`writeAccount()` 递增代际并脱离旧在途读取，`writeAccount()` 在启动时与写入助手返回后（成功或失败）各轮换一次代际，写入期间并发启动的旧凭据读取同样被脱离、写后强制刷新绝不合流到旧观测；成功缓存、失败退避、`credentialAccess` 的结构化写入仅在代际仍匹配时生效——写前或写入期间发出的旧读取迟到返回只回给原调用方，绝不回填或覆盖新缓存/退避/会话态。
