@@ -1,6 +1,6 @@
 # 更新日志
 
-## Unreleased
+## v0.10.4（2026-12-31）
 
 - **R263（切号后未自动恢复额度耗尽会话 3 项根因统一根治，面向 v0.10.4；分支 `feat/r263-resume-fixes-0104`，基于 `origin/main == origin/dev == v0.10.3^{} == d9f7f3a86481bbf42bf4e726351c0e6030ae3ce2`，`package.json.version` 保持 `"0.10.3"`，仅推功能分支不发版/不打 tag/不推 `main`/`dev`）**：
   - **根治 1（`runtime/agy-bridge.mjs`，经 `npm run generate:runtime` 同步重建 `server/runtime-assets.generated.ts`）**：Paseo 0.23.1 内置 `antigravity-provider` 启用 `steerPendingPrompt: true` 时，新 `session/prompt` 到达会立即结束旧 `session/prompt` 并由新 prompt 接管输出。`parentReader` 仅在 `frame.method === "session/prompt"` 时参与同会话 prompt 并发排他，且只将更早被接替的 `existing.noticeExcluded = true`，不再永久毒化新接管的 `req`；`session/steer`、`session/set_config_option`、`session/set_mode` 等非 prompt 请求不再修改在途 prompt。`handleChildLine` 的 `session/update` 归属按同会话真实在途 prompt 数量判定：唯一时仅在 `!noticeExcluded` 下累加 `agent_message_chunk` 或遇非文本更新重置 `noticeText`；两个真实 prompt 同时在途重叠时清空全部重叠方 `noticeText`/`noticeOverflow` 不把模糊输出归属任何一方；旧 prompt 退出后新 prompt 成为唯一在途，后续输出恢复软额度末行转译 `-32042` + `emitQuotaStop` 与生成重试耗尽/`INVALID_ARGUMENT (code 400)` 透明自动续跑。桥接自动续跑自己扣住的外层占位以 `heldContinuationOuter` 标记且不参与真实在途计数，内层"继续"的额度/续跑回归 100% 不变；`session/cancel` 保持对所有在途请求置 `noticeExcluded=true`。
