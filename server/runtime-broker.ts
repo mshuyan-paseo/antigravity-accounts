@@ -3,7 +3,10 @@ import { chmod, mkdir, open, readdir, readFile, stat, unlink } from "node:fs/pro
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { sanitizeBridgeExitDiagnostic, type BridgeExitDiagnosticEvent } from "./bridge-exit-diagnostics.ts";
 import { hardenWindowsTokenFile } from "./windows-acl.ts";
+
+export type { BridgeExitDiagnosticEvent };
 
 export interface BridgeSnapshot {
   agentId: string | null;
@@ -151,6 +154,7 @@ export class RuntimeBroker {
   readonly #onBlockedPrompt?: (event: BlockedPromptEvent) => void;
   readonly #onAutoContinueEvent?: (event: AutoContinueEvent) => void;
   readonly #onOpenRetryEvent?: (event: OpenRetryEvent) => void;
+  readonly #onBridgeExitDiagnostic?: (event: BridgeExitDiagnosticEvent) => void;
   #server: Server | null = null;
   /**
    * 229-3/U3：构造即关闸（fail-closed），在 StateStore 完成加载分类前不向任何桥接放行；
@@ -170,6 +174,7 @@ export class RuntimeBroker {
       onBlockedPrompt?: (event: BlockedPromptEvent) => void;
       onAutoContinueEvent?: (event: AutoContinueEvent) => void;
       onOpenRetryEvent?: (event: OpenRetryEvent) => void;
+      onBridgeExitDiagnostic?: (event: BridgeExitDiagnosticEvent) => void;
     } = {},
   ) {
     this.dataDir = dataDir;
@@ -179,6 +184,7 @@ export class RuntimeBroker {
     this.#onBlockedPrompt = options.onBlockedPrompt;
     this.#onAutoContinueEvent = options.onAutoContinueEvent;
     this.#onOpenRetryEvent = options.onOpenRetryEvent;
+    this.#onBridgeExitDiagnostic = options.onBridgeExitDiagnostic;
     const suffix = `${process.pid}-${randomBytes(8).toString("hex")}`;
     this.address = process.platform === "win32"
       ? `\\\\.\\pipe\\paseo-agy-${suffix}`
@@ -564,6 +570,14 @@ export class RuntimeBroker {
             ...(typeof msg.reason === "string" && msg.reason.length <= 180 ? { reason: msg.reason } : {}),
           });
         }
+        return;
+      }
+      case "bridge-exit-diagnostic": {
+        const event = sanitizeBridgeExitDiagnostic(
+          { ...msg, bridgePid: existing.bridgePid },
+          existing.agentId,
+        );
+        if (event) this.#onBridgeExitDiagnostic?.(event);
         return;
       }
       case "exited": {

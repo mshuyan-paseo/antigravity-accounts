@@ -339,6 +339,64 @@ function sanitizeLogText(text, cap = 200) {
   const folded = redactPrivateText(String(text ?? ''), options).replace(/\s+/g, ' ').trim();
   return redactPrivateText(folded, options).replace(/\s+/g, ' ').trim();
 }
+const EXIT_DIAGNOSTIC_LOG_MAX_BYTES = 16 * 1024;
+const EXIT_DIAGNOSTIC_LOG_MAX_LINES = 20;
+const EXIT_DIAGNOSTIC_LOG_LINE_MAX_CHARS = 240;
+const EXIT_DIAGNOSTIC_LOG_TOTAL_MAX_CHARS = 3200;
+
+/**
+ * R260: bounded tail reader for the dying agy runtime log before unlink. Reads at most
+ * the last 16 KiB via open/stat/read (never the whole file), drops a partial leading line
+ * when truncated, keeps up to the last 20 non-empty lines redacted/capped via the shared
+ * sanitizeLogText funnel, and enforces a 3200-char total budget preferring the newest lines.
+ */
+async function readLogTailForDiagnostic(targetLogPath) {
+  if (!targetLogPath) return { logTailLines: [], logTailTruncated: false };
+  let handle;
+  try {
+    handle = await open(targetLogPath, 'r');
+    const { size } = await handle.stat();
+    if (size <= 0) return { logTailLines: [], logTailTruncated: false };
+    const start = Math.max(0, size - EXIT_DIAGNOSTIC_LOG_MAX_BYTES);
+    const byteTruncated = start > 0;
+    const buf = Buffer.alloc(size - start);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, start);
+    let rawLines = buf.subarray(0, bytesRead).toString('utf8').split(/\r?\n/);
+    if (byteTruncated && rawLines.length > 1) {
+      rawLines = rawLines.slice(1);
+    }
+    const nonEmpty = rawLines.map((l) => l.trim()).filter((l) => l.length > 0);
+    let truncated = byteTruncated;
+    let selected = nonEmpty;
+    if (selected.length > EXIT_DIAGNOSTIC_LOG_MAX_LINES) {
+      truncated = true;
+      selected = selected.slice(-EXIT_DIAGNOSTIC_LOG_MAX_LINES);
+    }
+    const sanitized = [];
+    for (const line of selected) {
+      const clean = sanitizeLogText(line, EXIT_DIAGNOSTIC_LOG_LINE_MAX_CHARS);
+      if (clean) sanitized.push(clean);
+    }
+    const kept = [];
+    let totalChars = 0;
+    for (let i = sanitized.length - 1; i >= 0; i--) {
+      const line = sanitized[i];
+      if (totalChars + line.length > EXIT_DIAGNOSTIC_LOG_TOTAL_MAX_CHARS) {
+        truncated = true;
+        break;
+      }
+      kept.push(line);
+      totalChars += line.length;
+    }
+    kept.reverse();
+    return { logTailLines: kept, logTailTruncated: truncated };
+  } catch {
+    return { logTailLines: [], logTailTruncated: false };
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 const MODEL_CONFIG_FAILURE_PATTERNS = [
   /failed to get model config:\s*(.+)/,
   /Failed to poll FetchAvailableModels:\s*(.+)/,
@@ -409,8 +467,11 @@ async function runPassthrough(resolvedPath) {
 }
 
 async function runAcp(resolvedPath) {
+  const bridgeStartedAt = Date.now();
   let ended = false;
   let closing = false;
+  let controlCloseRequested = false;
+  let parentEnded = false;
   let blocked = false;
   let initializing = true;
   let email = null;
@@ -427,12 +488,32 @@ async function runAcp(resolvedPath) {
   let pendingQuotaStop = null;
   let forceKillTimer = null;
   let signalReceived = false;
+  let receivedSignal = null;
+  let childExitCode = null;
+  let childExitSignal = null;
+  let childSpawnError = null;
+  let lastChildPid = null;
+  let exitSnapshot = null;
 
   const parentRequests = new Map();
   const childRequests = new Map();
   const terminals = new Set();
   const tools = new Set();
   const sessions = new Set();
+
+  const isBusy = () => parentRequests.size > 0 || childRequests.size > 0 || terminals.size > 0 || tools.size > 0;
+  function captureExitSnapshot() {
+    if (exitSnapshot) return;
+    exitSnapshot = {
+      wasBusy: isBusy(),
+      pendingParentRequests: parentRequests.size,
+      pendingChildRequests: childRequests.size,
+      activeTools: tools.size,
+      activeTerminals: terminals.size,
+      sessionCount: sessions.size,
+      parentEnded,
+    };
+  }
 
   const logDir = join(directory, 'agy-runtime-logs');
   await mkdir(logDir, { recursive: true, mode: 0o700 });
@@ -1080,7 +1161,7 @@ async function runAcp(resolvedPath) {
     const outerId = st.outerId;
     const wasBackoff = st.phase === 'backoff';
     clearOpenRetryState();
-    if (retryPhase) terminateChild(child, logPath);
+    if (retryPhase) terminateChild(child, signalReceived ? null : logPath);
     output({ jsonrpc: '2.0', id: outerId, error: { code: -32000, message: reason === 'closing' ? BLOCKED_MSG : '会话打开已取消。' } });
     publish();
     // backoff 期间旧子进程已终止且代号过期（close 被忽略），必须显式结束 bridge，
@@ -1144,6 +1225,10 @@ async function runAcp(resolvedPath) {
     const myLogPath = join(logDir, `${process.pid}-${childGen}-${randomUUID()}.log`);
     logPath = myLogPath;
     childGoneHandled = false;
+    childExitCode = null;
+    childExitSignal = null;
+    childSpawnError = null;
+    lastChildPid = null;
     // v0.7.13: a fresh child/log invalidates prior auth evidence; resume scanning.
     authEvidence = null;
     ensureAuthPoll();
@@ -1152,6 +1237,9 @@ async function runAcp(resolvedPath) {
       windowsHide: true,
     });
     child = proc;
+    if (typeof proc.pid === 'number' && Number.isSafeInteger(proc.pid) && proc.pid > 0) {
+      lastChildPid = proc.pid;
+    }
     proc.stdin.on('error', () => {});
     if (childReader) childReader.close();
     childReader = createInterface({ input: proc.stdout, crlfDelay: Infinity });
@@ -1162,7 +1250,7 @@ async function runAcp(resolvedPath) {
         return handleChildLine(line);
       }).catch(() => {});
     });
-    const onGone = (code) => {
+    const onGone = (code, signal, err) => {
       if (myGen !== childGen) {
         void unlink(myLogPath).catch(() => {});
         return;
@@ -1173,10 +1261,19 @@ async function runAcp(resolvedPath) {
         void handleOpenRetryChildExit();
         return;
       }
+      if (err) {
+        childExitCode = null;
+        childExitSignal = null;
+        childSpawnError = sanitizeLogText(err instanceof Error ? err.message : String(err), 180);
+      } else {
+        childExitCode = typeof code === 'number' ? code : null;
+        childExitSignal = typeof signal === 'string' && signal ? signal : null;
+      }
+      captureExitSnapshot();
       bridgeDone(code ?? 1);
     };
-    proc.once('error', () => onGone(1));
-    proc.once('close', (code) => onGone(code));
+    proc.once('error', (err) => onGone(1, null, err));
+    proc.once('close', (code, signal) => onGone(code, signal, null));
     return proc;
   }
 
@@ -1186,7 +1283,6 @@ async function runAcp(resolvedPath) {
     if (!ended && child && child.stdin.writable) child.stdin.write(text);
   };
 
-  const isBusy = () => parentRequests.size > 0 || childRequests.size > 0 || terminals.size > 0 || tools.size > 0;
   const currentState = () => ({
     type: 'state',
     agentId,
@@ -1229,6 +1325,7 @@ async function runAcp(resolvedPath) {
   function beginClose(expiresAt) {
     if (ended || closing) return;
     if (typeof expiresAt === 'number' && Date.now() >= expiresAt) return;
+    controlCloseRequested = true;
     closing = true;
     blocked = true;
     // v0.7.5：closing 保留自行中止作为兜底（正常流程 drain 就绪后才 closing，不应还有
@@ -1329,14 +1426,66 @@ async function runAcp(resolvedPath) {
 
   void connectGuard();
 
+  async function ensureControlSocketForExit(timeoutMs = 1_500) {
+    if (socket && !socket.destroyed && !socket.writableEnded && socket.writable) return true;
+    let endpoint;
+    try {
+      endpoint = JSON.parse(await readFile(join(directory, 'runtime-endpoint.json'), 'utf8'));
+    } catch {
+      return false;
+    }
+    if (endpoint?.version !== 1 || typeof endpoint.token !== 'string' || !/^[a-f0-9]{64}$/.test(endpoint.token)) {
+      return false;
+    }
+    if (typeof endpoint.address !== 'string' ||
+        (isWindows ? !endpoint.address.startsWith('\\\\.\\pipe\\paseo-agy-') : !endpoint.address.startsWith(`${directory}/agy-`))) {
+      return false;
+    }
+    return await new Promise((resolve) => {
+      let settled = false;
+      const conn = createConnection(endpoint.address);
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!ok) {
+          try { conn.destroy(); } catch {}
+        }
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref?.();
+      conn.once('error', () => finish(false));
+      conn.once('connect', () => {
+        socket = conn;
+        sendControl({
+          type: 'hello',
+          token: endpoint.token,
+          agentId,
+          bridgePid: process.pid,
+          childPid: lastChildPid,
+          email,
+          auth: authEvidence,
+          starting: initializing,
+          busy: Boolean(exitSnapshot?.wasBusy),
+          ready: Boolean(email && sessions.size > 0),
+          sessionIds: [...sessions],
+        });
+        finish(true);
+      });
+    });
+  }
+
   const parentReader = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-  let parentEnded = false;
   let resolveParentClosed;
   const parentClosed = new Promise((resolve) => { resolveParentClosed = resolve; });
   const markParentClosed = () => {
     if (parentEnded) return;
     parentEnded = true;
+    if (!ended && !controlCloseRequested && isBusy()) {
+      captureExitSnapshot();
+    }
     resolveParentClosed();
     // v0.7.4 G4：父进程断开时清理续跑（外层传输已不可用，仅清定时器与状态）。
     abortAllContinuations('parent-disconnected');
@@ -1348,11 +1497,13 @@ async function runAcp(resolvedPath) {
   parentReader.once('close', markParentClosed);
   process.stdin.once('end', markParentClosed);
 
-  // A3: SIGTERM/SIGINT 清洁退出——中止续跑与 open 重试、终止子进程、同步清理当前日志，
-  // 不留孤儿 agy / agy-runtime-logs。handler 在退出前移除；closing hold 期间收到信号时
-  // 直接解除等待，让 Paseo teardown 立即完成。
-  function handleTerminationSignal() {
+  // A3 + R260: SIGTERM/SIGINT 清洁退出——记录信号与退出前快照，中止续跑与 open 重试、
+  // 终止子进程；不在此抢先 unlinkSync(logPath)，改为由 runAcp 统一先读有界临终日志尾段再
+  // 清理 logPath，避免销毁现场日志。独立具名监听器在退出前精准 removeListener。
+  function handleTerminationSignal(sig) {
+    if (!receivedSignal) receivedSignal = sig;
     signalReceived = true;
+    captureExitSnapshot();
     if (!closing && !ended) {
       closing = true;
       blocked = true;
@@ -1361,14 +1512,15 @@ async function runAcp(resolvedPath) {
       sendControl({ type: 'closing' });
     }
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (child) terminateChild(child, logPath);
-    try { if (logPath) unlinkSync(logPath); } catch {}
+    if (child) terminateChild(child, null);
     resolveParentClosed();
-    process.removeListener('SIGTERM', handleTerminationSignal);
-    process.removeListener('SIGINT', handleTerminationSignal);
+    process.removeListener('SIGTERM', onSigTerm);
+    process.removeListener('SIGINT', onSigInt);
   }
-  process.on('SIGTERM', handleTerminationSignal);
-  process.on('SIGINT', handleTerminationSignal);
+  const onSigTerm = () => handleTerminationSignal('SIGTERM');
+  const onSigInt = () => handleTerminationSignal('SIGINT');
+  process.on('SIGTERM', onSigTerm);
+  process.on('SIGINT', onSigInt);
 
   parentReader.on('line', (line) => {
     let frame;
@@ -1716,6 +1868,7 @@ async function runAcp(resolvedPath) {
   ensureAuthPoll();
 
   const exitCode = await bridgeExit;
+  captureExitSnapshot();
   ended = true;
   if (pollTimer) clearInterval(pollTimer);
   if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -1724,6 +1877,49 @@ async function runAcp(resolvedPath) {
   abortAllContinuations('child-exited');
   if (openRetryState) clearOpenRetryState();
   if (childReader) childReader.close();
+
+  const closingBeforeExit = controlCloseRequested;
+  const parentEndedAtExit = exitSnapshot.parentEnded;
+  const wasBusy = exitSnapshot.wasBusy;
+  const unexpectedExit = !closingBeforeExit && !(
+    parentEndedAtExit &&
+    !wasBusy &&
+    childExitCode === 0 &&
+    !childExitSignal &&
+    !receivedSignal &&
+    !childSpawnError
+  );
+
+  if (unexpectedExit) {
+    await ensureControlSocketForExit();
+    const { logTailLines, logTailTruncated } = await readLogTailForDiagnostic(logPath);
+    sendControl({
+      type: 'bridge-exit-diagnostic',
+      agentId,
+      bridgePid: process.pid,
+      childPid: lastChildPid,
+      childGen,
+      uptimeMs: Math.max(0, Date.now() - bridgeStartedAt),
+      exitCode: signalReceived ? 0 : exitCode,
+      childExitCode,
+      childExitSignal,
+      childSpawnError,
+      signalReceived,
+      receivedSignal,
+      closing: closingBeforeExit,
+      parentEnded: parentEndedAtExit,
+      wasBusy,
+      pendingParentRequests: exitSnapshot.pendingParentRequests,
+      pendingChildRequests: exitSnapshot.pendingChildRequests,
+      activeTools: exitSnapshot.activeTools,
+      activeTerminals: exitSnapshot.activeTerminals,
+      sessionCount: exitSnapshot.sessionCount,
+      logTailLines,
+      logTailTruncated,
+      at: Date.now(),
+    });
+  }
+
   if (logPath) {
     for (let i = 0; i < 3; i++) {
       try { await unlink(logPath); break; } catch (error) {
@@ -1734,9 +1930,15 @@ async function runAcp(resolvedPath) {
   }
   // closeAll() treats this receipt as completion. Finish log cleanup before acknowledging.
   sendControl({ type: 'exited', agentId, bridgePid: process.pid });
-  try { socket?.end(); } catch {}
-  process.removeListener('SIGTERM', handleTerminationSignal);
-  process.removeListener('SIGINT', handleTerminationSignal);
+  const closingSocket = socket;
+  try {
+    if (closingSocket && !closingSocket.destroyed) {
+      if (closingSocket.writableEnded) closingSocket.unref?.();
+      else closingSocket.end(() => { try { closingSocket.unref?.(); } catch {} });
+    }
+  } catch {}
+  process.removeListener('SIGTERM', onSigTerm);
+  process.removeListener('SIGINT', onSigInt);
   if (closing && !parentEnded && !signalReceived) {
     // Keep the outer ACP stdio transport open until Paseo's intentional reload/session.close
     // closes stdin, preventing `[System Error] ACP transport closed unexpectedly`.

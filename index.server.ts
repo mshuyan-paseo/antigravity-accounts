@@ -14,6 +14,7 @@ import { scoreQuotaPhysics, type KResolver } from "./server/election-scoring.ts"
 import { AccountProvider } from "./server/account-provider.ts";
 import { createAuthorizationExpiry } from "./server/authorization-expiry.ts";
 import { ackBlockedPromptSpool, ackQuotaStopSpool, readBlockedPromptSpool, readQuotaStopSpool, writeQuotaStopSpool } from "./server/blocked-prompts.ts";
+import { BridgeExitDiagnosticStore } from "./server/bridge-exit-diagnostics.ts";
 import { ColdReclaimNegativeCache, coldReclaimRosterFingerprint, hasUnsampledStandbyCandidate } from "./server/cold-reclaim-cache.ts";
 import { createElectionLogGate } from "./server/election-log-gate.ts";
 import { awaitWithAbort } from "./server/await-with-abort.ts";
@@ -810,6 +811,8 @@ export default function contribute(server: PluginServerContext) {
       quotaStore.fetchAccountQuota(accountId, timeoutMs, { respectReadBackoff: true, signal }),
   });
 
+  const bridgeExitDiagnostics = new BridgeExitDiagnosticStore(dataDir);
+
   const broker = new RuntimeBroker(dataDir, {
     onChanged: notifySubscribers,
     onBlockedPrompt: () => {
@@ -832,6 +835,11 @@ export default function contribute(server: PluginServerContext) {
       // reason 已由桥接层严格脱敏，不含凭据与邮箱。
       // AG-07：recovered/completed/retry 走 stdout info，仅 failed 走 warn。
       emitPluginLog(openRetryLogChannel(event), "[antigravity-accounts] open-retry " + JSON.stringify(event));
+    },
+    onBridgeExitDiagnostic: (event) => {
+      // R260：异常退出诊断实时写入 warn 级插件日志并异步持久化最近 20 条脱敏 JSONL 供重启后回查。
+      emitPluginLog("warn", "[antigravity-accounts] bridge-exit-diagnostic " + JSON.stringify(event));
+      void bridgeExitDiagnostics.record(event).catch((error) => logAsyncFailure("bridge exit diagnostic persist failed", error));
     },
     onPokeQuotaCheck: (event) => {
       if (disposed || !launchManaged()) return;
