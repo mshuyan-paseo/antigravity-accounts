@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight, isSessionBusy, isTimelineTruncated, isTurnOutputEntry, matchesBlockedPromptTimelineEntry, timelineEntryMessageId, timelineHasMessageId, timelineTurnConsumed, type AgentDetail, type ManagedSessionSummary, type TimelineTail, type TimelineTailOptions } from "./paseo-client.ts";
@@ -34,9 +34,17 @@ const GATE_BLOCKED_ROLLBACK_ERROR = "闸门拒绝消息时间戳晚于当前系�
 const GATE_BLOCKED_ORIGINAL_ID_MAX = 256;
 const QUOTA_NOTICE_CONFIRM_THRESHOLD = 0.05;
 
-/** R263/R1-M4: every raw agentId/blockedId/turnId written to a gate-blocked log goes through the shared sanitizer. */
+const SAFE_OPAQUE_LOG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/**
+ * R263/R2-M4: every raw agentId/blockedId/turnId written to a gate-blocked log goes through a
+ * strict opaque-id allowlist + domain-separated SHA-256 short digest. Plain UUIDs/short IDs stay
+ * readable; anything containing path separators, dots, colons, '@', whitespace or other characters
+ * (home/non-home/UNC/POSIX/relative paths, emails, URLs, prose) is irreversibly replaced by
+ * `id#<12 hex>` so no original character can leak while same-id correlation is preserved.
+ */
 function gateBlockedLogId(value: string): string {
-  return sanitizeLogText(value, { maxLength: 128, truncationMarker: "" });
+  if (SAFE_OPAQUE_LOG_ID_RE.test(value)) return value;
+  return `id#${createHash("sha256").update("paseo.agy.log-id\0").update(value).digest("hex").slice(0, 12)}`;
 }
 
 const DISPATCH_CHECK_TIMEOUT_MS = 60_000;

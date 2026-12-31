@@ -439,7 +439,11 @@ function parsePaseoTagMessageId(attributes: string): { ok: boolean; messageId?: 
       while (i < n && !isPaseoTagWhitespace(attributes[i])) i++;
       value = attributes.slice(valueStart, i);
     }
-    if (name === "message-id" && found === undefined) found = value;
+    if (name === "message-id") {
+      // R263/R2-S1: duplicate message-id attributes make the tag malformed; never silently keep the first.
+      if (found !== undefined) return { ok: false };
+      found = value;
+    }
   }
   return { ok: true, ...(found ? { messageId: found } : {}) };
 }

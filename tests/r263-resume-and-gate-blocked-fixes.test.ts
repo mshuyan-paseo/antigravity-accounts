@@ -15,6 +15,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1286,10 +1287,16 @@ test("R263-R1-M3: pruneStaleResumes 单一权威——闸门拒发零输出裸 u
   });
 });
 
-test("R263-R1-M4: 新增陈旧清理与相邻 gate-blocked 日志的 agentId/blockedId 统一经共享脱敏漏斗（邮箱/Windows/POSIX 路径零泄漏）", async () => {
+test("R263-R1-M4: 新增陈旧清理与相邻 gate-blocked 日志的 agentId/blockedId 一律不透明标识白名单或域分离摘要（六类路径/邮箱零原文回显）", async () => {
+  const expectedLogId = (value: string): string =>
+    `id#${createHash("sha256").update("paseo.agy.log-id\0").update(value).digest("hex").slice(0, 12)}`;
   const identities = [
-    { label: "win", agentId: "C:\\Users\\alice\\project\\agent-1", blockedId: "alice@example.test" },
-    { label: "posix", agentId: "/home/alice/project/agent-1", blockedId: "leak.user@example.test" },
+    { label: "win-home", agentId: "C:\\Users\\alice\\project\\agent-1", blockedId: "alice@example.test", tokens: ["alice", "Users", "project"] },
+    { label: "posix-home", agentId: "/home/alice/project/agent-1", blockedId: "leak.user@example.test", tokens: ["alice", "home", "project", "leak.user", "example.test"] },
+    { label: "win-drive", agentId: "D:\\work\\alice\\agent-1", blockedId: "ops.user@example.test", tokens: ["work", "alice", "ops.user", "example.test"] },
+    { label: "unc", agentId: "\\\\server\\share\\alice\\agent-1", blockedId: "unc.user@example.test", tokens: ["server", "share", "alice", "unc.user", "example.test"] },
+    { label: "posix-opt", agentId: "/opt/agents/alice/worker-1", blockedId: "opt.user@example.test", tokens: ["opt", "agents", "alice", "opt.user", "example.test"] },
+    { label: "relative", agentId: "relative/path/alice-agent", blockedId: "rel.user@example.test", tokens: ["relative", "path", "alice-agent", "rel.user", "example.test"] },
   ];
   const markers: Record<string, string> = {
     stale: "gate-blocked stale dropped",
@@ -1344,11 +1351,19 @@ test("R263-R1-M4: 新增陈旧清理与相邻 gate-blocked 日志的 agentId/blo
           assert.equal(logs.length, 1, `${scenario}/${identity.label}: 应记录一条对应 gate-blocked 日志`);
           const log = logs[0]!;
           const payload = JSON.parse(log.slice(log.indexOf("{")));
-          assert.equal(log.includes("alice"), false, `${scenario}/${identity.label}: Windows/POSIX 原始路径片段绝不能出现在日志`);
-          assert.equal(log.includes("example.test"), false, `${scenario}/${identity.label}: 原始邮箱域名绝不能出现在日志`);
-          assert.equal(log.includes(identity.blockedId), false, `${scenario}/${identity.label}: 原始邮箱形状 blockedId 绝不能出现在日志`);
-          assert.ok(!String(payload.agentId).includes("alice"), `${scenario}/${identity.label}: 日志 agentId 必须已遮罩路径`);
-          assert.ok(!String(payload.blockedId).includes("@") && !String(payload.blockedId).includes("example.test"), `${scenario}/${identity.label}: 日志 blockedId 必须已遮罩邮箱`);
+          const expectedAgent = expectedLogId(identity.agentId);
+          const expectedBlocked = expectedLogId(identity.blockedId);
+          assert.match(expectedAgent, /^id#[0-9a-f]{12}$/);
+          assert.match(expectedBlocked, /^id#[0-9a-f]{12}$/);
+          assert.equal(payload.agentId, expectedAgent, `${scenario}/${identity.label}: 路径形态 agentId 必须输出域分离 12 位摘要`);
+          assert.equal(payload.blockedId, expectedBlocked, `${scenario}/${identity.label}: 邮箱形态 blockedId 必须输出域分离 12 位摘要`);
+          assert.equal(log.includes(identity.agentId), false, `${scenario}/${identity.label}: 原始 agentId 全文绝不能回显`);
+          assert.equal(log.includes(identity.blockedId), false, `${scenario}/${identity.label}: 原始 blockedId 全文绝不能回显`);
+          for (const token of identity.tokens) {
+            assert.equal(log.includes(token), false, `${scenario}/${identity.label}: 原始片段 ${token} 绝不能在日志任何位置回显`);
+          }
+          assert.equal(/[\\/:@\s.]/.test(String(payload.agentId)), false, `${scenario}/${identity.label}: 摘要标识不得保留路径/空白/点号原文字符`);
+          assert.equal(/[\\/:@\s.]/.test(String(payload.blockedId)), false, `${scenario}/${identity.label}: 摘要标识不得保留邮箱原文字符`);
           assert.deepEqual(acked, [file], `${scenario}/${identity.label}: 处理完成后 ack 清理`);
         } finally {
           console.warn = originalWarn;
@@ -1426,6 +1441,29 @@ test("R263-R1-S1: extractTrailingPaseoMessageMeta 引号感知严格尾标签扫
   assert.equal(pairedMeta.matched, true);
   assert.equal(pairedMeta.messageId, "real");
   assert.equal(pairedMeta.bodyText, `示例 <paseo-message kind="x">inner</paseo-message> 结束`);
+});
+
+test("R263-R2-S1: 同一 <paseo-message/> 标签出现多个 message-id 属性时严格按畸形拒绝", () => {
+  const extract = pc.extractTrailingPaseoMessageMeta;
+  const body = "重复 message-id 畸形标签正文";
+  for (const [label, tag] of [
+    ["双引号重复", '<paseo-message kind="agent_errored" message-id="first" message-id="second"/>'],
+    ["单双引号重复", "<paseo-message message-id='one' kind=\"agent_message\" message-id=\"two\"/>"],
+    ["含空值重复", '<paseo-message message-id="" message-id="second"/>'],
+    ["空值后重复空值", '<paseo-message message-id="" message-id=""/>'],
+  ] as const) {
+    const input = `${body}\n\n${tag}`;
+    const meta = extract(input);
+    assert.equal(meta.matched, false, `${label}: 重复 message-id 必须拒绝，不得静默取第一个`);
+    assert.equal(meta.messageId, undefined, `${label}: 畸形标签不得返回任何 ID`);
+    assert.equal(meta.bodyText, input, `${label}: 未命中时原文保持不变`);
+  }
+  // 引号值内部出现 message-id 文本不算属性重复；单个真实 message-id 仍正常解析。
+  const control = `${body}\n\n<paseo-message label="message-id='fake' inside" message-id="real"/>`;
+  const controlMeta = extract(control);
+  assert.equal(controlMeta.matched, true);
+  assert.equal(controlMeta.messageId, "real");
+  assert.equal(controlMeta.bodyText, body);
 });
 
 test("R263-R1-S2: matchesBlockedPromptTimelineEntry 通知 ID 冲突直接拒绝，仅任一方缺 ID 时才回退正文精确比对", () => {
