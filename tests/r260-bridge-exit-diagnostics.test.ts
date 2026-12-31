@@ -703,27 +703,27 @@ test("R260 wiring: index.server.ts 实例化 BridgeExitDiagnosticStore 并在 on
 });
 
 test("R260 R2 M1: 桥接层 sanitizeLogText 在 240/180 字符截断边界前完成公网 IPv4 脱敏（保留 127.0.0.1），截断落在 IPv4 中间零片段泄漏", { timeout: 20_000 }, async (t) => {
-  // 1. Direct bridge sanitizeLogText verification across both 240-char and 180-char truncation boundaries.
+  // 1. Direct bridge sanitizeExitDiagnosticText verification across both 240-char and 180-char truncation boundaries.
   const shared = await import(pathToFileURL(join(repoRoot, "runtime", "private-text-redaction.mjs")).href) as {
     redactPrivateText: (text: string, options: Record<string, unknown>) => string;
   };
   const bridgeSource = await readFile(join(repoRoot, "runtime", "agy-bridge.mjs"), "utf8");
-  const start = bridgeSource.indexOf("function redactDiagnostic(");
-  const sanitizeStart = bridgeSource.indexOf("function sanitizeLogText(");
-  const bridgeFns = bridgeSource.slice(start, bridgeSource.indexOf("\n}", sanitizeStart) + 2);
+  const start = bridgeSource.indexOf("function sanitizeExitDiagnosticText(");
+  assert.ok(start >= 0, "sanitizeExitDiagnosticText must be defined in runtime/agy-bridge.mjs");
+  const bridgeFn = bridgeSource.slice(start, bridgeSource.indexOf("\n}", start) + 2);
   const sandbox: {
     homedir: () => string;
     process: { platform: string };
     redactPrivateText: typeof shared.redactPrivateText;
-    result?: { sanitizeLogText: (text: string, cap?: number) => string };
+    result?: { sanitizeExitDiagnosticText: (text: string, cap?: number) => string };
   } = {
     homedir,
     process: { platform: process.platform },
     redactPrivateText: shared.redactPrivateText,
     result: undefined,
   };
-  runInNewContext(`${bridgeFns}\nresult = { sanitizeLogText };`, sandbox);
-  const bridgeSanitize = sandbox.result!.sanitizeLogText;
+  runInNewContext(`${bridgeFn}\nresult = { sanitizeExitDiagnosticText };`, sandbox);
+  const bridgeSanitize = sandbox.result!.sanitizeExitDiagnosticText;
 
   for (const cap of [240, 180]) {
     const padUnit = "log ";
@@ -992,28 +992,28 @@ test("R260 R2 O1/S2: 桥接层与服务端脱敏前清理不可打印控制字�
   assert.equal(CONTROL_RE.test(sanitized!.logTailLines.join("\n")), false, `server logTailLines leaked control chars: ${JSON.stringify(sanitized!.logTailLines)}`);
   assert.ok(sanitized!.logTailLines[0]!.includes("clean-tail"));
 
-  // 2. Bridge-side sanitizeLogText also strips control characters before redaction/capping.
+  // 2. Bridge-side sanitizeExitDiagnosticText also strips control characters before redaction/capping.
   const shared = await import(pathToFileURL(join(repoRoot, "runtime", "private-text-redaction.mjs")).href) as {
     redactPrivateText: (text: string, options: Record<string, unknown>) => string;
   };
   const bridgeSource = await readFile(join(repoRoot, "runtime", "agy-bridge.mjs"), "utf8");
-  const start = bridgeSource.indexOf("function redactDiagnostic(");
-  const sanitizeStart = bridgeSource.indexOf("function sanitizeLogText(");
-  const bridgeFns = bridgeSource.slice(start, bridgeSource.indexOf("\n}", sanitizeStart) + 2);
+  const start = bridgeSource.indexOf("function sanitizeExitDiagnosticText(");
+  assert.ok(start >= 0, "sanitizeExitDiagnosticText must be defined in runtime/agy-bridge.mjs");
+  const bridgeFn = bridgeSource.slice(start, bridgeSource.indexOf("\n}", start) + 2);
   const sandbox: {
     homedir: () => string;
     process: { platform: string };
     redactPrivateText: typeof shared.redactPrivateText;
-    result?: { sanitizeLogText: (text: string, cap?: number) => string };
+    result?: { sanitizeExitDiagnosticText: (text: string, cap?: number) => string };
   } = {
     homedir,
     process: { platform: process.platform },
     redactPrivateText: shared.redactPrivateText,
     result: undefined,
   };
-  runInNewContext(`${bridgeFns}\nresult = { sanitizeLogText };`, sandbox);
-  const bridgeClean = sandbox.result!.sanitizeLogText("line\x00with\x07ansi\x1b[31m\x1f\x7fend", 240);
-  assert.equal(CONTROL_RE.test(bridgeClean), false, `bridge sanitizeLogText leaked control chars: ${JSON.stringify(bridgeClean)}`);
+  runInNewContext(`${bridgeFn}\nresult = { sanitizeExitDiagnosticText };`, sandbox);
+  const bridgeClean = sandbox.result!.sanitizeExitDiagnosticText("line\x00with\x07ansi\x1b[31m\x1f\x7fend", 240);
+  assert.equal(CONTROL_RE.test(bridgeClean), false, `bridge sanitizeExitDiagnosticText leaked control chars: ${JSON.stringify(bridgeClean)}`);
   assert.ok(bridgeClean.includes("line") && bridgeClean.includes("end"));
 
   // 3. S2 structural contract on ensureControlSocketForExit: persistent error listener + conn.resume().

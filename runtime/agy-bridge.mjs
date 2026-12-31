@@ -319,13 +319,31 @@ function redactDiagnostic(text, maxLength = 180) {
   return redactPrivateText(folded, options).replace(/\s+/g, ' ').trim();
 }
 
-// 派单 100-C AG-2 / AG-R1 / R260-R2：bridge 顶层 catch stderr 与退出诊断日志级漏斗，
-// 委托同一共享模块：mode='home' 仅主目录类整段归一 ~（非主目录保留排障）；凭据 [REDACTED]、
-// 邮箱 <email>、公网 IPv4 [ip-redacted]（保留 127.0.0.1）；先剥离不可打印控制字符再脱敏，
-// 最后由母版 maxLength 安全截断（省略号计入 cap，不劈开占位或公网 IPv4 片段）。
+// 派单 100-C AG-2 / AG-R1：bridge 顶层 catch stderr 日志级漏斗，委托同一共享模块：
+// mode='home' 仅主目录类整段归一 ~（非主目录保留排障）；凭据 [REDACTED]、邮箱 <email>；
+// 先脱敏后限长，由母版 maxLength 在最后安全截断（省略号计入 cap，不劈开占位）。
 function sanitizeLogText(text, cap = 200) {
   // 与 redactDiagnostic 同一 213-M 生成模块；先完整脱敏（含句末标点邮箱、长本地部/
-  // 长域名标签与公网 IPv4）再按既有 cap+省略号契约截断，绝不先截断后补救。
+  // 长域名标签）再按既有 200 字+省略号契约截断，绝不先截断后补救。
+  const options = {
+    mode: 'home',
+    homeDirs: [homedir()],
+    homePlaceholder: '~',
+    redactEmails: true,
+    emailPlaceholder: '<email>',
+    credentialPlaceholder: '[REDACTED]',
+    maxLength: cap,
+    truncationMarker: '…',
+  };
+  // R141 r15: 与显示级同一折行固定点处理——折叠后的单行结果再过一次幂等共享漏斗。
+  const folded = redactPrivateText(String(text ?? ''), options).replace(/\s+/g, ' ').trim();
+  return redactPrivateText(folded, options).replace(/\s+/g, ' ').trim();
+}
+
+// R260 (R2-M1/M1/O1)：专用于异常退出诊断（临终日志尾段与 childSpawnError）的独立漏斗，
+// 保持既有 sanitizeLogText 契约与 9,421 条共享向量逐字兼容不变；在此独立承担不可打印控制
+// 字符清理与截断前公网 IPv4 脱敏（保留 127.0.0.1），防止 240/180 字截断劈开公网 IPv4。
+function sanitizeExitDiagnosticText(text, cap = 240) {
   const options = {
     mode: 'home',
     homeDirs: [homedir()],
@@ -337,8 +355,6 @@ function sanitizeLogText(text, cap = 200) {
     maxLength: cap,
     truncationMarker: '…',
   };
-  // R260 O1：脱敏前剥离/替换不可打印控制字符，提升诊断日志可读性；
-  // R141 r15：与显示级同一折行固定点处理——折叠后的单行结果再过一次幂等共享漏斗。
   const cleaned = String(text ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ');
   const folded = redactPrivateText(cleaned, options).replace(/\s+/g, ' ').trim();
   return redactPrivateText(folded, options).replace(/\s+/g, ' ').trim();
@@ -352,7 +368,7 @@ const EXIT_DIAGNOSTIC_LOG_TOTAL_MAX_CHARS = 3200;
  * R260: bounded tail reader for the dying agy runtime log before unlink. Reads at most
  * the last 16 KiB via open/stat/read (never the whole file), drops a partial leading line
  * when truncated, keeps up to the last 20 non-empty lines redacted/capped via the shared
- * sanitizeLogText funnel, and enforces a 3200-char total budget preferring the newest lines.
+ * sanitizeExitDiagnosticText funnel, and enforces a 3200-char total budget preferring the newest lines.
  */
 async function readLogTailForDiagnostic(targetLogPath) {
   if (!targetLogPath) return { logTailLines: [], logTailTruncated: false };
@@ -378,7 +394,7 @@ async function readLogTailForDiagnostic(targetLogPath) {
     }
     const sanitized = [];
     for (const line of selected) {
-      const clean = sanitizeLogText(line, EXIT_DIAGNOSTIC_LOG_LINE_MAX_CHARS);
+      const clean = sanitizeExitDiagnosticText(line, EXIT_DIAGNOSTIC_LOG_LINE_MAX_CHARS);
       if (clean) sanitized.push(clean);
     }
     const kept = [];
@@ -1280,7 +1296,7 @@ async function runAcp(resolvedPath) {
       if (err) {
         childExitCode = null;
         childExitSignal = null;
-        childSpawnError = sanitizeLogText(err instanceof Error ? err.message : String(err), 180);
+        childSpawnError = sanitizeExitDiagnosticText(err instanceof Error ? err.message : String(err), 180);
       } else {
         childExitCode = typeof code === 'number' ? code : null;
         childExitSignal = typeof signal === 'string' && signal ? signal : null;

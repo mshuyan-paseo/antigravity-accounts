@@ -14,6 +14,7 @@
     - **S2（退出兜底连接监听纪律）**：`runtime/agy-bridge.mjs` `ensureControlSocketForExit()` 改为持续 `conn.on('error', ...)` 并在 `'connect'` 后调用 `conn.resume()` 消费服务端回帧。
     - **O1（控制字符清理）**：`runtime/agy-bridge.mjs` `sanitizeLogText` 与 `server/bridge-exit-diagnostics.ts` `sanitizeDiagnosticLine` 在脱敏前先替换不可打印控制字符（`/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g`），提升诊断可读性。
     - **R2 先红后绿**：在 `337c502` 基线上新增 4 条回归（M1 240/180 截断边界 IPv4、M2 open-retry 耗尽 `exit(42)` 保留退出码与临终日志、S1 `existing.agentId` 防伪造、O1/S2 控制字符清理与连接监听），红基线 `14 tests / 10 pass / 4 fail`（仓外 `logs/red-r260-r2.log`），修复并重建嵌入资产后 `14/14 pass`。
+  - **R2 复审唯一收口（R2-M1，在 `73b6ee1` 之上普通追加 1 笔提交）**：将 `runtime/agy-bridge.mjs` 原 `sanitizeLogText(text, cap = 200)` 原样还原至 `v0.10.2` 实现以保持 `tests/path-redaction-vectors.test.ts` 9,421 条向量逐字兼容（`9421/9421 pass`）；紧随其后新增退出诊断专用独立函数 `sanitizeExitDiagnosticText(text, cap = 240)` 承载 O1 控制字符清理与 M1 截断前公网 IPv4 脱敏（保留 `127.0.0.1`），仅由 `readLogTailForDiagnostic` 与 `childSpawnError` 两处调用；同步 `npm run generate:runtime` 重建 `server/runtime-assets.generated.ts` 并将 `tests/r260-bridge-exit-diagnostics.test.ts` 两处 `vm` 提取目标切至 `sanitizeExitDiagnosticText`。
 
 ## v0.10.2（2026-12-30）
 
