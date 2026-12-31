@@ -153,6 +153,12 @@ export interface TimelineEntry {
   turnId?: string | null;
   seqEnd: number;
   timestamp?: string;
+  /**
+   * R263 (Paseo 0.23.1): cross-session notification entries may also carry the provider message
+   * identity and the full provider prompt text (including the trailing <paseo-message .../> tag).
+   */
+  providerMessageId?: string;
+  providerPromptText?: string;
   item: {
     type: string;
     clientMessageId?: string;
@@ -161,6 +167,8 @@ export interface TimelineEntry {
     name?: string;
     /** v0.7.3: user_message text — authoritative content comparison for gate-blocked redelivery. */
     text?: string;
+    /** R263 (Paseo 0.23.1): paseo-agent-message tool_call detail payload. */
+    detail?: { type?: string; text?: string; label?: string };
   };
 }
 
@@ -292,7 +300,11 @@ function modelOf(provider: string, model: unknown): string | undefined {
 
 /**
  * Checks whether any newer turn (initiated by human, subagent, or follow-up) appeared after `turnId`,
- * or whether the user sent a newer message than `lastUserMessageAt`.
+ * or whether the user sent a newer message than `lastUserMessageAt`. R263: a later turn only counts
+ * when it actually produced output (assistant_message / reasoning / real tool_call / turn_completed).
+ * A gate-rejected Paseo 0.23.x cross-session notification turn leaves only a zero-output tool_call
+ * shell (`paseo-agent-message:*`) plus a turnId:null system error and must NOT discard a pending
+ * quota-notice/quota-error resume.
  */
 export function hasNewActivityAfterTurn(
   tail: TimelineTail,
@@ -308,23 +320,118 @@ export function hasNewActivityAfterTurn(
   if (idx === -1) return false;
   for (let i = idx + 1; i < tail.entries.length; i++) {
     const entry = tail.entries[i]!;
-    if (entry.turnId && entry.turnId !== turnId) return true;
+    if (entry.turnId && entry.turnId !== turnId && isTurnOutputEntry(entry)) return true;
+  }
+  return false;
+}
+
+/** R263: shared identity prefix of Paseo 0.23.x cross-session notification tool_call entries. */
+const PASEO_AGENT_MESSAGE_PREFIX = "paseo-agent-message:";
+
+/**
+ * R263 single authority: Paseo 0.23.x records cross-session notifications (agent_message /
+ * agent_finished / agent_errored / agent_closed) as tool_call items. `agent_message` is the
+ * historical name-only contract; all notification names carry the `paseo-agent-message:` callId prefix.
+ */
+export function isPaseoAgentMessageToolCall(item: TimelineEntry["item"] | null | undefined): boolean {
+  if (!item || item.type !== "tool_call") return false;
+  return (typeof item.callId === "string" && item.callId.startsWith(PASEO_AGENT_MESSAGE_PREFIX)) || item.name === "agent_message";
+}
+
+/**
+ * R263 single authority: does this timeline entry prove a turn actually produced/consumed output?
+ * Cross-session notification tool_call entries are inputs/echoes, never assistant output.
+ */
+export function isTurnOutputEntry(entry: TimelineEntry): boolean {
+  const type = entry.item.type;
+  if (type === "assistant_message" || type === "reasoning" || type === "turn_completed") return true;
+  return type === "tool_call" && !isPaseoAgentMessageToolCall(entry.item);
+}
+
+export interface TrailingPaseoMessageMeta {
+  /** The message-id attribute of the trailing <paseo-message .../> tag, when present and non-empty. */
+  messageId?: string;
+  /** The record text with the trailing tag (and its surrounding separator whitespace) stripped. */
+  bodyText: string;
+}
+
+const TRAILING_PASEO_MESSAGE_TAG_RE = /[ \t\r\n]*<paseo-message\b[^>]*\/>[ \t\r\n]*$/u;
+const PASEO_MESSAGE_ID_ATTR_RE = /\bmessage-id\s*=\s*(?:"([^"]*)"|'([^']*)')/u;
+
+/**
+ * R263: parse only a self-closing <paseo-message .../> tag strictly anchored at the very end of the
+ * text (surrounding whitespace/newlines allowed). References in the middle of prose never match.
+ */
+export function extractTrailingPaseoMessageMeta(text: string): TrailingPaseoMessageMeta {
+  if (typeof text !== "string") return { messageId: undefined, bodyText: "" };
+  const match = TRAILING_PASEO_MESSAGE_TAG_RE.exec(text);
+  if (!match) return { messageId: undefined, bodyText: text };
+  const idMatch = PASEO_MESSAGE_ID_ATTR_RE.exec(match[0]);
+  const rawId = idMatch ? (idMatch[1] ?? idMatch[2] ?? "") : "";
+  return { messageId: rawId || undefined, bodyText: text.slice(0, match.index) };
+}
+
+/**
+ * R263 single authority for timeline message identity: user_message uses clientMessageId ?? messageId;
+ * Paseo agent-message tool_call strips the authoritative prefix from callId, falling back to
+ * providerMessageId when the callId carries no usable id.
+ */
+export function timelineEntryMessageId(entry: TimelineEntry): string | undefined {
+  const item = entry.item;
+  if (item.type === "user_message") return item.clientMessageId ?? item.messageId;
+  if (isPaseoAgentMessageToolCall(item)) {
+    if (typeof item.callId === "string" && item.callId.startsWith(PASEO_AGENT_MESSAGE_PREFIX)) {
+      const stripped = item.callId.slice(PASEO_AGENT_MESSAGE_PREFIX.length);
+      if (stripped) return stripped;
+    }
+    return typeof entry.providerMessageId === "string" && entry.providerMessageId ? entry.providerMessageId : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * R263 single authority: does a timeline entry describe the gate-rejected message recorded in a
+ * blocked-prompts spool record? Supports both classic user_message entries and Paseo 0.23.x
+ * cross-session notification tool_call entries using only deterministic, authoritative evidence:
+ * ① originalMessageId equals the entry's timeline message id; ② the record's trailing
+ * <paseo-message message-id="..."/> equals it; ③ providerPromptText equals the full record text;
+ * ④ plain_text detail.text equals either the full record text or its tag-stripped body.
+ */
+export function matchesBlockedPromptTimelineEntry(
+  entry: TimelineEntry,
+  recordText: string,
+  originalMessageId?: string,
+): boolean {
+  const item = entry.item;
+  const text = typeof recordText === "string" ? recordText : "";
+  if (item.type === "user_message") {
+    const idMatch = Boolean(originalMessageId) &&
+      (item.clientMessageId === originalMessageId || item.messageId === originalMessageId);
+    const textMatch = item.text === text || entry.providerPromptText === text;
+    return idMatch || textMatch;
+  }
+  if (!isPaseoAgentMessageToolCall(item)) return false;
+  const entryId = timelineEntryMessageId(entry);
+  if (originalMessageId && entryId && entryId === originalMessageId) return true;
+  const meta = extractTrailingPaseoMessageMeta(text);
+  if (meta.messageId && entryId && meta.messageId === entryId) return true;
+  if (typeof entry.providerPromptText === "string" && entry.providerPromptText === text) return true;
+  const detail = item.detail;
+  if (detail?.type === "plain_text" && typeof detail.text === "string") {
+    if (detail.text === text || detail.text === meta.bodyText) return true;
   }
   return false;
 }
 
 export function timelineHasMessageId(tail: TimelineTail, messageId: string): boolean {
-  const input = tail.entries.find((row) =>
-    (row.item.type === "user_message" && (row.item.clientMessageId === messageId || row.item.messageId === messageId)) ||
-    (row.item.type === "tool_call" && row.item.name === "agent_message" && row.item.callId === `paseo-agent-message:${messageId}`),
-  );
+  const input = tail.entries.find((row) => timelineEntryMessageId(row) === messageId);
   if (!input?.turnId) return false;
   if (tail.agent?.activeTurn?.turnId === input.turnId) return true;
   return tail.entries.some((row) =>
     row.turnId === input.turnId &&
     row.seqEnd > input.seqEnd &&
-    row.item.name !== "agent_message" &&
-    ["assistant_message", "reasoning", "tool_call", "turn_completed"].includes(row.item.type),
+    !isPaseoAgentMessageToolCall(row.item) &&
+    isTurnOutputEntry(row),
   );
 }
 
@@ -338,8 +445,8 @@ export function timelineTurnConsumed(tail: TimelineTail, turnId: string, inputSe
   return tail.entries.some((row) =>
     row.turnId === turnId &&
     row.seqEnd > inputSeqEnd &&
-    row.item.name !== "agent_message" &&
-    ["assistant_message", "reasoning", "tool_call", "turn_completed"].includes(row.item.type),
+    !isPaseoAgentMessageToolCall(row.item) &&
+    isTurnOutputEntry(row),
   );
 }
 
@@ -356,12 +463,10 @@ export function gateBlockedAlreadyRedelivered(
   resume: { text?: string; originalMessageId?: string; timelineSeqEnd: number },
 ): boolean {
   for (const entry of tail.entries) {
-    if (entry.item.type !== "user_message" || !entry.turnId) continue;
+    if (!entry.turnId) continue;
     if (entry.seqEnd <= resume.timelineSeqEnd) continue;
-    const idMatch = Boolean(resume.originalMessageId) &&
-      (entry.item.clientMessageId === resume.originalMessageId || entry.item.messageId === resume.originalMessageId);
-    const textMatch = Boolean(resume.text) && entry.item.text === resume.text;
-    if (!idMatch && !textMatch) continue;
+    if (entry.item.type !== "user_message" && !isPaseoAgentMessageToolCall(entry.item)) continue;
+    if (!matchesBlockedPromptTimelineEntry(entry, resume.text ?? "", resume.originalMessageId)) continue;
     if (timelineTurnConsumed(tail, entry.turnId, entry.seqEnd)) return true;
   }
   return false;

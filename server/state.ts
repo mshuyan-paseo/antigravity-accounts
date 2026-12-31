@@ -97,7 +97,7 @@ export const pendingResumeSchema = z.object({
    * v0.7.3 gate-blocked: clientMessageId/messageId of the rejected turn's own user_message when
    * the timeline still shows it; authoritative same-message redelivery detection (defect B4).
    */
-  originalMessageId: z.string().min(1).max(128).optional(),
+  originalMessageId: z.string().min(1).max(256).optional(),
   /**
    * v0.7.3 gate-blocked: the original payload cannot be redelivered verbatim (empty or over the
    * text limit). Surfaced as needs-user-check; never auto-sent, never reset by retry.

@@ -172,7 +172,9 @@ test("R114 F1 e2e: 11 max-sized gate-blocked messages backpressure the spool, su
     activeTurn: null,
     pendingPermissions: [],
   };
-  const now = Date.now();
+  // R263: blocked-prompts stale TTL is evaluated with the engine's injected clock; keep this
+  // fixture's quota freshness on the same virtual BASE as its StateStore and spool records.
+  const now = BASE;
   const quota: NormalizedAccountQuota = {
     fetchedAt: now,
     tier: "PRO",
@@ -191,6 +193,7 @@ test("R114 F1 e2e: 11 max-sized gate-blocked messages backpressure the spool, su
   const entries: TimelineEntry[] = [];
   const depsFor = (state: StateStore): TransactionDeps => ({
     state,
+    now: () => BASE,
     readCurrentEmail: async () => "first@example.test",
     writeAccountCredential: async () => {},
     listAgyPids: async () => [],

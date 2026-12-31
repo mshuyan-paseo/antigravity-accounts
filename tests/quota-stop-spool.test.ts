@@ -208,7 +208,9 @@ test("R2-G3-01: quota-stop and gate-blocked spool records coexist in one dir wit
   // A gate-blocked record in the bridge's exact on-disk shape (no kind field).
   await writeSpoolFile(join(spoolDir, "0000000000001-000001-blocked-1-agent-g.json"), JSON.stringify({
     version: 1, blockedId: "blocked-1-agent-g", agentId: "agent-g", sessionId: null,
-    method: "session/prompt", at: 1, seq: 1, text: "hello",
+    // R263: a fresh gate-blocked record relative to the injected NOW clock (at:1 is 1970 and
+    // would now be correctly treated as stale).
+    method: "session/prompt", at: NOW, seq: 1, text: "hello",
   }), "utf8");
   await writeQuotaStopSpool(dir, {
     version: 1, kind: "quota-stop", at: 2, seq: 1,

@@ -1,0 +1,921 @@
+/**
+ * R263（antigravity-accounts v0.10.4 切号后未自动恢复额度耗尽会话 3 项根因统一根治）先红后绿回归。
+ *
+ * 1) runtime/agy-bridge.mjs：Paseo 0.23.1 内置 antigravity-provider 开启 steerPendingPrompt，
+ *    中途插话会发送新的 session/prompt 并立刻结束旧 session/prompt；只有被接替的旧 prompt 应
+ *    noticeExcluded，新接管 prompt 不得被永久毒化；非 session/prompt 请求不参与排他；真正两个
+ *    session/prompt 同时在途重叠期间输出归属歧义不得计入任何一方，旧 prompt 退出后唯一新 prompt
+ *    的后续输出必须恢复软额度转译/自动续跑判定。
+ * 2) hasNewActivityAfterTurn/timelineTurnConsumed：闸门拒发失败（-32000）的跨会话通知回合只留下
+ *    带新 turnId 的零输出空壳输入（tool_call paseo-agent-message:* 后跟 turnId:null 系统错误），
+ *    不得被误判成“已有新活动”而删掉 quota-notice/quota-error 续跑并误写 sentKeys。
+ * 3) Paseo 0.23.x 把跨会话通知落盘为 tool_call（agent_message/agent_finished/agent_errored/
+ *    agent_closed，callId=paseo-agent-message:<messageId>，detail={type:"plain_text",text,label}）；
+ *    统一时间线格式匹配、长 ID 守卫与 blocked-prompts 30 分钟陈旧滞留防护。
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import test, { type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import * as paseoClient from "../server/paseo-client.ts";
+import type { AgentDetail, TimelineEntry, TimelineTail } from "../server/paseo-client.ts";
+import { RuntimeBroker, type BridgeQuotaStop } from "../server/runtime-broker.ts";
+import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
+import { deterministicResumeMessageId, resumeDedupKey } from "../server/state.ts";
+import { CONTINUATION_PROMPT, SwitchEngine, type TransactionDeps } from "../server/transaction.ts";
+import { BASE, makeHarness } from "./fix229-engine-harness.ts";
+import { BoundedTimelineHost, entry, makeAgentDetail, makeTimelineClient, type HistoryEntry } from "./r220-timeline-host.ts";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const fakeChildScript = join(testDir, "runtime-fake-acp.mjs");
+const pc = paseoClient as any;
+
+const NOTICE_LEGACY = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h3m4s.";
+const NOTICE_QUOTA_LIMIT = "You've reached your quota limit. Resets in 2h3m4s.";
+const ERR_GEN_1 = "⚠ agent executor error: generating and executing: A response attempt was discarded due to a generation error";
+const ERR_GEN_2 = "Output retries exhausted after 4 attempts";
+const ERR_400 = "⚠️ INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+const PASEO_PREFIX = "paseo-agent-message:";
+const TOOL_FRAME_FIRST = { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "tool_call", toolCallId: "tool-r263", status: "in_progress" } } };
+const TOOL_FRAME_DONE = { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tool-r263", status: "completed" } } };
+
+async function waitFor(predicate: () => boolean, label = "condition", timeoutMs = 8_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+    await sleep(20);
+  }
+}
+
+async function withDir<T>(prefix: string, fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  try {
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined);
+  }
+}
+
+function noticeFrames(id: number | string, noticeText: string, sessionId = "native-1") {
+  return [
+    { method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `已完成前置检查。\n\n${noticeText}` } } } },
+    { id, result: { stopReason: "end_turn" } },
+  ];
+}
+
+function genRetryFrames(id: number | string, sessionId = "native-1") {
+  return [
+    { method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `前置输出。\n${ERR_GEN_1}\n` } } } },
+    { method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ERR_GEN_2 } } } },
+    { id, result: { stopReason: "end_turn" } },
+  ];
+}
+
+function invalid400Frames(id: number | string, sessionId = "native-1") {
+  return [
+    { method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `前置输出。\n\n${ERR_400}` } } } },
+    { id, result: { stopReason: "end_turn" } },
+  ];
+}
+
+async function setupBridge(t: TestContext, extraEnv: Record<string, string> = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "r263-bridge-"));
+  const quotaStops: BridgeQuotaStop[] = [];
+  const broker = new RuntimeBroker(dir, { onQuotaStop: (ev) => quotaStops.push(ev) });
+  await broker.start();
+  broker.setGate(false);
+  const bridgeScript = await ensureStableBridgeFile(dir);
+  const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeChildScript, "acp"], {
+    env: {
+      ...process.env,
+      AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-1",
+      TEST_RUNTIME_EMAIL: "first@example.test",
+      AGY_AUTO_CONTINUE_BACKOFF_MS: "20,30,40",
+      ...extraEnv,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const frames: Array<Record<string, any>> = [];
+  const stderr: string[] = [];
+  const rl = createInterface({ input: bridge.stdout! });
+  rl.on("line", (line) => { try { frames.push(JSON.parse(line)); } catch { /* non-JSON */ } });
+  const rlErr = createInterface({ input: bridge.stderr! });
+  rlErr.on("line", (line) => stderr.push(line));
+  const send = (msg: Record<string, unknown>) => bridge.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  const waitFrame = async (id: number | string, timeoutMs = 8_000) => {
+    await waitFor(() => frames.some((f) => f.id === id && (f.result !== undefined || f.error !== undefined)), `frame ${String(id)}`, timeoutMs);
+    return frames.find((f) => f.id === id && (f.result !== undefined || f.error !== undefined))!;
+  };
+  const chunkTexts = () => frames
+    .filter((f) => f.method === "session/update" && f.params?.update?.sessionUpdate === "agent_message_chunk")
+    .map((f) => String(f.params.update.content?.text ?? ""));
+  const notices = () => chunkTexts().filter((text) => text.includes("自动续跑"));
+  const waitBusy = () => waitFor(() => broker.snapshot().some((b) => b.agentId === "agent-1" && b.busy), "bridge busy");
+  const waitHoldAck = (id: number | string) => waitFor(
+    () => frames.some((f) => f.method === "session/update" && f.params?.update?.sessionUpdate === "available_commands_update" &&
+      Array.isArray(f.params.update.availableCommands) && f.params.update.availableCommands.some((c: any) => c?.name === `hold-ack:${String(id)}`)),
+    `hold ack ${String(id)}`,
+  );
+  const ready = async () => {
+    send({ id: 1, method: "initialize" });
+    await waitFrame(1);
+    send({ id: 2, method: "session/load", params: { sessionId: "native-1" } });
+    await waitFrame(2);
+    await waitFor(() => broker.snapshot().some((b) => b.agentId === "agent-1" && b.ready), "bridge ready");
+  };
+  t.after(async () => {
+    rl.close();
+    rlErr.close();
+    if (bridge.exitCode === null) bridge.kill();
+    await broker.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined);
+  });
+  return { dir, broker, bridge, frames, stderr, send, waitFrame, chunkTexts, notices, waitBusy, waitHoldAck, quotaStops, ready };
+}
+
+// ---------------------------------------------------------------------------
+// 根治 1：runtime/agy-bridge.mjs（真实进程 + runtime-fake-acp）
+// ---------------------------------------------------------------------------
+
+test("R263-B1: steerPendingPrompt 接管的新 session/prompt 不再被 noticeExcluded 毒化，软额度末行转译 -32042 并触发 quota-stop", async (t) => {
+  const h = await setupBridge(t);
+  await h.ready();
+  h.send({ id: 10, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "长任务第一段" }], testSteerable: true } });
+  await h.waitBusy();
+  h.send({
+    id: 11, method: "session/prompt",
+    params: {
+      sessionId: "native-1",
+      prompt: [{ type: "text", text: "用户中途插话接管" }],
+      testFrames: [TOOL_FRAME_FIRST, TOOL_FRAME_DONE, ...noticeFrames(11, NOTICE_LEGACY)],
+    },
+  });
+  const p1 = await h.waitFrame(10);
+  assert.equal(p1.error, undefined, "被接替的 P1 保持 excluded，不触发软额度转译");
+  assert.equal(p1.result?.stopReason, "end_turn");
+  const p2 = await h.waitFrame(11);
+  assert.equal(p2.result, undefined, "P2 接管后成为唯一在途 prompt，软额度不得按普通 end_turn 放行");
+  assert.equal(p2.error?.code, -32042, "软额度提示必须同步转译为 -32042");
+  assert.deepEqual(p2.error?.data, { source: "agy-bridge", kind: "quota-notice" });
+  assert.equal(p2.error?.message, NOTICE_LEGACY);
+  await waitFor(() => h.quotaStops.some((q) => q.kind === "notice"), "quota-stop notice for P2");
+  await sleep(80);
+  assert.equal(h.quotaStops.filter((q) => q.kind === "notice").length, 1, "只有 P2 触发一次 quota-stop(notice)");
+  assert.equal(h.quotaStops.some((q) => q.kind === "error"), false);
+  assert.equal(h.quotaStops[0]?.sessionId, "native-1");
+});
+
+test("R263-B1b: 连续两次 steerPendingPrompt（P1→P2→P3）仅 P3 触发软额度转译，被接替的 P1/P2 保持 excluded", async (t) => {
+  const h = await setupBridge(t);
+  await h.ready();
+  h.send({ id: 10, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P1" }], testSteerable: true } });
+  await h.waitBusy();
+  h.send({ id: 11, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P2" }], testSteerable: true } });
+  const p1 = await h.waitFrame(10);
+  assert.equal(p1.result?.stopReason, "end_turn");
+  h.send({
+    id: 12, method: "session/prompt",
+    params: {
+      sessionId: "native-1",
+      prompt: [{ type: "text", text: "P3" }],
+      testFrames: [TOOL_FRAME_FIRST, TOOL_FRAME_DONE, ...noticeFrames(12, NOTICE_QUOTA_LIMIT)],
+    },
+  });
+  const p2 = await h.waitFrame(11);
+  assert.equal(p2.error, undefined, "被 P3 接替的 P2 保持 excluded");
+  assert.equal(p2.result?.stopReason, "end_turn");
+  const p3 = await h.waitFrame(12);
+  assert.equal(p3.result, undefined);
+  assert.equal(p3.error?.code, -32042);
+  assert.equal(p3.error?.message, NOTICE_QUOTA_LIMIT);
+  assert.deepEqual(p3.error?.data, { source: "agy-bridge", kind: "quota-notice" });
+  await waitFor(() => h.quotaStops.some((q) => q.kind === "notice"), "quota-stop notice for P3");
+  await sleep(80);
+  assert.equal(h.quotaStops.filter((q) => q.kind === "notice").length, 1, "仅最终接管的 P3 触发额度中断");
+});
+
+test("R263-B2: steerPendingPrompt 接管后生成重试耗尽尾文本仍触发回合内自动续跑", async (t) => {
+  const h = await setupBridge(t);
+  await h.ready();
+  h.send({ id: 20, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P1" }], testSteerable: true } });
+  await h.waitBusy();
+  h.send({ id: 21, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P2" }], testFrames: genRetryFrames(21) } });
+  const p1 = await h.waitFrame(20);
+  assert.equal(p1.result?.stopReason, "end_turn");
+  const res = await h.waitFrame(21);
+  assert.equal(res.error, undefined);
+  assert.equal(res.result?.stopReason, "end_turn");
+  assert.ok(h.notices().length >= 1, "接管后的新 prompt 必须进入自动续跑状态机");
+  assert.match(h.notices()[0]!, /自动续跑 1\/3/);
+  assert.ok(h.chunkTexts().some((text) => text.includes("已继续完成任务。")), "内层继续输出必须流回同一回合");
+  assert.ok(h.stderr.some((line) => line.includes("auto-continue") && line.includes('"event":"inner"')));
+  assert.equal(h.quotaStops.length, 0);
+});
+
+test("R263-B2b: steerPendingPrompt 接管后 INVALID_ARGUMENT 400 尾文本仍触发回合内自动续跑", async (t) => {
+  const h = await setupBridge(t);
+  await h.ready();
+  h.send({ id: 22, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P1" }], testSteerable: true } });
+  await h.waitBusy();
+  h.send({ id: 23, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P2" }], testFrames: invalid400Frames(23) } });
+  const p1 = await h.waitFrame(22);
+  assert.equal(p1.result?.stopReason, "end_turn");
+  const res = await h.waitFrame(23);
+  assert.equal(res.error, undefined);
+  assert.equal(res.result?.stopReason, "end_turn");
+  assert.ok(h.notices().length >= 1, "接管后的 400 尾文本必须自动续跑");
+  assert.match(h.notices()[0]!, /自动续跑 1\/3/);
+  assert.ok(h.chunkTexts().some((text) => text.includes("已继续完成任务。")));
+  assert.ok(h.stderr.some((line) => line.includes("auto-continue") && line.includes('"category":"invalid-argument-400"')));
+});
+
+test("R263-B3: session/steer、session/set_config_option、session/set_mode 不修改在途 session/prompt 的 noticeExcluded", async (t) => {
+  const h = await setupBridge(t);
+  await h.ready();
+  h.send({ id: 30, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "长任务运行中" }], testHoldPrompt: true } });
+  await h.waitHoldAck(30);
+  const sideRequests: Array<[number, string, Record<string, unknown>]> = [
+    [31, "session/steer", { prompt: [{ type: "text", text: "旁路 steer 请求" }] }],
+    [32, "session/set_config_option", { configId: "model", value: "gemini-4-neon" }],
+    [33, "session/set_mode", { modeId: "default" }],
+  ];
+  for (const [id, method, params] of sideRequests) {
+    h.send({ id, method, params: { sessionId: "native-1", ...params } });
+    const r = await h.waitFrame(id);
+    assert.equal(r.error, undefined, `${method} 正常透传`);
+  }
+  h.send({
+    id: 90, method: "test/emit",
+    params: {
+      frames: [
+        { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `已完成前置检查。\n\n${NOTICE_LEGACY}` } } } },
+        { id: 30, result: { stopReason: "end_turn" } },
+      ],
+    },
+  });
+  const res = await h.waitFrame(30);
+  assert.equal(res.result, undefined, "非 prompt 旁路请求不得毒化在途 prompt 的软额度判定");
+  assert.equal(res.error?.code, -32042);
+  assert.equal(res.error?.message, NOTICE_LEGACY);
+  await waitFor(() => h.quotaStops.some((q) => q.kind === "notice"), "quota-stop notice after side requests");
+  assert.equal(h.quotaStops.filter((q) => q.kind === "notice").length, 1);
+});
+
+test("R263-B4: 真正双 session/prompt 重叠期输出不归属任何一方，旧 prompt 退出后新 prompt 独占输出可触发软额度", async (t) => {
+  const h = await setupBridge(t);
+  await h.ready();
+
+  // 第一阶段：P1、P2 真正同时在途。重叠期出现软额度文本不得归属给尚未被接替完成的 P2。
+  h.send({ id: 40, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P1" }], testHoldPrompt: true } });
+  await h.waitHoldAck(40);
+  h.send({ id: 41, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P2" }], testHoldPrompt: true } });
+  await h.waitHoldAck(41);
+  h.send({
+    id: 91, method: "test/emit",
+    params: {
+      frames: [
+        { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `重叠期模糊输出。\n\n${NOTICE_LEGACY}` } } } },
+      ],
+    },
+  });
+  await h.waitFrame(91);
+  assert.equal(h.quotaStops.length, 0, "两个 prompt 真正重叠期的输出归属歧义，不得触发任何额度事件");
+  h.send({
+    id: 92, method: "test/emit",
+    params: {
+      frames: [
+        { id: 40, result: { stopReason: "end_turn" } },
+        { id: 41, result: { stopReason: "end_turn" } },
+      ],
+    },
+  });
+  const p1 = await h.waitFrame(40);
+  const p2 = await h.waitFrame(41);
+  await h.waitFrame(92);
+  assert.equal(p1.error, undefined, "旧 P1 仍被 excluded");
+  assert.equal(p1.result?.stopReason, "end_turn");
+  assert.equal(p2.error, undefined, "重叠期模糊输出已在重叠时清空，P2 立即结束后不得被事后归属");
+  assert.equal(p2.result?.stopReason, "end_turn");
+  assert.equal(h.quotaStops.length, 0);
+
+  // 第二阶段：P4、P5 重叠同样不归属；P4 退出后 P5 成为唯一在途 prompt，后续输出无歧义归属 P5。
+  h.send({ id: 50, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P4" }], testHoldPrompt: true } });
+  await h.waitHoldAck(50);
+  h.send({ id: 51, method: "session/prompt", params: { sessionId: "native-1", prompt: [{ type: "text", text: "P5" }], testHoldPrompt: true } });
+  await h.waitHoldAck(51);
+  h.send({
+    id: 93, method: "test/emit",
+    params: {
+      frames: [
+        { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `重叠期模糊输出二。\n\n${NOTICE_LEGACY}` } } } },
+      ],
+    },
+  });
+  await h.waitFrame(93);
+  assert.equal(h.quotaStops.length, 0, "重叠期输出不归属 P5");
+  h.send({ id: 94, method: "test/emit", params: { frames: [{ id: 50, result: { stopReason: "end_turn" } }] } });
+  const p4 = await h.waitFrame(50);
+  await h.waitFrame(94);
+  assert.equal(p4.error, undefined, "被接替的 P4 保持 excluded");
+  assert.equal(p4.result?.stopReason, "end_turn");
+  h.send({
+    id: 95, method: "test/emit",
+    params: {
+      frames: [
+        { method: "session/update", params: { sessionId: "native-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `P5 独占输出。\n\n${NOTICE_LEGACY}` } } } },
+        { id: 51, result: { stopReason: "end_turn" } },
+      ],
+    },
+  });
+  const p5 = await h.waitFrame(51);
+  await h.waitFrame(95);
+  assert.equal(p5.result, undefined, "P4 退出后 P5 成为唯一在途 prompt，后续软额度输出必须转译");
+  assert.equal(p5.error?.code, -32042);
+  assert.equal(p5.error?.message, NOTICE_LEGACY);
+  await waitFor(() => h.quotaStops.some((q) => q.kind === "notice"), "quota-stop notice for P5 after P4 retired");
+  await sleep(60);
+  assert.equal(h.quotaStops.filter((q) => q.kind === "notice").length, 1);
+  assert.equal(h.quotaStops[0]?.sessionId, "native-1");
+});
+
+// ---------------------------------------------------------------------------
+// 根治 2：hasNewActivityAfterTurn / timelineTurnConsumed 单一权威口径
+// ---------------------------------------------------------------------------
+
+function tailOf(entries: TimelineEntry[], agent: Partial<AgentDetail> = {}): TimelineTail {
+  return {
+    agent: {
+      id: "a", provider: "antigravity", status: "idle", archivedAt: null, activeTurn: null, pendingPermissions: [],
+      ...agent,
+    },
+    entries,
+  };
+}
+
+function shellNotificationEntry(turnId: string | null, seq: number, messageId: string, text = "[System Error] Antigravity 登录正在切换，消息未发送。"): TimelineEntry {
+  return {
+    turnId,
+    seqEnd: seq,
+    timestamp: new Date(BASE - 60_000 + seq * 1000).toISOString(),
+    item: {
+      type: "tool_call",
+      name: "agent_errored",
+      callId: `${PASEO_PREFIX}${messageId}`,
+      detail: { type: "plain_text", text, label: "子会话通知" },
+    },
+  };
+}
+
+test("R263-E1: 闸门拒发零输出空壳回合不算新活动，hasNewActivityAfterTurn 返回 false", () => {
+  const lastUserMessageAt = "2026-12-24T11:59:00.000Z";
+  const tail = tailOf([
+    { turnId: "turn-goal", seqEnd: 10, timestamp: new Date(BASE - 120_000).toISOString(), item: { type: "user_message", clientMessageId: "goal-wake-1", text: "<goal-requirement-wake />" } },
+    shellNotificationEntry("turn-paseo-shell", 11, "4b95ee67-gate-shell"),
+    { turnId: null, seqEnd: 12, timestamp: new Date(BASE - 50_000).toISOString(), item: { type: "user_message", text: "[System Error] Antigravity 登录正在切换，消息未发送。" } },
+  ], { lastUserMessageAt });
+  assert.equal(pc.hasNewActivityAfterTurn(tail, "turn-goal"), false, "仅有新 turnId 的零输出通知空壳不得算作新活动");
+  assert.equal(pc.hasNewActivityAfterTurn(tail, "turn-goal", lastUserMessageAt), false, "lastUserMessageAt 未变且无真实输出时必须为 false");
+});
+
+test("R263-E2: quota-notice/quota-error 登记后遇闸门拒发空壳工具通知，切号落定仍成功续跑且不误写 sentKeys", async () => {
+  for (const origin of ["quota-notice", "quota-error"] as const) {
+    await withDir(`r263-e2-${origin}-`, async (dir) => {
+      const h = makeHarness({ dir, agents: [{ id: "s1", status: "idle" }], currentEmail: "acct-a@example.test" });
+      const a = h.agents.get("s1")!;
+      a.lastUserMessageAt = "2026-12-24T11:59:00.000Z";
+      a.entries = [
+        { turnId: "turn-goal", seqEnd: 10, timestamp: new Date(BASE - 120_000).toISOString(), item: { type: "user_message", clientMessageId: "goal-wake-1", text: "<goal-requirement-wake />" } },
+      ];
+      try {
+        await h.engine.initialize();
+        await h.engine.recordQuotaStop({
+          agentId: "s1", turnId: "turn-goal", origin, nativeIds: ["native-s1"],
+          failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10,
+          lastUserMessageAt: a.lastUserMessageAt ?? undefined,
+        });
+        if (origin === "quota-notice") {
+          await h.state.update((draft) => {
+            for (const r of draft.pendingResumes) if (r.agentId === "s1" && r.turnId === "turn-goal") r.confirmed = true;
+          });
+        }
+        // 0.8s 后子会话通知撞上切号闸门被拒发（-32000）：时间线只多出带新 turnId 的空壳工具通知与系统错误。
+        a.entries.push(
+          {
+            turnId: "turn-paseo-shell", seqEnd: 20, timestamp: new Date(BASE - 50_000).toISOString(),
+            item: { type: "tool_call", name: "agent_errored", callId: `${PASEO_PREFIX}4b95ee67-gate-shell`, detail: { type: "plain_text", text: "[System Error] Antigravity 登录正在切换，消息未发送。" } },
+          },
+          { turnId: null, seqEnd: 21, timestamp: new Date(BASE - 49_000).toISOString(), item: { type: "user_message", text: "[System Error] Antigravity 登录正在切换，消息未发送。" } },
+        );
+        assert.equal(pc.hasNewActivityAfterTurn(tailOf(a.entries, { lastUserMessageAt: a.lastUserMessageAt ?? null }), "turn-goal", a.lastUserMessageAt ?? undefined), false, `${origin}: 空壳无输出`);
+
+        await h.engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+        const tx = await h.engine.waitSettled();
+        assert.equal(tx?.phase, "ready", `${origin}: switch ready`);
+        await h.engine.processResumes();
+        assert.equal(h.sent.length, 1, `${origin}: 切号完成后必须成功发出续跑消息，不得删单销账`);
+        assert.equal(h.sent[0]?.agentId, "s1");
+        assert.equal(h.sent[0]?.text, CONTINUATION_PROMPT);
+        assert.equal(h.sent[0]?.messageId, deterministicResumeMessageId("s1", "turn-goal"));
+        assert.equal(h.state.current.pendingResumes.some((r) => r.agentId === "s1" && r.turnId === "turn-goal"), false);
+        assert.ok(h.state.current.sentKeys.includes(resumeDedupKey("s1", "turn-goal")), `${origin}: 仅在真实发送确认后销账`);
+      } finally {
+        await h.dispose();
+      }
+    });
+  }
+});
+
+test("R263-F1: 真实已消费回合输出/activeTurn/lastUserMessageAt 仍判为新活动并跳过续跑", async () => {
+  const lastUserMessageAt = "2026-12-24T11:59:00.000Z";
+  const target: TimelineEntry = { turnId: "turn-target", seqEnd: 10, item: { type: "user_message", text: "target" } };
+  const scenarios: Array<[string, TimelineTail]> = [
+    ["assistant_message", tailOf([target, { turnId: "turn-later", seqEnd: 20, item: { type: "assistant_message" } }], { lastUserMessageAt })],
+    ["reasoning", tailOf([target, { turnId: "turn-later", seqEnd: 20, item: { type: "reasoning" } }], { lastUserMessageAt })],
+    ["non-message tool_call", tailOf([target, { turnId: "turn-later", seqEnd: 20, item: { type: "tool_call", name: "read_file", callId: "real-tool-1" } }], { lastUserMessageAt })],
+    ["turn_completed", tailOf([target, { turnId: "turn-later", seqEnd: 20, item: { type: "turn_completed" } }], { lastUserMessageAt })],
+    ["activeTurn changed", tailOf([target], { lastUserMessageAt, activeTurn: { turnId: "turn-other" } })],
+    ["lastUserMessageAt changed", tailOf([target], { lastUserMessageAt: "2026-12-24T12:00:30.000Z" })],
+  ];
+  for (const [label, tail] of scenarios) {
+    assert.equal(pc.hasNewActivityAfterTurn(tail, "turn-target", lastUserMessageAt), true, `${label}: 真实后续活动必须返回 true`);
+  }
+  await withDir("r263-f1-skip-", async (dir) => {
+    const h = makeHarness({ dir, agents: [{ id: "s1", status: "idle" }], currentEmail: "acct-a@example.test" });
+    const a = h.agents.get("s1")!;
+    a.lastUserMessageAt = lastUserMessageAt;
+    a.entries = [
+      { turnId: "turn-target", seqEnd: 10, item: { type: "user_message", clientMessageId: "target-1", text: "目标消息" } },
+      { turnId: "turn-later", seqEnd: 20, item: { type: "assistant_message", text: "已经真实回复" } },
+    ];
+    try {
+      await h.engine.initialize();
+      await h.engine.recordQuotaStop({
+        agentId: "s1", turnId: "turn-target", origin: "quota-error", nativeIds: ["native-s1"],
+        failedEmail: "acct-a@example.test", modelId: "gemini-4-neon", timelineSeqEnd: 10, lastUserMessageAt,
+      });
+      await h.engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true });
+      const tx = await h.engine.waitSettled();
+      assert.equal(tx?.phase, "ready");
+      await h.engine.processResumes();
+      assert.equal(h.sent.length, 0, "真实已推进的回合不得再自动续跑");
+      assert.equal(h.state.current.pendingResumes.some((r) => r.agentId === "s1" && r.turnId === "turn-target"), false);
+      assert.ok(h.state.current.sentKeys.includes(resumeDedupKey("s1", "turn-target")));
+    } finally {
+      await h.dispose();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 根治 3：Paseo 0.23.x 跨会话通知时间线格式 + blocked-prompts 陈旧滞留防护
+// ---------------------------------------------------------------------------
+
+const NOTIFICATION_NAMES = ["agent_errored", "agent_finished", "agent_message", "agent_closed"] as const;
+
+function paseoMessageTag(name: string, messageId: string, extra = `length="12"`): string {
+  return `<paseo-message kind="${name}" from-agent="child-agent" message-id="${messageId}" ${extra}/>`;
+}
+
+function notificationRecordText(body: string, name: string, messageId: string): string {
+  return `${body}\n\n${paseoMessageTag(name, messageId)}`;
+}
+
+function notificationToolEntry(
+  name: string,
+  messageId: string,
+  seq: number,
+  turnId: string | null,
+  detailText: string,
+  extra: Partial<TimelineEntry> = {},
+): TimelineEntry {
+  return {
+    turnId,
+    seqEnd: seq,
+    timestamp: new Date(BASE - 60_000 + seq * 1000).toISOString(),
+    ...extra,
+    item: {
+      type: "tool_call",
+      name,
+      callId: `${PASEO_PREFIX}${messageId}`,
+      detail: { type: "plain_text", text: detailText, label: `来自子会话的 ${name}` },
+    },
+  };
+}
+
+test("R263-G1: Paseo 0.23.x 跨会话通知时间线格式的单一权威辅助函数（尾标签锚定/消息 ID/正文匹配/消费判定）", () => {
+  for (const fn of [
+    "extractTrailingPaseoMessageMeta", "timelineEntryMessageId", "matchesBlockedPromptTimelineEntry",
+    "isPaseoAgentMessageToolCall", "isTurnOutputEntry",
+  ]) {
+    assert.equal(typeof pc[fn], "function", `必须导出单一权威辅助函数 ${fn}`);
+  }
+  // extractTrailingPaseoMessageMeta: 仅严格锚定文本末尾的自闭合标签，正文中间引用绝不误匹配。
+  const body = "子会话正文：任务完成。";
+  const mid = `正文中引用 ${paseoMessageTag("agent_message", "mid-1")} 之后还有正常文字。`;
+  assert.equal(pc.extractTrailingPaseoMessageMeta(mid).messageId, undefined, "正文中间标签不得误匹配");
+  assert.equal(pc.extractTrailingPaseoMessageMeta(mid).bodyText, mid, "未命中时正文原样返回");
+  const noSelfClose = `${body}\n\n<paseo-message kind="agent_message" message-id="bad-1">`;
+  assert.equal(pc.extractTrailingPaseoMessageMeta(noSelfClose).messageId, undefined);
+  const wrongName = `${body}\n\n<paseo-messagex kind="agent_message" message-id="bad-2"/>`;
+  assert.equal(pc.extractTrailingPaseoMessageMeta(wrongName).messageId, undefined);
+  for (const trailing of ["", "\n", "\r\n  \n"]) {
+    const full = `${body}\n\n${paseoMessageTag("agent_errored", "tail-1")}${trailing}`;
+    const meta = pc.extractTrailingPaseoMessageMeta(full);
+    assert.equal(meta.messageId, "tail-1");
+    assert.equal(meta.bodyText, body, "剥离尾部标签（含分隔空白）后的正文精确等于 detail.text");
+  }
+  // 无 message-id 属性的尾部标签也剥离正文，但不得凭空给出 ID。
+  const noId = `${body}\n\n<paseo-message kind="agent_message" from-agent="x"/>`;
+  assert.equal(pc.extractTrailingPaseoMessageMeta(noId).messageId, undefined);
+  assert.equal(pc.extractTrailingPaseoMessageMeta(noId).bodyText, body);
+
+  // timelineEntryMessageId：user_message 取 clientMessageId ?? messageId；通知工具取 callId 去掉前缀，空时兜底 providerMessageId。
+  assert.equal(pc.timelineEntryMessageId({ seqEnd: 1, item: { type: "user_message", clientMessageId: "client-1", messageId: "server-1", text: "x" } }), "client-1");
+  assert.equal(pc.timelineEntryMessageId({ seqEnd: 1, item: { type: "user_message", messageId: "server-1", text: "x" } }), "server-1");
+  for (const name of NOTIFICATION_NAMES) {
+    const e = notificationToolEntry(name, `id-${name}`, 2, "t", body);
+    assert.equal(pc.isPaseoAgentMessageToolCall(e.item), true, name);
+    assert.equal(pc.timelineEntryMessageId(e), `id-${name}`, name);
+    assert.equal(pc.matchesBlockedPromptTimelineEntry(e, notificationRecordText(body, name, `id-${name}`)), true, `${name}: 尾标签 message-id 与 detail 正文双证据匹配`);
+  }
+  // agent_message 即使没有前缀 callId 也按名称识别；其余名称仅 callId 前缀/providerMessageId。
+  assert.equal(pc.isPaseoAgentMessageToolCall({ type: "tool_call", name: "agent_message", callId: "plain-call" }), true);
+  assert.equal(pc.timelineEntryMessageId({ seqEnd: 1, providerMessageId: "prov-fallback", item: { type: "tool_call", name: "agent_message", callId: "not-prefixed" } }), "prov-fallback");
+  assert.equal(pc.timelineEntryMessageId({ seqEnd: 1, providerMessageId: "prov-fallback", item: { type: "tool_call", name: "agent_finished", callId: `${PASEO_PREFIX}` } }), "prov-fallback");
+  assert.equal(pc.timelineEntryMessageId({ seqEnd: 1, item: { type: "tool_call", name: "read_file", callId: "call-1" } }), undefined);
+  assert.equal(pc.isPaseoAgentMessageToolCall({ type: "assistant_message", name: "agent_message" }), false);
+  // 运行期真实 providerMessageId 兜底 + originalMessageId 精确匹配（即使 callId 前缀后为空/正文不同）。
+  const providerOnly = { turnId: "t", seqEnd: 5, providerMessageId: "prov-1", item: { type: "tool_call", name: "agent_closed", callId: `${PASEO_PREFIX}`, detail: { type: "plain_text", text: "different" } } };
+  assert.equal(pc.timelineEntryMessageId(providerOnly), "prov-1");
+  assert.equal(pc.matchesBlockedPromptTimelineEntry(providerOnly, "unrelated record text", "prov-1"), true, "① originalMessageId 精确匹配");
+  assert.equal(pc.matchesBlockedPromptTimelineEntry(providerOnly, "unrelated record text", "prov-2"), false);
+  // ③ providerPromptText 精确相等。④ plain_text 的 text 精确等于 recordText 或剥离尾标签后的 bodyText；非 plain_text 不凭正文匹配。
+  const byProviderPrompt = { ...notificationToolEntry("agent_finished", "different-call-id", 6, "t", "ignored detail"), providerPromptText: notificationRecordText(body, "agent_finished", "tag-id") };
+  assert.equal(pc.matchesBlockedPromptTimelineEntry(byProviderPrompt, notificationRecordText(body, "agent_finished", "tag-id")), true, "③ providerPromptText 精确相等");
+  assert.equal(pc.matchesBlockedPromptTimelineEntry({ ...notificationToolEntry("agent_errored", "id", 7, "t", body) }, body), true, "④ detail.text 精确等于 recordText");
+  const nonPlain = { turnId: "t", seqEnd: 8, item: { type: "tool_call", name: "agent_message", callId: `${PASEO_PREFIX}other-id`, detail: { type: "markdown", text: body } } };
+  assert.equal(pc.matchesBlockedPromptTimelineEntry(nonPlain, notificationRecordText(body, "agent_message", "record-id")), false, "非 plain_text 不得凭 detail.text 匹配");
+  // user_message 保持精确文本/providerPromptText/originalMessageId 匹配。
+  const userEntry: TimelineEntry = { turnId: "t", seqEnd: 9, item: { type: "user_message", clientMessageId: "orig-1", text: "通知原文" } };
+  assert.equal(pc.matchesBlockedPromptTimelineEntry(userEntry, "通知原文"), true);
+  assert.equal(pc.matchesBlockedPromptTimelineEntry(userEntry, "通知原文（另一条）"), false);
+  assert.equal(pc.matchesBlockedPromptTimelineEntry(userEntry, "完全不同", "orig-1"), true);
+  assert.equal(pc.matchesBlockedPromptTimelineEntry({ ...userEntry, providerPromptText: "带尾标签全文" }, "带尾标签全文"), true);
+
+  // isTurnOutputEntry / timelineTurnConsumed / timelineHasMessageId / gateBlockedAlreadyRedelivered。
+  assert.equal(pc.isTurnOutputEntry({ seqEnd: 1, item: { type: "assistant_message" } }), true);
+  assert.equal(pc.isTurnOutputEntry({ seqEnd: 1, item: { type: "reasoning" } }), true);
+  assert.equal(pc.isTurnOutputEntry({ seqEnd: 1, item: { type: "turn_completed" } }), true);
+  assert.equal(pc.isTurnOutputEntry({ seqEnd: 1, item: { type: "tool_call", name: "read_file", callId: "c1" } }), true);
+  for (const name of NOTIFICATION_NAMES) {
+    assert.equal(pc.isTurnOutputEntry({ seqEnd: 1, item: { type: "tool_call", name, callId: `${PASEO_PREFIX}x` } }), false, `${name} 是跨会话通知输入不是助手输出`);
+    const messageId = `consumed-${name}`;
+    const note = notificationToolEntry(name, messageId, 10, "turn-note", body);
+    const consumedTail = tailOf([note, { turnId: "turn-note", seqEnd: 11, item: { type: "assistant_message", text: "真实回复" } }]);
+    assert.equal(pc.timelineTurnConsumed(consumedTail, "turn-note", 10), true, `${name}: turn consumed by real output`);
+    assert.equal(pc.timelineHasMessageId(consumedTail, messageId), true, `${name}: timelineHasMessageId 兼容全部通知名`);
+    assert.equal(pc.gateBlockedAlreadyRedelivered(consumedTail, { text: notificationRecordText(body, name, messageId), originalMessageId: messageId, timelineSeqEnd: 9 }), true, `${name}: gateBlockedAlreadyRedelivered 兼容通知工具`);
+    assert.equal(pc.gateBlockedAlreadyRedelivered(consumedTail, { text: notificationRecordText(body, name, messageId), originalMessageId: messageId, timelineSeqEnd: 10 }), false, `${name}: 不早于拒发边界`);
+    const unconsumedTail = tailOf([note]);
+    assert.equal(pc.timelineTurnConsumed(unconsumedTail, "turn-note", 10), false, `${name}: 零输出空壳未消费`);
+    assert.equal(pc.timelineHasMessageId(unconsumedTail, messageId), false, `${name}: 空壳不算已发送确认`);
+    assert.equal(pc.gateBlockedAlreadyRedelivered(unconsumedTail, { text: notificationRecordText(body, name, messageId), originalMessageId: messageId, timelineSeqEnd: 9 }), false, `${name}: 空壳不算已重投递`);
+    assert.equal(pc.timelineHasMessageId(tailOf([note], { activeTurn: { turnId: "turn-note" } }), messageId), true, `${name}: activeTurn 同回合视为在途`);
+  }
+});
+
+test("R263-G2: 四类跨会话通知在超过 2500 行长会话中第 1 页精准定位，长 ID 安全写入，切号后补发且防重", async () => {
+  for (const name of NOTIFICATION_NAMES) {
+    await withDir(`r263-g2-${name}-`, async (dir) => {
+      const messageId = `paseo-notify-${name}-${"a".repeat(140)}`;
+      assert.ok(messageId.length > 128 && messageId.length <= 256, "测试 ID >128 且 <=256");
+      const body = `子会话通知正文（${name}）：请继续处理。`;
+      const recordText = notificationRecordText(body, name, messageId);
+      const entries: HistoryEntry[] = [];
+      let seq = 0;
+      for (let i = 0; i < 1300; i++) {
+        entries.push(entry(++seq, `turn-old-${i}`, { type: "user_message", text: `历史消息 ${i}`, clientMessageId: `old-${i}` }));
+        entries.push(entry(++seq, `turn-old-${i}`, { type: "assistant_message", text: `历史回复 ${i}` }));
+      }
+      assert.ok(entries.length > 2500, "夹具必须超过 2500 行");
+      const notifySeq = ++seq;
+      entries.push({
+        ...entry(notifySeq, `turn-notify-${name}`, {
+          type: "tool_call",
+          name,
+          callId: `${PASEO_PREFIX}${messageId}`,
+          detail: { type: "plain_text", text: body, label: `来自子会话的 ${name}` },
+        }),
+        providerMessageId: messageId,
+      });
+      entries.push({
+        turnId: null,
+        seqStart: ++seq,
+        seqEnd: seq,
+        timestamp: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
+        item: { type: "user_message", text: "[System Error] Antigravity 登录正在切换，消息未发送。" },
+      });
+      const host = new BoundedTimelineHost().setHistory("s1", entries, makeAgentDetail("s1", { status: "idle" }));
+      const client = makeTimelineClient(host, "0.23.0");
+      const acked: string[] = [];
+      const sent: Array<{ agentId: string; messageId: string; text: string }> = [];
+      let nextSeq = seq;
+      const h = makeHarness({
+        dir,
+        agents: [{ id: "s1", status: "idle" }],
+        currentEmail: "acct-a@example.test",
+        depsOverrides: {
+          fetchTailTimeline: (id, options) => client.fetchTailTimeline(id, options as any),
+          sendResumeMessage: async (agentId, messageIdOut, text) => {
+            sent.push({ agentId, messageId: messageIdOut, text });
+            const turnId = `turn-resume-${messageIdOut}`;
+            entries.push({ ...entry(++nextSeq, turnId, { type: "user_message", clientMessageId: messageIdOut, text }) });
+            entries.push({ ...entry(++nextSeq, turnId, { type: "assistant_message", text: "闸门消息已补发完成" }) });
+          },
+          blockedPromptSpool: {
+            read: async () => [{
+              file: `spool-${name}.json`,
+              record: {
+                version: 1, blockedId: `blocked-${name}`, agentId: "s1", sessionId: "native-s1",
+                method: "session/prompt", at: BASE, seq: 1, text: recordText,
+              },
+            }],
+            ack: async (files) => { acked.push(...files); },
+          },
+        },
+      });
+      const good = h.quotas.get("acct-b")!;
+      assert.ok(good, "acct-b positive quota fixture");
+      h.quotas.set("acct-a", good);
+      try {
+        await h.engine.initialize();
+        const row = h.state.current.pendingResumes[0];
+        assert.ok(row, `${name}: 必须成功入账而非被截断卡死`);
+        assert.equal(row.origin, "gate-blocked");
+        assert.equal(row.dispatchState, "pending");
+        assert.equal(row.timelineSeqEnd, notifySeq, `${name}: 精准定位 timelineSeqEnd`);
+        assert.equal(row.originalMessageId, messageId, `${name}: >128 字符长 ID 完整写入`);
+        assert.equal(row.modelId, "gemini-4-neon");
+        assert.deepEqual(acked, [`spool-${name}.json`], `${name}: 入账后 ack 清理 spool`);
+        assert.equal(host.servicePagesCalls.length, 1, `${name}: 第 1 页 evidence 即命中，不得扫爆 2000 行截断保护`);
+        await h.engine.processResumes();
+        assert.equal(sent.length, 1, `${name}: 切号后必须成功补发一次`);
+        assert.equal(sent[0]?.agentId, "s1");
+        assert.equal(sent[0]?.text, recordText, `${name}: 原样补发完整 record.text`);
+        assert.equal(h.state.current.pendingResumes.length, 0);
+        assert.ok(h.state.current.sentKeys.includes(resumeDedupKey("s1", `gate:blocked-${name}`)));
+        const fullTail: TimelineTail = { agent: host.histories.get("s1")!.agent, entries };
+        assert.equal(pc.timelineHasMessageId(fullTail, sent[0]!.messageId), true, `${name}: 已补发消息被 timelineHasMessageId 确认`);
+        assert.equal(pc.gateBlockedAlreadyRedelivered(fullTail, { text: recordText, originalMessageId: messageId, timelineSeqEnd: notifySeq }), true, `${name}: 已补发消息被 gateBlockedAlreadyRedelivered 防重`);
+        await h.engine.processResumes();
+        assert.equal(sent.length, 1, `${name}: 后续轮次绝不重复补发`);
+      } finally {
+        await h.dispose();
+      }
+    });
+  }
+});
+
+test("R263-G3: 超过 256 字符的跨会话通知 ID 被安全守卫省略 originalMessageId，不触发 Zod 校验失败卡死入账", async () => {
+  await withDir("r263-g3-overlong-", async (dir) => {
+    const messageId = `paseo-overlong-${"b".repeat(300)}`;
+    assert.ok(messageId.length > 256);
+    const body = "超长 ID 的子会话通知正文。";
+    const recordText = notificationRecordText(body, "agent_closed", messageId);
+  const acked: string[] = [];
+  const sent: Array<{ agentId: string; messageId: string; text: string }> = [];
+  let a: AgentDetail & { entries: TimelineEntry[] };
+  const h = makeHarness({
+      dir,
+      agents: [{ id: "s1", status: "idle" }],
+      currentEmail: "acct-a@example.test",
+      depsOverrides: {
+        blockedPromptSpool: {
+          read: async () => [{
+            file: "spool-overlong.json",
+            record: { version: 1, blockedId: "blocked-overlong", agentId: "s1", sessionId: "native-s1", method: "session/prompt", at: BASE, seq: 1, text: recordText },
+          }],
+          ack: async (files) => { acked.push(...files); },
+        },
+        sendResumeMessage: async (agentId, messageIdOut, text) => {
+          sent.push({ agentId, messageId: messageIdOut, text });
+          const turnId = `turn-resume-${messageIdOut}`;
+          a.entries.push(
+            { turnId, seqEnd: 11, item: { type: "user_message", clientMessageId: messageIdOut, text } },
+            { turnId, seqEnd: 12, item: { type: "assistant_message" } },
+          );
+        },
+      },
+    });
+    const good = h.quotas.get("acct-b")!;
+    h.quotas.set("acct-a", good);
+    a = h.agents.get("s1")!;
+    a.entries = [
+      notificationToolEntry("agent_closed", messageId, 10, "turn-overlong", body),
+    ];
+    try {
+      await h.engine.initialize();
+      const row = h.state.current.pendingResumes[0];
+      assert.ok(row, "超长 ID 通知仍应正常入账，不得因 Zod 校验失败永久滞留 spool");
+      assert.equal(row.timelineSeqEnd, 10);
+      assert.equal(row.originalMessageId, undefined, "仅长度 <=256 才写入 originalMessageId");
+      assert.equal(row.origin, "gate-blocked");
+      assert.deepEqual(acked, ["spool-overlong.json"]);
+      await h.engine.processResumes();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0]?.text, recordText);
+      assert.equal(h.state.current.pendingResumes.length, 0);
+    } finally {
+      await h.dispose();
+    }
+  });
+});
+
+function staleFixture(options: {
+  blockedId: string;
+  recordAt: number;
+  name?: string;
+  messageId?: string;
+  body?: string;
+  entries: TimelineEntry[];
+  agent?: AgentDetail | null;
+}): { recordText: string; file: string; record: any } {
+  const name = options.name ?? "agent_errored";
+  const messageId = options.messageId ?? `stale-msg-${options.blockedId}`;
+  const body = options.body ?? "子会话历史通知正文：绝不应轰炸已推进会话";
+  const recordText = notificationRecordText(body, name, messageId);
+  return {
+    recordText,
+    file: `spool-${options.blockedId}.json`,
+    record: {
+      version: 1, blockedId: options.blockedId, agentId: "s1", sessionId: "native-s1",
+      method: "session/prompt", at: options.recordAt, seq: 1, text: recordText,
+    },
+  };
+}
+
+test("R263-H1: 超过 30 分钟的陈旧 spool 在有后续真实消费活动或会话已归档/不存在时被 ack 清理并仅记脱敏日志", async () => {
+  const ageMs = 31 * 60_000;
+  for (const scenario of ["progressed", "archived", "gone"] as const) {
+    await withDir(`r263-h1-${scenario}-`, async (dir) => {
+      const messageId = `stale-${scenario}-msg`;
+      const body = "子会话历史通知正文：已推进会话绝不应被陈旧 spool 轰炸。";
+      const recordAt = BASE - ageMs;
+      const notified = notificationToolEntry("agent_errored", messageId, 10, "turn-rejected", body, { timestamp: new Date(BASE - 40 * 60_000).toISOString() });
+      const entries: TimelineEntry[] = scenario === "progressed"
+        ? [
+            notified,
+            { turnId: "turn-later", seqEnd: 20, timestamp: new Date(BASE - 10 * 60_000).toISOString(), item: { type: "user_message", clientMessageId: "later-user", text: "后来的人工消息" } },
+            { turnId: "turn-later", seqEnd: 21, timestamp: new Date(BASE - 10 * 60_000 + 500).toISOString(), item: { type: "assistant_message", text: "后来的真实回复" } },
+          ]
+        : [notified];
+      const fixture = staleFixture({ blockedId: `blocked-stale-${scenario}`, recordAt, messageId, body, entries });
+      const acked: string[] = [];
+      let spoolEntries = [{ file: fixture.file, record: fixture.record }];
+      const warnings: string[] = [];
+      const originalWarn = console.warn;
+      let h: ReturnType<typeof makeHarness> | null = null;
+      try {
+        h = makeHarness({
+          dir,
+          agents: [{ id: "s1", status: "idle" }],
+          currentEmail: "acct-a@example.test",
+          depsOverrides: {
+            fetchTailTimeline: async () => {
+              if (scenario === "archived") {
+                return { agent: { ...h!.agents.get("s1")!, archivedAt: new Date(BASE - 5 * 60_000).toISOString() }, entries, complete: true, truncated: false };
+              }
+              if (scenario === "gone") return { agent: null, entries: [], complete: true, truncated: false };
+              return { agent: h!.agents.get("s1")!, entries, complete: true, truncated: false };
+            },
+            blockedPromptSpool: {
+              read: async () => [...spoolEntries],
+              ack: async (files) => {
+                acked.push(...files);
+                spoolEntries = spoolEntries.filter((entry) => !files.includes(entry.file));
+              },
+            },
+          },
+        });
+        const good = h.quotas.get("acct-b")!;
+        h.quotas.set("acct-a", good);
+        console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+        await h.engine.initialize();
+        assert.equal(h.state.current.pendingResumes.length, 0, `${scenario}: 陈旧且有后续进展/归档/不存在不得入队补发`);
+        assert.equal(h.state.current.sentKeys.length, 0, `${scenario}: 不得误写 sentKeys`);
+        assert.deepEqual(acked, [fixture.file], `${scenario}: 立即 ack 清理陈旧 spool 文件`);
+        await h.engine.processResumes();
+        assert.equal(h.sent.length, 0, `${scenario}: 绝不补发打扰已经推进/归档/不存在的会话`);
+        const staleLogs = warnings.filter((line) => line.includes("gate-blocked stale dropped"));
+        assert.equal(staleLogs.length, 1, `${scenario}: 记录一条脱敏陈旧清理日志`);
+        const payload = JSON.parse(staleLogs[0]!.slice(staleLogs[0]!.indexOf("{")));
+        assert.deepEqual(Object.keys(payload).sort(), ["ageMs", "agentId", "blockedId"], `${scenario}: 日志仅 agentId/blockedId/ageMs`);
+        assert.equal(payload.agentId, "s1");
+        assert.equal(payload.blockedId, `blocked-stale-${scenario}`);
+        assert.equal(payload.ageMs, ageMs);
+        assert.ok(!staleLogs[0]!.includes(body) && !staleLogs[0]!.includes("@") && !staleLogs[0]!.includes("first@example"), `${scenario}: 日志零正文零邮箱`);
+      } finally {
+        console.warn = originalWarn;
+        await h?.dispose();
+      }
+    });
+  }
+});
+
+test("R263-H2: 超过 30 分钟但会话一直闲置未推进的 spool 转 needs-user-check，不静默丢弃也不自动补发", async () => {
+  await withDir("r263-h2-idle-", async (dir) => {
+    const ageMs = 31 * 60_000;
+    const recordAt = BASE - ageMs;
+    const messageId = "stale-idle-msg";
+    const body = "子会话历史通知正文：会话一直闲置，不得突然冷启动轰炸。";
+    const notified = notificationToolEntry("agent_finished", messageId, 10, "turn-rejected", body, { timestamp: new Date(BASE - 40 * 60_000).toISOString() });
+    const fixture = staleFixture({ blockedId: "blocked-stale-idle", recordAt, name: "agent_finished", messageId, body, entries: [notified] });
+    const acked: string[] = [];
+    const h = makeHarness({
+      dir,
+      agents: [{ id: "s1", status: "idle" }],
+      currentEmail: "acct-a@example.test",
+      depsOverrides: {
+        blockedPromptSpool: {
+          read: async () => [{ file: fixture.file, record: fixture.record }],
+          ack: async (files) => { acked.push(...files); },
+        },
+      },
+    });
+    const good = h.quotas.get("acct-b")!;
+    h.quotas.set("acct-a", good);
+    h.agents.get("s1")!.entries = [notified];
+    try {
+      await h.engine.initialize();
+      const row = h.state.current.pendingResumes[0];
+      assert.ok(row, "超时闲置消息必须登记保留，不得静默丢弃");
+      assert.equal(row.origin, "gate-blocked");
+      assert.equal(row.dispatchState, "needs-user-check");
+      assert.equal(row.gateUndeliverable, true);
+      assert.equal(row.lastError, "闸门拒绝消息滞留已超过 30 分钟，已转人工确认，未自动补发");
+      assert.equal(row.text, fixture.recordText);
+      assert.equal(row.timelineSeqEnd, 10);
+      assert.equal(row.originalMessageId, messageId);
+      assert.deepEqual(acked, [fixture.file], "登记 needs-user-check 后 ack 清理 spool");
+      await h.engine.processResumes();
+      assert.equal(h.sent.length, 0, "不得自动补发冷启动轰炸闲置会话");
+      assert.equal(h.state.current.pendingResumes.length, 1, "人工确认前条目保留");
+      assert.equal(h.state.current.pendingResumes[0]?.dispatchState, "needs-user-check");
+      await h.engine.retryNeedsUserCheck("s1");
+      assert.equal(h.sent.length, 0, "gateUndeliverable 条目不得被自动重试重置为补发");
+      assert.equal(h.state.current.pendingResumes[0]?.dispatchState, "needs-user-check");
+    } finally {
+      await h.dispose();
+    }
+  });
+});
+
+test("R263-H3: 30 分钟内的新鲜 spool 照常登记补发", async () => {
+  await withDir("r263-h3-fresh-", async (dir) => {
+    const ageMs = 5 * 60_000;
+    const recordAt = BASE - ageMs;
+    const messageId = "fresh-msg";
+    const body = "子会话新鲜通知正文：照常补发。";
+    const notified = notificationToolEntry("agent_errored", messageId, 10, "turn-fresh", body, { timestamp: new Date(BASE - ageMs - 1000).toISOString() });
+    const fixture = staleFixture({ blockedId: "blocked-fresh", recordAt, messageId, body, entries: [notified] });
+    const acked: string[] = [];
+    const h = makeHarness({
+      dir,
+      agents: [{ id: "s1", status: "idle" }],
+      currentEmail: "acct-a@example.test",
+      depsOverrides: {
+        blockedPromptSpool: {
+          read: async () => [{ file: fixture.file, record: fixture.record }],
+          ack: async (files) => { acked.push(...files); },
+        },
+      },
+    });
+    const good = h.quotas.get("acct-b")!;
+    h.quotas.set("acct-a", good);
+    h.agents.get("s1")!.entries = [notified];
+    try {
+      await h.engine.initialize();
+      const row = h.state.current.pendingResumes[0];
+      assert.ok(row, "新鲜拒绝消息正常登记");
+      assert.equal(row.dispatchState, "pending");
+      assert.equal(row.gateUndeliverable, undefined);
+      assert.equal(row.lastError, undefined);
+      assert.equal(row.timelineSeqEnd, 10);
+      assert.equal(row.originalMessageId, messageId);
+      assert.deepEqual(acked, [fixture.file]);
+      await h.engine.processResumes();
+      assert.equal(h.sent.length, 1, "新鲜 spool 完全照常补发");
+      assert.equal(h.sent[0]?.agentId, "s1");
+      assert.equal(h.sent[0]?.text, fixture.recordText);
+      assert.equal(h.state.current.pendingResumes.length, 0);
+      assert.ok(h.state.current.sentKeys.includes(resumeDedupKey("s1", "gate:blocked-fresh")));
+    } finally {
+      await h.dispose();
+    }
+  });
+});

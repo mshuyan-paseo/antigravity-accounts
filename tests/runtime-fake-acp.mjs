@@ -40,6 +40,12 @@ const innerDelayMs = Number(process.env.TEST_RUNTIME_INNER_DELAY_MS ?? '0') || 0
 // notice tail (assistant text + normal end_turn), exactly like agy 1.5.31/1.6.x on exhaustion.
 const innerQuotaNotice = process.env.TEST_RUNTIME_INNER_QUOTA_NOTICE === '1';
 const delayedResults = new Map();
+// R263 test-only timing hooks: Paseo 0.23.1 steerPendingPrompt sends a NEW session/prompt while the
+// previous one is still in flight; agy immediately ends the old prompt and the new one takes over.
+// testSteerable holds a prompt until the next session/prompt arrives; testHoldPrompt keeps it in
+// flight until a test/emit control frame releases it explicitly; test/emit injects arbitrary child
+// frames in order (used to model ambiguous overlap output and deterministic release ordering).
+const steerablePrompts = [];
 const cancelPrompt = (id) => {
   const timer = delayedResults.get(id);
   if (timer) { clearTimeout(timer); delayedResults.delete(id); }
@@ -48,6 +54,20 @@ const cancelPrompt = (id) => {
 };
 input.on('line', (line) => {
   const message = JSON.parse(line);
+  if (message.method === 'test/emit') {
+    for (const frame of Array.isArray(message.params?.frames) ? message.params.frames : []) {
+      output({ jsonrpc: '2.0', ...frame });
+    }
+    output({ jsonrpc: '2.0', id: message.id, result: {} });
+    return;
+  }
+  if (message.method === 'session/prompt' && steerablePrompts.length > 0) {
+    while (steerablePrompts.length > 0) {
+      const previousId = steerablePrompts.shift();
+      output({ jsonrpc: '2.0', id: previousId, result: { stopReason: 'end_turn' } });
+      if (runningPrompt === previousId) runningPrompt = undefined;
+    }
+  }
   if (message.method === 'session/load' || message.method === 'initialize') {
     // v0.7.4 G6 tests: optional replay frames emitted before the load result.
     if (Array.isArray(message.params?.testReplayFrames)) {
@@ -72,6 +92,24 @@ input.on('line', (line) => {
       timer.unref?.();
       delayedResults.set(message.id, timer);
     }
+  } else if (message.method === 'session/prompt' && message.params?.testSteerable === true) {
+    runningPrompt = message.id;
+    steerablePrompts.push(message.id);
+  } else if (message.method === 'session/prompt' && message.params?.testHoldPrompt === true) {
+    runningPrompt = message.id;
+    output({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: message.params?.sessionId ?? 'native-1',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: `hold-ack:${message.id}`, description: 'test hold acknowledged' }],
+        },
+      },
+    });
+  } else if (['session/steer', 'session/set_config_option', 'session/set_mode'].includes(message.method)) {
+    if (message.id !== undefined) output({ jsonrpc: '2.0', id: message.id, result: {} });
   } else if (message.method === 'session/cancel' && message.id === undefined) {
     // v0.7.4 G4 tests: a cancel notification settles the running prompt as cancelled.
     if (runningPrompt !== undefined) cancelPrompt(runningPrompt);

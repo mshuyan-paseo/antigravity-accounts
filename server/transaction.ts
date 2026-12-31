@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight, isSessionBusy, isTimelineTruncated, timelineHasMessageId, timelineTurnConsumed, type AgentDetail, type ManagedSessionSummary, type TimelineTail, type TimelineTailOptions } from "./paseo-client.ts";
+import { gateBlockedAlreadyRedelivered, hasNewActivityAfterTurn, hasTurnInFlight, isSessionBusy, isTimelineTruncated, isTurnOutputEntry, matchesBlockedPromptTimelineEntry, timelineEntryMessageId, timelineHasMessageId, timelineTurnConsumed, type AgentDetail, type ManagedSessionSummary, type TimelineTail, type TimelineTailOptions } from "./paseo-client.ts";
 import { isWindowUsable, resolveGroupForModel, ACTIVE_FRESH_MAX_AGE_MS, type NormalizedAccountQuota, type WindowReading } from "./quota-store.ts";
 import type { BridgeSnapshot, RuntimeAuthEvidence } from "./runtime-broker.ts";
 import { gateBlockedTurnId, nextQuotaStopSeq, writeQuotaStopSpool, type BlockedPromptSpoolEntry, type BlockedPromptSpoolRecord, type QuotaStopSpoolEntry, type QuotaStopSpoolRecord } from "./blocked-prompts.ts";
@@ -23,6 +23,14 @@ export const CONTINUATION_PROMPT =
   "请从中断处继续当前会话中最近的任务。先核对已有进度和实际结果，确认哪些步骤已完成。若已完成，直接报告结果。不要重复已完成的操作，尤其是会产生外部影响的操作。继续遵守原任务的范围和权限，需要额外授权时先等待确认。";
 
 export const COOLDOWN_MS = 5 * 60_000;
+/**
+ * R263: blocked-prompts spool records older than this are stale. A stale record for an archived/gone
+ * session or one that has since produced real consumed activity is acked and dropped; a stale record
+ * for a session that stayed completely idle is surfaced as needs-user-check instead of cold-sending.
+ */
+export const GATE_BLOCKED_STALE_TTL_MS = 30 * 60_000;
+const GATE_BLOCKED_STALE_IDLE_ERROR = "闸门拒绝消息滞留已超过 30 分钟，已转人工确认，未自动补发";
+const GATE_BLOCKED_ORIGINAL_ID_MAX = 256;
 const QUOTA_NOTICE_CONFIRM_THRESHOLD = 0.05;
 const DISPATCH_CHECK_TIMEOUT_MS = 60_000;
 const MAX_NON_TARGET_RETRIES = 3;
@@ -1782,22 +1790,23 @@ export class SwitchEngine {
     if (state.sentKeys.includes(dedup)) return true;
     if (state.pendingResumes.some((r) => r.agentId === record.agentId && r.turnId === turnId)) return true;
 
-    // Authoritative enrichment: locate the rejected message's own user_message — the LAST
-    // exact-text match whose turn was NOT consumed (a rejected turn fails without output).
-    // Its seqEnd is the "newer than" boundary for redelivery detection; its clientMessageId
-    // detects a same-id re-send by the host. All matches consumed -> boundary 0, and the
-    // dispatch-time scan will recognize the message as already redelivered.
+    // R263: authoritative enrichment via the single timeline format authority. Classic
+    // user_message entries and Paseo 0.23.x cross-session notification tool_call entries
+    // (agent_errored/agent_finished/agent_message/agent_closed, detail plain_text, trailing
+    // <paseo-message .../> tag) are located identically. We find the LAST match whose turn was
+    // NOT consumed (a rejected turn fails without output). Its seqEnd is the "newer than"
+    // boundary for redelivery detection; its timeline message id detects a same-id re-send.
     let timelineSeqEnd = 0;
     let originalMessageId: string | undefined;
+    let matchedTurnId: string | undefined;
     let modelId: string | undefined;
     const tailOptions: TimelineTailOptions = record.text
       ? {
           // R220/S-B2: search back across bounded pages until the rejected message's own
-          // unconsumed user_message is found (it may sit pages before a tool-heavy tail).
+          // unconsumed timeline entry is found (it may sit pages before a tool-heavy tail).
           evidence: (window) => window.entries.some((entry) =>
-            entry.item.type === "user_message" &&
-            entry.item.text === record.text &&
             Boolean(entry.turnId) &&
+            matchesBlockedPromptTimelineEntry(entry, record.text) &&
             !timelineTurnConsumed(window, entry.turnId!, entry.seqEnd)),
         }
       : { evidence: () => true };
@@ -1807,10 +1816,11 @@ export class SwitchEngine {
       if (record.text) {
         for (let i = tail.entries.length - 1; i >= 0; i--) {
           const entry = tail.entries[i]!;
-          if (entry.item.type !== "user_message" || entry.item.text !== record.text || !entry.turnId) continue;
+          if (!entry.turnId || !matchesBlockedPromptTimelineEntry(entry, record.text)) continue;
           if (timelineTurnConsumed(tail, entry.turnId, entry.seqEnd)) continue;
           timelineSeqEnd = entry.seqEnd;
-          originalMessageId = entry.item.clientMessageId ?? entry.item.messageId;
+          originalMessageId = timelineEntryMessageId(entry);
+          matchedTurnId = entry.turnId;
           break;
         }
       }
@@ -1834,6 +1844,39 @@ export class SwitchEngine {
       return true;
     }
 
+    // R263 stale blocked-prompts spool guard (injected clock only; never Date.now()).
+    // Over TTL: archived/gone or any real consumed progress after the rejection -> sanitized log +
+    // ack without sending. Over TTL but the session stayed completely idle -> surface for manual
+    // confirmation (needs-user-check + gateUndeliverable), never silently drop nor cold-send.
+    let staleIdleHold = false;
+    if (tail && !isTimelineTruncated(tail)) {
+      const staleAgeMs = this.#now() - record.at;
+      if (staleAgeMs > GATE_BLOCKED_STALE_TTL_MS) {
+        const archivedOrGone = !tail.agent || Boolean(tail.agent.archivedAt);
+        let progressed = false;
+        if (!archivedOrGone) {
+          if (matchedTurnId) progressed = hasNewActivityAfterTurn(tail, matchedTurnId);
+          if (!progressed) {
+            // Boundary not located (e.g. the rejected entry's turn was already consumed): any real
+            // consumed turn output timestamped after the rejection proves the session moved on.
+            for (const entry of tail.entries) {
+              if (!entry.turnId || !isTurnOutputEntry(entry)) continue;
+              const timestamp = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+              if (Number.isFinite(timestamp) && timestamp > record.at) { progressed = true; break; }
+            }
+          }
+        }
+        if (archivedOrGone || progressed) {
+          console.warn("[antigravity-accounts] gate-blocked stale dropped " + JSON.stringify({
+            agentId: record.agentId, blockedId: record.blockedId, ageMs: staleAgeMs,
+          }));
+          this.#deps.onChanged?.();
+          return true;
+        }
+        staleIdleHold = true;
+      }
+    }
+
     // R220/S-B2 fail-closed: a protection-budget-truncated window could not authoritatively
     // locate the rejected message boundary. Never fabricate timelineSeqEnd=0 / drop the
     // original messageId dedup boundary; keep the durable spool record for a later round
@@ -1842,18 +1885,24 @@ export class SwitchEngine {
       return false;
     }
 
+    // R263: pendingResumeSchema.originalMessageId is bounded at 256 (same as turnId). Only write
+    // the id when it fits; an overlong provider id still registers via timelineSeqEnd + text.
+    const safeOriginalMessageId = originalMessageId && originalMessageId.length <= GATE_BLOCKED_ORIGINAL_ID_MAX
+      ? originalMessageId
+      : undefined;
+
     // Two spool records describing the SAME rejected message (e.g. the host retried one send
     // while gated) are deduped by authoritative timeline identity inside the atomic state
     // update below, never by guesswork.
 
     const oversized = record.text.length > GATE_BLOCKED_TEXT_MAX;
-    const undeliverable = oversized || record.text.length === 0;
+    const undeliverable = oversized || record.text.length === 0 || staleIdleHold;
     const registered = await this.#deps.state.update((draft): { next: typeof draft; result: boolean } | void => {
       if (draft.sentKeys.includes(dedup)) return;
       if (draft.pendingResumes.some((r) => r.agentId === record.agentId && r.turnId === turnId)) return;
       const sameMessage = draft.pendingResumes.some((r) =>
         r.agentId === record.agentId && r.origin === "gate-blocked" && (
-          (Boolean(originalMessageId) && r.originalMessageId === originalMessageId) ||
+          (Boolean(safeOriginalMessageId) && r.originalMessageId === safeOriginalMessageId) ||
           (timelineSeqEnd > 0 && r.timelineSeqEnd === timelineSeqEnd && r.text === record.text)
         ));
       if (sameMessage) return;
@@ -1870,12 +1919,14 @@ export class SwitchEngine {
         messageId: deterministicResumeMessageId(record.agentId, turnId),
         text: record.text.slice(0, GATE_BLOCKED_TEXT_MAX),
         gateSeq: record.seq,
-        ...(originalMessageId ? { originalMessageId } : {}),
+        ...(safeOriginalMessageId ? { originalMessageId: safeOriginalMessageId } : {}),
         ...(undeliverable ? {
           gateUndeliverable: true,
           lastError: oversized
             ? "闸门拒绝的消息超出自动补发长度上限，请人工核对原文后补发。"
-            : "闸门拒绝的消息不含可补发的文本内容，请人工核对后补发。",
+            : record.text.length === 0
+              ? "闸门拒绝的消息不含可补发的文本内容，请人工核对后补发。"
+              : GATE_BLOCKED_STALE_IDLE_ERROR,
         } : {}),
       });
       return { next: draft, result: true };
@@ -2047,9 +2098,17 @@ export class SwitchEngine {
       const comparable = r.origin === "gate-blocked" && r.text === undefined && r.textRef
         ? await this.#hydrateResumeText(r)
         : r;
+      // R263: pruning a stalled needs-user-check hint is not quota-resume dedup. A newer real
+      // user_message turn proves the user already moved on even before assistant output appears
+      // (the gate-rejection shell is a paseo-agent-message tool_call plus a turnId:null system
+      // error, so it never matches this additional superseding-user-turn evidence).
+      const supersededByNewerUserTurn = (window: TimelineTail): boolean => window.entries.some((entry) =>
+        Boolean(entry.turnId) && entry.turnId !== r.turnId && entry.item.type === "user_message");
       const evidence = (window: TimelineTail): boolean => r.origin === "gate-blocked"
         ? timelineHasMessageId(window, r.messageId) || gateBlockedAlreadyRedelivered(window, comparable ?? r)
-        : timelineHasMessageId(window, r.messageId) || hasNewActivityAfterTurn(window, r.turnId, r.lastUserMessageAt);
+        : timelineHasMessageId(window, r.messageId)
+          || hasNewActivityAfterTurn(window, r.turnId, r.lastUserMessageAt)
+          || supersededByNewerUserTurn(window);
       // R220/S-B2: gate-blocked evidence can only exist newer than the rejected boundary;
       // regular resumes target their original turn. Both stop searching once covered.
       const syntheticTurnId = r.turnId.startsWith("snapshot:");

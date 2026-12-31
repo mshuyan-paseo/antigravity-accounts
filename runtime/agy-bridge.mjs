@@ -852,6 +852,9 @@ async function runAcp(resolvedPath) {
     continuations.set(sid, ctx);
     // G4(a)：响应分支已把外层请求摘除；扣住期间必须放回，保持 busy=true，
     // 让 hasTurnInFlight/drain 视为在途回合，并让 cancel 的 noticeExcluded 标记可达。
+    // R263：扣住的外层不是仍在 agy 子进程在途的 prompt，而是 bridge 续跑状态机的占位；
+    // 输出归属只统计真实在途 prompt，因此内层"继续"在途时不被这个占位误判为双 prompt 重叠。
+    req.heldContinuationOuter = true;
     parentRequests.set(reqKey, req);
     if (blocked) enterDocked(ctx);
     else startBackoff(ctx, sid);
@@ -1640,12 +1643,13 @@ async function runAcp(resolvedPath) {
       noticeExcluded: false,
       recoveryConfig: undefined,
     };
-    if (sessionId) {
+    // R263：只有新的 session/prompt 才参与同会话 prompt 并发排他；session/steer、
+    // session/set_config_option、session/set_mode 等非 prompt 请求绝不得毒化在途 prompt。
+    // Paseo 0.23.1 的 steerPendingPrompt 会立刻结束旧 session/prompt 并由新 session/prompt
+    // 接管输出：只排除更早被接替的旧 prompt，新接管的 req 保持可判定（绝不永久置 excluded）。
+    if (frame.method === 'session/prompt' && sessionId) {
       for (const existing of parentRequests.values()) {
-        if (existing.sessionId === sessionId) {
-          existing.noticeExcluded = true;
-          req.noticeExcluded = true;
-        }
+        if (existing.quotaSessionId === sessionId) existing.noticeExcluded = true;
       }
     }
     parentRequests.set(reqKey, req);
@@ -1717,14 +1721,25 @@ async function runAcp(resolvedPath) {
             if (loading.length === 1) loading[0].recoveryConfig = validConfigOptions(update.configOptions);
           }
           if (!PASSIVE_UPDATES.has(update.sessionUpdate)) {
-            for (const req of parentRequests.values()) {
-              if (req.quotaSessionId !== sid || req.noticeExcluded) continue;
-              if (update.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text' || typeof update.content.text !== 'string') {
-                req.noticeText = '';
-                req.noticeOverflow = false;
-              } else if (!req.noticeOverflow) {
-                if (req.noticeText.length + update.content.text.length <= 4096) req.noticeText += update.content.text;
-                else { req.noticeText = ''; req.noticeOverflow = true; }
+            // R263：按同会话真实在途 session/prompt 数量判定输出归属。桥接自动续跑扣住的外层
+            // 占位（heldContinuationOuter）不在子进程执行，不参与归属计数；两个真实 prompt
+            // 同时在途重叠期间输出归属歧义，清空所有重叠方 noticeText 不归属任何一方。
+            const activePrompts = [...parentRequests.values()].filter((r) => r.quotaSessionId === sid && !r.heldContinuationOuter);
+            if (activePrompts.length === 1) {
+              const activeReq = activePrompts[0];
+              if (!activeReq.noticeExcluded) {
+                if (update.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text' || typeof update.content.text !== 'string') {
+                  activeReq.noticeText = '';
+                  activeReq.noticeOverflow = false;
+                } else if (!activeReq.noticeOverflow) {
+                  if (activeReq.noticeText.length + update.content.text.length <= 4096) activeReq.noticeText += update.content.text;
+                  else { activeReq.noticeText = ''; activeReq.noticeOverflow = true; }
+                }
+              }
+            } else if (activePrompts.length > 1) {
+              for (const activeReq of activePrompts) {
+                activeReq.noticeText = '';
+                activeReq.noticeOverflow = false;
               }
             }
           }
