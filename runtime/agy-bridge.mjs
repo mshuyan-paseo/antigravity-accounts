@@ -319,12 +319,13 @@ function redactDiagnostic(text, maxLength = 180) {
   return redactPrivateText(folded, options).replace(/\s+/g, ' ').trim();
 }
 
-// 派单 100-C AG-2 / AG-R1：bridge 顶层 catch stderr 日志级漏斗，委托同一共享模块：
-// mode='home' 仅主目录类整段归一 ~（非主目录保留排障）；凭据 [REDACTED]、邮箱 <email>；
-// 先脱敏后限长，由母版 maxLength 在最后安全截断（省略号计入 cap，不劈开占位）。
+// 派单 100-C AG-2 / AG-R1 / R260-R2：bridge 顶层 catch stderr 与退出诊断日志级漏斗，
+// 委托同一共享模块：mode='home' 仅主目录类整段归一 ~（非主目录保留排障）；凭据 [REDACTED]、
+// 邮箱 <email>、公网 IPv4 [ip-redacted]（保留 127.0.0.1）；先剥离不可打印控制字符再脱敏，
+// 最后由母版 maxLength 安全截断（省略号计入 cap，不劈开占位或公网 IPv4 片段）。
 function sanitizeLogText(text, cap = 200) {
   // 与 redactDiagnostic 同一 213-M 生成模块；先完整脱敏（含句末标点邮箱、长本地部/
-  // 长域名标签）再按既有 200 字+省略号契约截断，绝不先截断后补救。
+  // 长域名标签与公网 IPv4）再按既有 cap+省略号契约截断，绝不先截断后补救。
   const options = {
     mode: 'home',
     homeDirs: [homedir()],
@@ -332,11 +333,14 @@ function sanitizeLogText(text, cap = 200) {
     redactEmails: true,
     emailPlaceholder: '<email>',
     credentialPlaceholder: '[REDACTED]',
+    network: { ipv4: 'all', preserveLoopback: true, ipv4Placeholder: '[ip-redacted]' },
     maxLength: cap,
     truncationMarker: '…',
   };
-  // R141 r15: 与显示级同一折行固定点处理——折叠后的单行结果再过一次幂等共享漏斗。
-  const folded = redactPrivateText(String(text ?? ''), options).replace(/\s+/g, ' ').trim();
+  // R260 O1：脱敏前剥离/替换不可打印控制字符，提升诊断日志可读性；
+  // R141 r15：与显示级同一折行固定点处理——折叠后的单行结果再过一次幂等共享漏斗。
+  const cleaned = String(text ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ');
+  const folded = redactPrivateText(cleaned, options).replace(/\s+/g, ' ').trim();
   return redactPrivateText(folded, options).replace(/\s+/g, ' ').trim();
 }
 const EXIT_DIAGNOSTIC_LOG_MAX_BYTES = 16 * 1024;
@@ -502,9 +506,8 @@ async function runAcp(resolvedPath) {
   const sessions = new Set();
 
   const isBusy = () => parentRequests.size > 0 || childRequests.size > 0 || terminals.size > 0 || tools.size > 0;
-  function captureExitSnapshot() {
-    if (exitSnapshot) return;
-    exitSnapshot = {
+  function snapshotActiveState() {
+    return {
       wasBusy: isBusy(),
       pendingParentRequests: parentRequests.size,
       pendingChildRequests: childRequests.size,
@@ -513,6 +516,10 @@ async function runAcp(resolvedPath) {
       sessionCount: sessions.size,
       parentEnded,
     };
+  }
+  function captureExitSnapshot(preCaptured) {
+    if (exitSnapshot) return;
+    exitSnapshot = preCaptured ?? snapshotActiveState();
   }
 
   const logDir = join(directory, 'agy-runtime-logs');
@@ -991,8 +998,9 @@ async function runAcp(resolvedPath) {
       // W1：退避醒来先核预算——已耗尽则直接失败结算并终止子进程，不再拉起新尝试。
       const rem = openRetryRemainingMs(st);
       if (rem <= 0) {
+        captureExitSnapshot();
         settleOpenRetryFailure(st, true, 'open-retry-budget-exhausted');
-        terminateChild(child, logPath);
+        terminateChild(child, null);
         bridgeDone(1);
         return;
       }
@@ -1109,6 +1117,7 @@ async function runAcp(resolvedPath) {
   async function failOpenRetryAttempt(detail) {
     const st = openRetryState;
     if (!st || (st.phase !== 'reinit' && st.phase !== 'reopen')) return;
+    const preAbandonSnapshot = snapshotActiveState();
     st.phase = 'failed-attempt';
     if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
     if (st.openTimer) { clearTimeout(st.openTimer); st.openTimer = null; }
@@ -1117,20 +1126,26 @@ async function runAcp(resolvedPath) {
     st.bufferedBytes = 0;
     const logFailure = await readModelConfigFailureFromLog(logPath);
     if (!openRetryState || openRetryState !== st) return;
-    if (closing || ended || parentEnded) { bridgeDone(1); return; }
+    if (closing || ended || parentEnded) {
+      captureExitSnapshot(preAbandonSnapshot);
+      bridgeDone(1);
+      return;
+    }
     const reason = logFailure?.reason ?? detail;
     if (openRetryCanRetry(st, true)) {
       startOpenRetryBackoff(st, reason);
       return;
     }
+    captureExitSnapshot(preAbandonSnapshot);
     settleOpenRetryFailure(st, true, reason);
-    terminateChild(child, logPath);
+    terminateChild(child, null);
     bridgeDone(1);
   }
 
   async function handleOpenRetryChildExit() {
     const st = openRetryState;
     if (!st || (st.phase !== 'reinit' && st.phase !== 'reopen')) return;
+    const preAbandonSnapshot = snapshotActiveState();
     st.phase = 'failed-attempt';
     if (st.initTimer) { clearTimeout(st.initTimer); st.initTimer = null; }
     if (st.openTimer) { clearTimeout(st.openTimer); st.openTimer = null; }
@@ -1139,13 +1154,18 @@ async function runAcp(resolvedPath) {
     st.bufferedBytes = 0;
     const exitedLogPath = logPath;
     const logFailure = await readModelConfigFailureFromLog(exitedLogPath);
-    try { if (exitedLogPath) await unlink(exitedLogPath); } catch {}
-    if (!openRetryState || openRetryState !== st || closing || ended || parentEnded) { bridgeDone(1); return; }
+    if (!openRetryState || openRetryState !== st || closing || ended || parentEnded) {
+      captureExitSnapshot(preAbandonSnapshot);
+      bridgeDone(1);
+      return;
+    }
     const reason = logFailure?.reason ?? 'child-exited-during-retry';
     if (openRetryCanRetry(st, true)) {
+      try { if (exitedLogPath) await unlink(exitedLogPath); } catch {}
       startOpenRetryBackoff(st, reason);
       return;
     }
+    captureExitSnapshot(preAbandonSnapshot);
     settleOpenRetryFailure(st, true, reason);
     bridgeDone(1);
   }
@@ -1257,10 +1277,6 @@ async function runAcp(resolvedPath) {
       }
       if (childGoneHandled) return;
       childGoneHandled = true;
-      if (openRetryState && (openRetryState.phase === 'reinit' || openRetryState.phase === 'reopen')) {
-        void handleOpenRetryChildExit();
-        return;
-      }
       if (err) {
         childExitCode = null;
         childExitSignal = null;
@@ -1268,6 +1284,10 @@ async function runAcp(resolvedPath) {
       } else {
         childExitCode = typeof code === 'number' ? code : null;
         childExitSignal = typeof signal === 'string' && signal ? signal : null;
+      }
+      if (openRetryState && (openRetryState.phase === 'reinit' || openRetryState.phase === 'reopen')) {
+        void handleOpenRetryChildExit();
+        return;
       }
       captureExitSnapshot();
       bridgeDone(code ?? 1);
@@ -1455,8 +1475,9 @@ async function runAcp(resolvedPath) {
       };
       const timer = setTimeout(() => finish(false), timeoutMs);
       timer.unref?.();
-      conn.once('error', () => finish(false));
+      conn.on('error', () => finish(false));
       conn.once('connect', () => {
+        conn.resume();
         socket = conn;
         sendControl({
           type: 'hello',

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import { RuntimeBroker } from "../server/runtime-broker.ts";
 import { ensureStableBridgeFile } from "../server/runtime-paths.ts";
 
@@ -698,4 +700,327 @@ test("R260 wiring: index.server.ts 实例化 BridgeExitDiagnosticStore 并在 on
   assert.match(indexSource, /onBridgeExitDiagnostic\s*:\s*\(\s*event\s*\)\s*=>/);
   assert.match(indexSource, /emitPluginLog\(\s*"warn"\s*,\s*"\[antigravity-accounts\] bridge-exit-diagnostic "\s*\+\s*JSON\.stringify\(event\)\s*\)/);
   assert.match(indexSource, /void\s+bridgeExitDiagnostics\.record\(event\)\.catch\(\(error\)\s*=>\s*logAsyncFailure\(/);
+});
+
+test("R260 R2 M1: 桥接层 sanitizeLogText 在 240/180 字符截断边界前完成公网 IPv4 脱敏（保留 127.0.0.1），截断落在 IPv4 中间零片段泄漏", { timeout: 20_000 }, async (t) => {
+  // 1. Direct bridge sanitizeLogText verification across both 240-char and 180-char truncation boundaries.
+  const shared = await import(pathToFileURL(join(repoRoot, "runtime", "private-text-redaction.mjs")).href) as {
+    redactPrivateText: (text: string, options: Record<string, unknown>) => string;
+  };
+  const bridgeSource = await readFile(join(repoRoot, "runtime", "agy-bridge.mjs"), "utf8");
+  const start = bridgeSource.indexOf("function redactDiagnostic(");
+  const sanitizeStart = bridgeSource.indexOf("function sanitizeLogText(");
+  const bridgeFns = bridgeSource.slice(start, bridgeSource.indexOf("\n}", sanitizeStart) + 2);
+  const sandbox: {
+    homedir: () => string;
+    process: { platform: string };
+    redactPrivateText: typeof shared.redactPrivateText;
+    result?: { sanitizeLogText: (text: string, cap?: number) => string };
+  } = {
+    homedir,
+    process: { platform: process.platform },
+    redactPrivateText: shared.redactPrivateText,
+    result: undefined,
+  };
+  runInNewContext(`${bridgeFns}\nresult = { sanitizeLogText };`, sandbox);
+  const bridgeSanitize = sandbox.result!.sanitizeLogText;
+
+  for (const cap of [240, 180]) {
+    const padUnit = "log ";
+    const head = "via 127.0.0.1:17870 ";
+    const targetPrefixLen = cap - 6; // forces 203.0.113.199 to straddle the exact cap boundary with leading space
+    const rawFiller = padUnit.repeat(Math.ceil((targetPrefixLen - head.length) / padUnit.length)).slice(0, targetPrefixLen - head.length - 1);
+    const raw = `${head}${rawFiller} 203.0.113.199:443 refused`;
+    const out = bridgeSanitize(raw, cap);
+    assert.ok(out.length <= cap, `cap=${cap} output must stay within limit, got ${out.length}`);
+    assert.ok(out.includes("127.0.0.1:17870"), `cap=${cap} loopback 127.0.0.1 must be preserved`);
+    assert.ok(!out.includes("203.0"), `cap=${cap} truncated public IPv4 prefix must NOT leak: ${out}`);
+    assert.ok(!out.includes("113.199"), `cap=${cap} truncated public IPv4 suffix must NOT leak: ${out}`);
+  }
+
+  // 2. End-to-end real bridge process: dying log line puts public IPv4 right across the 240-char cutoff.
+  const e2eHead = "E1231 12:00:08 via 127.0.0.1:17870 ";
+  const e2eFiller = "msg ".repeat(60).slice(0, 233 - e2eHead.length);
+  const boundaryLine = `${e2eHead}${e2eFiller} 198.51.100.244:443 timeout\n`;
+  const h = await createBridgeHarness(t, {
+    agentId: "agent-r260-m1",
+    exitMode: "exit-1-after-load",
+    dyingLog: boundaryLine,
+    withStore: true,
+  });
+  h.send({ id: 1, method: "initialize" });
+  await h.waitFrame(1);
+  h.send({ id: 2, method: "session/load", params: { sessionId: "native-m1" } });
+  await h.waitFrame(2);
+
+  await waitFor(() => h.bridge.exitCode !== null);
+  await waitFor(() => h.diagnostics.length === 1);
+  await h.flushPersists();
+
+  const ev = h.diagnostics[0]!;
+  const combined = `${h.warnLines.join("\n")}\n${await readFile(join(h.dir, "bridge-exit-diagnostics.jsonl"), "utf8")}`;
+  assert.ok(ev.logTailLines.some((l) => l.includes("127.0.0.1:17870")), "loopback 127.0.0.1 must survive");
+  assert.equal(combined.includes("198.51"), false, `public IPv4 prefix must NOT leak across 240-char cut: ${combined}`);
+  assert.equal(combined.includes("100.244"), false, `public IPv4 suffix must NOT leak across 240-char cut: ${combined}`);
+});
+
+test("R260 R2 M2: open-retry 耗尽后末次子进程 exit(42) 完整保留 childExitCode=42 与临终日志且清理无残留", { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "r260-m2-openretry-"));
+  const attemptFile = join(dir, "attempt.txt");
+  const fakeRetryChild = join(dir, "fake-open-retry-exit42.mjs");
+  await writeFile(
+    fakeRetryChild,
+    `
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const attemptFile = process.env.R260_ATTEMPT_FILE;
+let attempt = 0;
+try { attempt = Number(readFileSync(attemptFile, 'utf8')) || 0; } catch {}
+attempt += 1;
+writeFileSync(attemptFile, String(attempt), 'utf8');
+
+const logIndex = process.argv.indexOf('--log-file');
+const logFile = logIndex >= 0 ? process.argv[logIndex + 1] : null;
+if (logFile) {
+  writeFileSync(
+    logFile,
+    'I1231 12:00:00.000001 42 server_oauth.go:226] OAuth: authenticated successfully as retry@example.test\\n',
+    'utf8',
+  );
+  if (attempt === 1) {
+    appendFileSync(logFile, 'W1231 12:00:01.000001 42 models.go:10] failed to get model config: TLS handshake timeout\\n', 'utf8');
+  } else {
+    appendFileSync(logFile, 'E1231 12:00:02.000001 42 retry.go:77] final retry attempt crashed with exit42 before open\\n', 'utf8');
+  }
+}
+
+const output = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === 'initialize') {
+    if (attempt >= 2) {
+      setTimeout(() => process.exit(42), 40);
+      return;
+    }
+    output({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    output({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'native-m2',
+        configOptions: [{ id: 'mode', name: 'Mode', type: 'select', category: 'mode', options: [{ value: 'default', name: 'Default' }] }],
+      },
+    });
+  }
+});
+`,
+    "utf8",
+  );
+
+  const diagnostics: DiagnosticLike[] = [];
+  const broker = new RuntimeBroker(dir, {
+    onBridgeExitDiagnostic: (ev) => diagnostics.push(ev),
+  });
+  await broker.start();
+  broker.setGate(false);
+
+  const bridgeScript = await ensureStableBridgeFile(dir);
+  const bridge = spawn(process.execPath, [bridgeScript, dir, process.execPath, fakeRetryChild, "acp"], {
+    env: {
+      ...process.env,
+      AGY_ACCOUNT_MANAGER_AGENT_ID: "agent-r260-m2",
+      R260_ATTEMPT_FILE: attemptFile,
+      AGY_OPEN_RETRY_MAX: "1",
+      AGY_OPEN_RETRY_BACKOFF_MS: "10",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const frames: Array<Record<string, unknown>> = [];
+  const rl = createInterface({ input: bridge.stdout! });
+  rl.on("line", (line) => { try { frames.push(JSON.parse(line)); } catch { /* ignore */ } });
+  const send = (msg: Record<string, unknown>) => bridge.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  const waitFrame = async (id: number | string) => {
+    await waitFor(() => frames.some((f) => f.id === id));
+    return frames.find((f) => f.id === id)!;
+  };
+
+  t.after(async () => {
+    rl.close();
+    if (bridge.exitCode === null) bridge.kill();
+    await broker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  send({ id: 1, method: "initialize", params: {} });
+  await waitFrame(1);
+  await waitFor(() => broker.snapshot().some((b) => b.agentId === "agent-r260-m2"));
+
+  send({ id: 2, method: "session/new", params: {} });
+  const openRes = await waitFrame(2);
+  assert.equal((openRes.error as { code?: number })?.code, -32000, "exhausted open-retry must settle outer open with -32000");
+
+  await waitFor(() => bridge.exitCode !== null);
+  assert.equal(bridge.exitCode, 1);
+  await waitFor(() => diagnostics.length === 1);
+
+  const ev = diagnostics[0]!;
+  assert.equal(ev.agentId, "agent-r260-m2");
+  assert.equal(ev.childExitCode, 42, "final child exit code 42 must be preserved through handleOpenRetryChildExit");
+  assert.equal(ev.childExitSignal, null);
+  assert.equal(ev.childSpawnError, null);
+  assert.equal(ev.wasBusy, true, "snapshot must be captured before outer open request is cleared");
+  assert.ok(ev.pendingParentRequests >= 1);
+  assert.ok(
+    ev.logTailLines.some((l) => l.includes("final retry attempt crashed with exit42 before open")),
+    `dying log from final retry attempt must survive until runAcp tail read, got: ${JSON.stringify(ev.logTailLines)}`,
+  );
+
+  const remainingLogs = (await readdir(join(dir, "agy-runtime-logs")).catch(() => [])).filter((n) => n.endsWith(".log"));
+  assert.deepEqual(remainingLogs, [], "all runtime logs including final retry attempt must be cleaned up with zero residue");
+});
+
+test("R260 R2 S1: RuntimeBroker 已鉴权连接禁止 msg.agentId 伪造覆盖 existing.agentId，未绑定时才回退 msg.agentId", { timeout: 15_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "r260-s1-spoof-"));
+  const diagnostics: DiagnosticLike[] = [];
+  const broker = new RuntimeBroker(dir, {
+    onBridgeExitDiagnostic: (ev) => diagnostics.push(ev),
+  });
+  await broker.start();
+  t.after(async () => {
+    await broker.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sendOverSocket = async (helloAgentId: string | null, diagAgentId: string) => {
+    await new Promise<void>((resolve, reject) => {
+      const sock = createConnection(broker.address);
+      sock.on("error", reject);
+      sock.once("connect", () => {
+        sock.resume();
+        sock.write(`${JSON.stringify({
+          type: "hello",
+          token: broker.token,
+          agentId: helloAgentId,
+          bridgePid: process.pid,
+          childPid: null,
+          email: null,
+          busy: false,
+          ready: false,
+          starting: false,
+          sessionIds: [],
+        })}\n`);
+        sock.write(`${JSON.stringify({
+          type: "bridge-exit-diagnostic",
+          agentId: diagAgentId,
+          bridgePid: 999999,
+          childPid: 12345,
+          childGen: 1,
+          uptimeMs: 100,
+          exitCode: 1,
+          childExitCode: 1,
+          childExitSignal: null,
+          childSpawnError: null,
+          signalReceived: false,
+          receivedSignal: null,
+          closing: false,
+          parentEnded: false,
+          wasBusy: true,
+          pendingParentRequests: 1,
+          pendingChildRequests: 0,
+          activeTools: 0,
+          activeTerminals: 0,
+          sessionCount: 1,
+          logTailLines: ["sample"],
+          logTailTruncated: false,
+          at: Date.now(),
+        })}\n`);
+        sock.end(() => resolve());
+      });
+    });
+  };
+
+  // Case 1: authenticated connection bound to agent-legit cannot be spoofed to agent-spoofed.
+  await sendOverSocket("agent-legit", "agent-spoofed");
+  await waitFor(() => diagnostics.length === 1);
+  assert.equal(diagnostics[0]!.agentId, "agent-legit", "existing authenticated agentId must take precedence over msg.agentId");
+  assert.equal(diagnostics[0]!.bridgePid, process.pid, "existing authenticated bridgePid must take precedence");
+
+  // Case 2: authenticated connection with null agentId may fall back to validated msg.agentId.
+  await sendOverSocket(null, "agent-fallback-ok");
+  await waitFor(() => diagnostics.length === 2);
+  assert.equal(diagnostics[1]!.agentId, "agent-fallback-ok", "unbound connection falls back to validated msg.agentId");
+});
+
+test("R260 R2 O1/S2: 桥接层与服务端脱敏前清理不可打印控制字符，且 ensureControlSocketForExit 持续监听 error 并 resume", { timeout: 20_000 }, async (t) => {
+  const mod = await loadDiagnosticsModule();
+  const CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+
+  // 1. Server-side sanitizer strips control characters from both childSpawnError and logTailLines.
+  const sanitized = mod.sanitizeBridgeExitDiagnostic!({
+    agentId: "agent-ctrl",
+    bridgePid: 1234,
+    childPid: 5678,
+    childGen: 1,
+    uptimeMs: 50,
+    exitCode: 1,
+    childExitCode: 1,
+    childExitSignal: null,
+    childSpawnError: "spawn\x00failed\x07\x1b[31mred\x1b[0m\x7f",
+    signalReceived: false,
+    receivedSignal: null,
+    closing: false,
+    parentEnded: false,
+    wasBusy: false,
+    pendingParentRequests: 0,
+    pendingChildRequests: 0,
+    activeTools: 0,
+    activeTerminals: 0,
+    sessionCount: 0,
+    logTailLines: ["E1231 \x00NUL\x07BEL\x1b[31mANSI\x1fUS\x7fDEL clean-tail"],
+    logTailTruncated: false,
+    at: Date.now(),
+  });
+  assert.ok(sanitized);
+  assert.equal(CONTROL_RE.test(sanitized!.childSpawnError ?? ""), false, `server childSpawnError leaked control chars: ${JSON.stringify(sanitized!.childSpawnError)}`);
+  assert.equal(CONTROL_RE.test(sanitized!.logTailLines.join("\n")), false, `server logTailLines leaked control chars: ${JSON.stringify(sanitized!.logTailLines)}`);
+  assert.ok(sanitized!.logTailLines[0]!.includes("clean-tail"));
+
+  // 2. Bridge-side sanitizeLogText also strips control characters before redaction/capping.
+  const shared = await import(pathToFileURL(join(repoRoot, "runtime", "private-text-redaction.mjs")).href) as {
+    redactPrivateText: (text: string, options: Record<string, unknown>) => string;
+  };
+  const bridgeSource = await readFile(join(repoRoot, "runtime", "agy-bridge.mjs"), "utf8");
+  const start = bridgeSource.indexOf("function redactDiagnostic(");
+  const sanitizeStart = bridgeSource.indexOf("function sanitizeLogText(");
+  const bridgeFns = bridgeSource.slice(start, bridgeSource.indexOf("\n}", sanitizeStart) + 2);
+  const sandbox: {
+    homedir: () => string;
+    process: { platform: string };
+    redactPrivateText: typeof shared.redactPrivateText;
+    result?: { sanitizeLogText: (text: string, cap?: number) => string };
+  } = {
+    homedir,
+    process: { platform: process.platform },
+    redactPrivateText: shared.redactPrivateText,
+    result: undefined,
+  };
+  runInNewContext(`${bridgeFns}\nresult = { sanitizeLogText };`, sandbox);
+  const bridgeClean = sandbox.result!.sanitizeLogText("line\x00with\x07ansi\x1b[31m\x1f\x7fend", 240);
+  assert.equal(CONTROL_RE.test(bridgeClean), false, `bridge sanitizeLogText leaked control chars: ${JSON.stringify(bridgeClean)}`);
+  assert.ok(bridgeClean.includes("line") && bridgeClean.includes("end"));
+
+  // 3. S2 structural contract on ensureControlSocketForExit: persistent error listener + conn.resume().
+  const ensureStart = bridgeSource.indexOf("async function ensureControlSocketForExit(");
+  assert.ok(ensureStart >= 0);
+  const ensureBody = bridgeSource.slice(ensureStart, bridgeSource.indexOf("const parentReader =", ensureStart));
+  assert.match(ensureBody, /conn\.on\('error',/, "ensureControlSocketForExit must register persistent conn.on('error', ...)");
+  assert.doesNotMatch(ensureBody, /conn\.once\('error',/, "ensureControlSocketForExit must not use one-shot conn.once('error', ...)");
+  assert.match(ensureBody, /conn\.resume\(\)/, "ensureControlSocketForExit must call conn.resume() after connect");
 });

@@ -574,7 +574,11 @@ export class RuntimeBroker {
       }
       case "bridge-exit-diagnostic": {
         const event = sanitizeBridgeExitDiagnostic(
-          { ...msg, bridgePid: existing.bridgePid },
+          {
+            ...msg,
+            ...(existing.agentId !== null ? { agentId: existing.agentId } : {}),
+            bridgePid: existing.bridgePid,
+          },
           existing.agentId,
         );
         if (event) this.#onBridgeExitDiagnostic?.(event);

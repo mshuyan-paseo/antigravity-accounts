@@ -87,7 +87,8 @@ function validReceivedSignal(value: unknown): BridgeTerminationSignal | null {
  * breaks or post-fold mentions.
  */
 function sanitizeDiagnosticLine(text: string, maxLength: number): string {
-  const folded = sanitizeLogText(text, { maxLength, truncationMarker: "…" })
+  const cleaned = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, " ");
+  const folded = sanitizeLogText(cleaned, { maxLength, truncationMarker: "…" })
     .replace(/\s+/g, " ")
     .trim();
   return sanitizeLogText(folded, { maxLength, truncationMarker: "…" })
