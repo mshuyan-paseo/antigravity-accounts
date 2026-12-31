@@ -2389,6 +2389,9 @@ export default function contribute(server: PluginServerContext) {
         const sessionResumes = state.pendingResumes.filter((r) => r.agentId === s.id);
         const resume = sessionResumes[0];
         const gateBlocked = sessionResumes.filter((r) => r.origin === "gate-blocked");
+        const needsUserCheckRows = sessionResumes.filter((r) => r.dispatchState === "needs-user-check");
+        // R263/R1-S4: only rows without gateUndeliverable can actually be retried by retry-resume.
+        const needsUserCheckRetryable = sessionResumes.some((r) => r.dispatchState === "needs-user-check" && !r.gateUndeliverable);
         const outcome = tx?.outcomes[s.id];
         const canReload = Boolean(runtimeManaged && !hostProblem && !authorization && !engine.inFlight &&
           (s.status === "error" || outcome?.skipped || !b?.ready || (b?.email && activeEmail && !sameEmail(b.email, activeEmail))));
@@ -2401,7 +2404,9 @@ export default function contribute(server: PluginServerContext) {
           }
         }
         if (resume) {
-          if (resume.dispatchState === "needs-user-check") detailParts.push(resume.lastError ?? "续跑待人工确认，可点击补发。");
+          if (resume.dispatchState === "needs-user-check") {
+            detailParts.push(resume.lastError ?? (resume.gateUndeliverable ? "请在会话中人工处理。" : "续跑待人工确认，可点击补发。"));
+          }
           else if (resume.origin === "gate-blocked") {
             detailParts.push(resume.dispatchState === "dispatched"
               ? "切号闸门拒绝的消息已补发，正在确认回复。"
@@ -2418,7 +2423,7 @@ export default function contribute(server: PluginServerContext) {
           phase: s.status,
           accountEmail: b?.email ?? null,
           ...(detailParts.length ? { detail: detailParts.join(" ") } : {}),
-          ...(sessionResumes.some((r) => r.dispatchState === "needs-user-check") ? { needsUserCheck: true } : {}),
+          ...(needsUserCheckRows.length > 0 ? { needsUserCheck: true, needsUserCheckRetryable } : {}),
           ...(s.status === "error" || outcome?.skipped || (tx?.phase === "recovery" && outcome && !outcome.verified) ? { attention: true } : {}),
           ...(canReload ? { canReload: true } : {}),
         };
@@ -2582,9 +2587,9 @@ export default function contribute(server: PluginServerContext) {
 
     if (input.action === "retry-resume") {
       if (!input.agentId) throw new Error("缺少需要补发续跑的会话编号。");
-      await engine.retryNeedsUserCheck(input.agentId);
+      const { retriedCount } = await engine.retryNeedsUserCheck(input.agentId);
       notifySubscribers();
-      return { snapshot: await buildSnapshot(false) };
+      return { snapshot: await buildSnapshot(false), retriedCount };
     }
 
     // Cancel must work even while auto-switch holds `exclusive` waiting for active turns to drain.

@@ -806,6 +806,9 @@ test("prunes dispatched and needs-user-check resumes when sessions are archived 
     h.agents.get("s-moved")!.entries = [
       { turnId: "t-old", seqEnd: 5, item: { type: "user_message" } },
       { turnId: "t-newer", seqEnd: 10, item: { type: "user_message" } },
+      // R263 契约：真实推进的后续回合必须包含回合输出（assistant_message/reasoning/真实工具调用/turn_completed）；
+      // 零输出裸 user_message 可能是切号闸门拒发的空壳回合，不得当作已推进证据。
+      { turnId: "t-newer", seqEnd: 11, item: { type: "assistant_message" } },
     ];
     h.currentEmail = "acct-b@example.test";
     h.setQuota("acct-b", 0.9, 0.9);
@@ -2875,7 +2878,9 @@ test("v0.7.3 scenario 2: two gate-rejected notifications redeliver in order exac
     await engine.initialize();
     const t0 = h.now;
     const first = h.queueBlockedPrompt({ agentId: "parent", text: "通知一：子会话 A 完成。", sessionId: "native-parent", at: t0, seq: 1 });
-    const second = h.queueBlockedPrompt({ agentId: "parent", text: "通知二：子会话 B 完成。", sessionId: "native-parent", at: t0 + 5, seq: 2 });
+    // R263/R1-M2：注入时钟 t0 下不得构造晚于当前时间的拒发记录（负年龄即时时钟回拨 fail-closed）；
+    // 两条同 at 记录仍由 seq 2 保持严格先后顺序。
+    const second = h.queueBlockedPrompt({ agentId: "parent", text: "通知二：子会话 B 完成。", sessionId: "native-parent", at: t0, seq: 2 });
 
     await engine.startSwitch({ accountId: "acct-b", targetEmail: "acct-b@example.test", auto: true, requiredGroups: ["gemini"] });
     const tx = await engine.waitSettled();
@@ -2891,7 +2896,7 @@ test("v0.7.3 scenario 2: two gate-rejected notifications redeliver in order exac
 
     // Crash-before-ack simulation: the same records reappear; dedup must prevent any re-send.
     h.queueBlockedPrompt({ agentId: "parent", text: "通知一：子会话 A 完成。", sessionId: "native-parent", at: t0, seq: 1, blockedId: first.record.blockedId });
-    h.queueBlockedPrompt({ agentId: "parent", text: "通知二：子会话 B 完成。", sessionId: "native-parent", at: t0 + 5, seq: 2, blockedId: second.record.blockedId });
+    h.queueBlockedPrompt({ agentId: "parent", text: "通知二：子会话 B 完成。", sessionId: "native-parent", at: t0, seq: 2, blockedId: second.record.blockedId });
     await engine.processResumes();
     assert.equal(h.sentMessages.length, 2, "no duplicate redelivery after re-ingestion");
     assert.equal(h.spoolEntries.length, 0);

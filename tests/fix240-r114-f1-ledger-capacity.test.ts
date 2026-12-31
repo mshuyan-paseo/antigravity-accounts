@@ -141,7 +141,8 @@ test("R114 F1 e2e: 11 max-sized gate-blocked messages backpressure the spool, su
   const spoolFiles: string[] = [];
   const rejectedAt: number[] = [];
   for (let i = 0; i < total; i += 1) {
-    const at = BASE + 100 + i;
+    // R263/R1-M2：拒发记录时间戳不得晚于注入时钟 BASE（负年龄即时时钟回拨 fail-closed）。
+    const at = BASE - 1000 + i;
     const seq = i + 1;
     const blockedId = `blocked-${String(i).padStart(2, "0")}`;
     const name = `${String(at).padStart(13, "0")}-${String(seq).padStart(6, "0")}-${blockedId}.json`;

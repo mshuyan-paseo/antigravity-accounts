@@ -327,15 +327,19 @@ export function hasNewActivityAfterTurn(
 
 /** R263: shared identity prefix of Paseo 0.23.x cross-session notification tool_call entries. */
 const PASEO_AGENT_MESSAGE_PREFIX = "paseo-agent-message:";
+/** R263/O2: every cross-session notification name measured in Paseo 0.23.x (defends unprefixed legacy rows). */
+const PASEO_AGENT_MESSAGE_TOOL_NAMES = new Set(["agent_message", "agent_finished", "agent_errored", "agent_closed"]);
 
 /**
  * R263 single authority: Paseo 0.23.x records cross-session notifications (agent_message /
- * agent_finished / agent_errored / agent_closed) as tool_call items. `agent_message` is the
- * historical name-only contract; all notification names carry the `paseo-agent-message:` callId prefix.
+ * agent_finished / agent_errored / agent_closed) as tool_call items. All four measured names are
+ * recognized even on unprefixed historical rows; the `paseo-agent-message:` callId prefix also
+ * identifies notifications whose name is not in the measured set.
  */
 export function isPaseoAgentMessageToolCall(item: TimelineEntry["item"] | null | undefined): boolean {
   if (!item || item.type !== "tool_call") return false;
-  return (typeof item.callId === "string" && item.callId.startsWith(PASEO_AGENT_MESSAGE_PREFIX)) || item.name === "agent_message";
+  return (typeof item.callId === "string" && item.callId.startsWith(PASEO_AGENT_MESSAGE_PREFIX))
+    || (typeof item.name === "string" && PASEO_AGENT_MESSAGE_TOOL_NAMES.has(item.name));
 }
 
 /**
@@ -353,22 +357,149 @@ export interface TrailingPaseoMessageMeta {
   messageId?: string;
   /** The record text with the trailing tag (and its surrounding separator whitespace) stripped. */
   bodyText: string;
+  /** True only when a strictly valid self-closing <paseo-message .../> tag was found at the end. */
+  matched: boolean;
 }
 
-const TRAILING_PASEO_MESSAGE_TAG_RE = /[ \t\r\n]*<paseo-message\b[^>]*\/>[ \t\r\n]*$/u;
-const PASEO_MESSAGE_ID_ATTR_RE = /\bmessage-id\s*=\s*(?:"([^"]*)"|'([^']*)')/u;
+const PASEO_MESSAGE_TAG_NAME = "<paseo-message";
+
+function isPaseoTagWhitespace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+interface ParsedPaseoOpeningTag {
+  /** Index immediately after the closing `>` of the opening/self-closing tag. */
+  end: number;
+  selfClosing: boolean;
+  /** Raw attribute region between the tag name and an optional trailing `/`. */
+  attributes: string;
+}
 
 /**
- * R263: parse only a self-closing <paseo-message .../> tag strictly anchored at the very end of the
- * text (surrounding whitespace/newlines allowed). References in the middle of prose never match.
+ * Quote-aware scan of one `<paseo-message ...>` opening tag starting at `start`. The character
+ * right after `<paseo-message` must be whitespace, `/` or `>` (so `<paseo-message-extra>` and
+ * `<paseo-message.invalid>` are not tags). Returns null for malformed/unterminated tags.
+ */
+function scanPaseoOpeningTag(text: string, start: number, limit: number): ParsedPaseoOpeningTag | null {
+  if (text.slice(start, start + PASEO_MESSAGE_TAG_NAME.length) !== PASEO_MESSAGE_TAG_NAME) return null;
+  const nameEnd = start + PASEO_MESSAGE_TAG_NAME.length;
+  if (nameEnd >= limit) return null;
+  const boundary = text[nameEnd];
+  if (!(isPaseoTagWhitespace(boundary) || boundary === "/" || boundary === ">")) return null;
+  let quote: string | null = null;
+  let i = nameEnd;
+  for (; i < limit; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") { quote = ch; continue; }
+    if (ch === "<") return null;
+    if (ch === ">") break;
+  }
+  if (i >= limit || quote) return null;
+  const selfClosing = i > nameEnd && text[i - 1] === "/";
+  return {
+    end: i + 1,
+    selfClosing,
+    attributes: text.slice(nameEnd, selfClosing ? i - 1 : i),
+  };
+}
+
+/** Parse quoted/unquoted attributes; only an exact `message-id` name at a whitespace boundary counts. */
+function parsePaseoTagMessageId(attributes: string): { ok: boolean; messageId?: string } {
+  let i = 0;
+  let found: string | undefined;
+  const n = attributes.length;
+  while (i < n) {
+    if (!isPaseoTagWhitespace(attributes[i])) return { ok: false };
+    while (i < n && isPaseoTagWhitespace(attributes[i])) i++;
+    if (i >= n) break;
+    const nameStart = i;
+    while (i < n && !isPaseoTagWhitespace(attributes[i]) && attributes[i] !== "=") i++;
+    const name = attributes.slice(nameStart, i);
+    if (!name) return { ok: false };
+    while (i < n && isPaseoTagWhitespace(attributes[i])) i++;
+    if (attributes[i] !== "=") return { ok: false };
+    i++;
+    while (i < n && isPaseoTagWhitespace(attributes[i])) i++;
+    if (i >= n) return { ok: false };
+    let value: string;
+    const quote = attributes[i];
+    if (quote === "\"" || quote === "'") {
+      i++;
+      const valueStart = i;
+      while (i < n && attributes[i] !== quote) i++;
+      if (i >= n) return { ok: false };
+      value = attributes.slice(valueStart, i);
+      i++;
+    } else {
+      const valueStart = i;
+      while (i < n && !isPaseoTagWhitespace(attributes[i])) i++;
+      value = attributes.slice(valueStart, i);
+    }
+    if (name === "message-id" && found === undefined) found = value;
+  }
+  return { ok: true, ...(found ? { messageId: found } : {}) };
+}
+
+/** True when prefix contains an unclosed outer `<paseo-message ...>` open tag (malformed nesting). */
+function hasUnclosedPaseoMessageOuter(prefix: string): boolean {
+  let depth = 0;
+  let i = 0;
+  const closing = "</paseo-message>";
+  for (;;) {
+    const openIdx = prefix.indexOf(PASEO_MESSAGE_TAG_NAME, i);
+    const closeIdx = prefix.indexOf(closing, i);
+    if (openIdx === -1 && closeIdx === -1) break;
+    if (openIdx !== -1 && (closeIdx === -1 || openIdx < closeIdx)) {
+      const tag = scanPaseoOpeningTag(prefix, openIdx, prefix.length);
+      if (!tag) { i = openIdx + PASEO_MESSAGE_TAG_NAME.length; continue; }
+      if (!tag.selfClosing) depth += 1;
+      i = tag.end;
+    } else {
+      if (depth > 0) depth -= 1;
+      i = closeIdx + closing.length;
+    }
+  }
+  return depth > 0;
+}
+
+/**
+ * R263/R1-S1: deterministic quote-aware scan for one strictly valid self-closing
+ * `<paseo-message .../>` tag at the very end of `text` (optional whitespace before/after allowed).
+ * Tag names with extra characters, attributes with `message-id` as a suffix of another name,
+ * trailing junk, unquoted `>` in attributes, malformed outer nesting and unterminated quotes never
+ * match. Only a matched tag strips preceding separator whitespace from bodyText.
  */
 export function extractTrailingPaseoMessageMeta(text: string): TrailingPaseoMessageMeta {
-  if (typeof text !== "string") return { messageId: undefined, bodyText: "" };
-  const match = TRAILING_PASEO_MESSAGE_TAG_RE.exec(text);
-  if (!match) return { messageId: undefined, bodyText: text };
-  const idMatch = PASEO_MESSAGE_ID_ATTR_RE.exec(match[0]);
-  const rawId = idMatch ? (idMatch[1] ?? idMatch[2] ?? "") : "";
-  return { messageId: rawId || undefined, bodyText: text.slice(0, match.index) };
+  const unmatched = (bodyText: string): TrailingPaseoMessageMeta => ({ messageId: undefined, bodyText, matched: false });
+  if (typeof text !== "string") return unmatched("");
+  let end = text.length;
+  while (end > 0 && isPaseoTagWhitespace(text[end - 1])) end -= 1;
+  if (end < 2 || text.slice(end - 2, end) !== "/>") return unmatched(text);
+  let searchEnd = end;
+  while (searchEnd > 0) {
+    const start = text.lastIndexOf(PASEO_MESSAGE_TAG_NAME, searchEnd - 1);
+    if (start < 0) break;
+    const nameEnd = start + PASEO_MESSAGE_TAG_NAME.length;
+    const boundary = text[nameEnd];
+    const validBoundary = isPaseoTagWhitespace(boundary) || (boundary === "/" && text[nameEnd + 1] === ">");
+    if (validBoundary) {
+      const tag = scanPaseoOpeningTag(text, start, end);
+      if (tag && tag.selfClosing && tag.end === end) {
+        const parsed = parsePaseoTagMessageId(tag.attributes);
+        if (parsed.ok && !hasUnclosedPaseoMessageOuter(text.slice(0, start))) {
+          let bodyEnd = start;
+          while (bodyEnd > 0 && isPaseoTagWhitespace(text[bodyEnd - 1])) bodyEnd -= 1;
+          return { messageId: parsed.messageId, bodyText: text.slice(0, bodyEnd), matched: true };
+        }
+      }
+    }
+    searchEnd = start;
+  }
+  return unmatched(text);
 }
 
 /**
@@ -390,6 +521,19 @@ export function timelineEntryMessageId(entry: TimelineEntry): string | undefined
 }
 
 /**
+ * R263/R1-S3 single authority for message-id membership across both timeline input shapes:
+ * user_message accepts EITHER clientMessageId or messageId; cross-session notification tool_call
+ * delegates to timelineEntryMessageId (callId prefix stripped, providerMessageId fallback).
+ */
+export function entryMatchesMessageId(entry: TimelineEntry, targetId: string): boolean {
+  if (typeof targetId !== "string" || targetId.length === 0) return false;
+  const item = entry.item;
+  if (item.type === "user_message") return item.clientMessageId === targetId || item.messageId === targetId;
+  if (isPaseoAgentMessageToolCall(item)) return timelineEntryMessageId(entry) === targetId;
+  return false;
+}
+
+/**
  * R263 single authority: does a timeline entry describe the gate-rejected message recorded in a
  * blocked-prompts spool record? Supports both classic user_message entries and Paseo 0.23.x
  * cross-session notification tool_call entries using only deterministic, authoritative evidence:
@@ -405,16 +549,17 @@ export function matchesBlockedPromptTimelineEntry(
   const item = entry.item;
   const text = typeof recordText === "string" ? recordText : "";
   if (item.type === "user_message") {
-    const idMatch = Boolean(originalMessageId) &&
-      (item.clientMessageId === originalMessageId || item.messageId === originalMessageId);
+    const idMatch = Boolean(originalMessageId) && entryMatchesMessageId(entry, originalMessageId!);
     const textMatch = item.text === text || entry.providerPromptText === text;
     return idMatch || textMatch;
   }
   if (!isPaseoAgentMessageToolCall(item)) return false;
   const entryId = timelineEntryMessageId(entry);
-  if (originalMessageId && entryId && entryId === originalMessageId) return true;
   const meta = extractTrailingPaseoMessageMeta(text);
-  if (meta.messageId && entryId && meta.messageId === entryId) return true;
+  // R263/R1-S2: two present, non-empty IDs are authoritative. A mismatch is a hard reject: never
+  // fall back to body-only (or providerPromptText) comparison for the same-looking body.
+  if (meta.messageId && entryId) return meta.messageId === entryId;
+  if (originalMessageId && entryMatchesMessageId(entry, originalMessageId)) return true;
   if (typeof entry.providerPromptText === "string" && entry.providerPromptText === text) return true;
   const detail = item.detail;
   if (detail?.type === "plain_text" && typeof detail.text === "string") {
@@ -424,7 +569,7 @@ export function matchesBlockedPromptTimelineEntry(
 }
 
 export function timelineHasMessageId(tail: TimelineTail, messageId: string): boolean {
-  const input = tail.entries.find((row) => timelineEntryMessageId(row) === messageId);
+  const input = tail.entries.find((row) => entryMatchesMessageId(row, messageId));
   if (!input?.turnId) return false;
   if (tail.agent?.activeTurn?.turnId === input.turnId) return true;
   return tail.entries.some((row) =>

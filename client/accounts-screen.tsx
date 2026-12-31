@@ -199,7 +199,8 @@ function HostAccounts({ theme, host, layout, navigation, mode = "screen" }: Plug
       } else if (input.action === "cancel") {
         toast.show("已请求取消切换", { variant: "info" });
       } else if (input.action === "retry-resume") {
-        toast.show("已触发补发续跑", { variant: "info" });
+        // R263/R1-S4: never claim a retry was triggered when only gateUndeliverable manual rows remain.
+        if ((reply.retriedCount ?? 0) > 0) toast.show("已触发补发续跑", { variant: "info" });
       } else if (input.action === "remove") {
         toast.show("已移除该账号授权", { variant: "success" });
       } else if (input.action === "skip-recovery") {
@@ -1452,6 +1453,7 @@ function SessionsPanel({
       {sessions.map((session) => {
         const isErr = session.phase === "error" || session.needsUserCheck || Boolean(session.attention);
         const isRun = session.phase === "running";
+        const canRetryResume = session.needsUserCheck === true && session.needsUserCheckRetryable === true;
         const dotColor = isErr ? theme.colors.statusDanger
           : isRun ? theme.colors.accent
           : session.phase === "idle" ? theme.colors.statusSuccess
@@ -1482,7 +1484,7 @@ function SessionsPanel({
                     onPress={() => navigation.openAgent({ agentId: session.id, serverId: hostId })}
                   />
                 )}
-                {session.needsUserCheck && (
+                {canRetryResume && (
                   <Action
                     styles={styles}
                     theme={theme}
@@ -1492,6 +1494,9 @@ function SessionsPanel({
                     disabled={pending || connectionError}
                     onPress={() => onRetryResume(session.id)}
                   />
+                )}
+                {session.needsUserCheck && !canRetryResume && (
+                  <Text selectable style={styles.muted}>请在会话中人工处理</Text>
                 )}
                 {session.canReload && (
                   <Action

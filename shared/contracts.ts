@@ -127,6 +127,8 @@ export const snapshotSchema = z.object({
     accountEmail: z.string().nullable(),
     detail: z.string().optional(),
     needsUserCheck: z.boolean().optional(),
+    /** R263/R1-S4: true only when at least one needs-user-check row is not gateUndeliverable. */
+    needsUserCheckRetryable: z.boolean().optional(),
     attention: z.boolean().optional(),
     canReload: z.boolean().optional(),
   })),
@@ -207,7 +209,13 @@ export const resumeQuotaTurns = defineRpc({
 export const control = defineRpc({
   name: "accounts.control",
   input: operationSchema,
-  output: z.object({ snapshot: snapshotSchema, authorizationUrl: z.string().optional(), authorizationClaim: z.string().optional() }),
+  output: z.object({
+    snapshot: snapshotSchema,
+    authorizationUrl: z.string().optional(),
+    authorizationClaim: z.string().optional(),
+    /** R263/R1-S4: retry-resume reports how many needs-user-check rows were actually reset. */
+    retriedCount: z.number().int().nonnegative().optional(),
+  }),
   permissions: MANAGEMENT_PERMISSIONS,
 });
 export const statusUpdates = defineSubscription({
