@@ -1,6 +1,6 @@
 # 更新日志
 
-## Unreleased
+## v0.10.3（2026-12-31）
 
 - **R260（ACP 桥接异常退出留痕诊断，面向 v0.10.3；分支 `feat/r260-bridge-exit-diagnostics`，基于 `origin/main == origin/dev == v0.10.2^{} == f8acc216642b33b28ccbcc695e7f3ceb20345d3d`，`package.json.version` 保持 `"0.10.2"`，仅推功能分支不发版/不打 tag/不推 `main`/`dev`）**：
   - **桥接层退出溯源与有界临终日志尾读（`runtime/agy-bridge.mjs`，经 `npm run generate:runtime` 同步嵌入 `server/runtime-assets.generated.ts`）**：`runAcp` 持续跟踪 `bridgeStartedAt`（计算 `uptimeMs`）、`lastChildPid`、当前活跃代际 `childGen` 非 open-retry 阶段的 `childExitCode`/`childExitSignal`/`childSpawnError`（经 `sanitizeLogText(..., 180)` 脱敏），并以独立具名监听器 `onSigTerm`/`onSigInt` 区分 `receivedSignal`（`'SIGTERM' | 'SIGINT' | null`）且退出前精准 `removeListener`；保留仅由控制通道 `type: 'close'` 触发的真实 `closingBeforeExit`（信号退出不误记 `closing: true`）以及退出触发瞬间的活跃快照（`wasBusy`/`pendingParentRequests`/`pendingChildRequests`/`activeTools`/`activeTerminals`/`sessionCount`/`parentEnded`）。移除 `handleTerminationSignal` 抢先 `unlinkSync(logPath)` 与子进程回调提前删日志的竞态，统一交由 `runAcp` 收尾：仅当 `unexpectedExit` 成立（非 `closeAll` 且非空闲态父进程正常断开 `exit(0)` 无信号无 spawn 错误）时，在 `unlink(logPath)` 前经 `open()+stat()+read()` 有界读取最后至多 `16 KiB`（超窗丢弃截断首半行、读错优雅降级空数组）、提取最后至多 `20` 条非空行并逐行走共享 `sanitizeLogText(line, 240)`、受总长 `3200` 字符与 `logTailTruncated` 约束，优先在 `{ type: 'exited' }` 之前上报 `{ type: 'bridge-exit-diagnostic', ... }`（含快速 spawn 失败时的有界单次控制连接兜底）；随后仍按原 3 次重试 `unlink(logPath)` 保持 `agy-runtime-logs/` 零残留，原有 `process.exitCode`、`closeAll()` 握手与 `closing` hold 行为 100% 不变。
