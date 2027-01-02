@@ -188,6 +188,145 @@ internal static class WinCredHelper
       !AcpArgPattern.IsMatch(commandLine);
   }
 
+  private static List<string> SplitCommandLineArgs(string commandLine)
+  {
+    var args = new List<string>();
+    if (string.IsNullOrEmpty(commandLine))
+    {
+      return args;
+    }
+    var i = 0;
+    var length = commandLine.Length;
+    while (i < length && char.IsWhiteSpace(commandLine[i]))
+    {
+      i++;
+    }
+    if (i >= length)
+    {
+      return args;
+    }
+
+    // Parse argv[0] per Windows CommandLineToArgvW rules (backslashes do not escape quotes in argv[0]).
+    var first = new StringBuilder();
+    if (commandLine[i] == '"')
+    {
+      i++;
+      while (i < length && commandLine[i] != '"')
+      {
+        first.Append(commandLine[i]);
+        i++;
+      }
+      if (i < length && commandLine[i] == '"')
+      {
+        i++;
+      }
+    }
+    else
+    {
+      while (i < length && !char.IsWhiteSpace(commandLine[i]))
+      {
+        first.Append(commandLine[i]);
+        i++;
+      }
+    }
+    args.Add(first.ToString());
+
+    // Parse argv[1..] per Windows CommandLineToArgvW / MSVC CRT quoting and backslash-escaping rules.
+    while (i < length)
+    {
+      while (i < length && char.IsWhiteSpace(commandLine[i]))
+      {
+        i++;
+      }
+      if (i >= length)
+      {
+        break;
+      }
+      var current = new StringBuilder();
+      var inQuotes = false;
+      while (i < length)
+      {
+        var backslashes = 0;
+        while (i < length && commandLine[i] == '\\')
+        {
+          backslashes++;
+          i++;
+        }
+        if (i < length && commandLine[i] == '"')
+        {
+          if (backslashes > 0)
+          {
+            current.Append('\\', backslashes / 2);
+          }
+          if (backslashes % 2 == 0)
+          {
+            if (inQuotes && i + 1 < length && commandLine[i + 1] == '"')
+            {
+              current.Append('"');
+              i += 2;
+            }
+            else
+            {
+              inQuotes = !inQuotes;
+              i++;
+            }
+          }
+          else
+          {
+            current.Append('"');
+            i++;
+          }
+          continue;
+        }
+        if (backslashes > 0)
+        {
+          current.Append('\\', backslashes);
+        }
+        if (i >= length || (!inQuotes && char.IsWhiteSpace(commandLine[i])))
+        {
+          break;
+        }
+        current.Append(commandLine[i]);
+        i++;
+      }
+      args.Add(current.ToString());
+    }
+    return args;
+  }
+
+  private static bool IsIsolatedApiProviderProcess(string commandLine)
+  {
+    if (string.IsNullOrWhiteSpace(commandLine))
+    {
+      return false;
+    }
+    var args = SplitCommandLineArgs(commandLine);
+    string lastValue = null;
+    for (var i = 1; i < args.Count; i++)
+    {
+      var arg = args[i];
+      if (string.Equals(arg, "--app-data-dir", StringComparison.OrdinalIgnoreCase) ||
+          string.Equals(arg, "--app_data_dir", StringComparison.OrdinalIgnoreCase))
+      {
+        if (i + 1 < args.Count)
+        {
+          lastValue = args[i + 1];
+          i++;
+        }
+        else
+        {
+          lastValue = null;
+        }
+      }
+      else if (arg.StartsWith("--app-data-dir=", StringComparison.OrdinalIgnoreCase) ||
+               arg.StartsWith("--app_data_dir=", StringComparison.OrdinalIgnoreCase))
+      {
+        lastValue = arg.Substring(15);
+      }
+    }
+    return string.Equals(lastValue, "antigravity-api", StringComparison.OrdinalIgnoreCase);
+  }
+
   private static Dictionary<int, string> GetAgyCommandLines()
   {
     try
@@ -243,7 +382,8 @@ internal static class WinCredHelper
     foreach (var pid in rawPids)
     {
       string cmd;
-      if (cmdLines != null && cmdLines.TryGetValue(pid, out cmd) && IsIgnorableBackgroundUpdater(cmd))
+      if (cmdLines != null && cmdLines.TryGetValue(pid, out cmd) &&
+          (IsIgnorableBackgroundUpdater(cmd) || IsIsolatedApiProviderProcess(cmd)))
       {
         continue;
       }

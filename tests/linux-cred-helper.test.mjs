@@ -438,3 +438,96 @@ test("linux-cred-helper.py CLI rejects invalid input without touching credential
     assert.equal(JSON.parse(stdout.trim()).status, "invalid-input");
   }
 });
+
+const R3_ISOLATED_API_DRIVER = String.raw`
+import importlib.util
+import os
+import sys
+
+helper_path, work = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("linux_cred_helper_r3", helper_path)
+h = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(h)
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+check(hasattr(h, "_is_isolated_api_provider_args"), "missing _is_isolated_api_provider_args")
+
+vectors = [
+    (["acp", "--app-data-dir", "antigravity-api"], True, "two-arg --app-data-dir antigravity-api"),
+    (["acp", "--app_data_dir", "antigravity-api"], True, "two-arg --app_data_dir antigravity-api"),
+    (["acp", "--app-data-dir=antigravity-api"], True, "equals --app-data-dir=antigravity-api"),
+    (["acp", "--app_data_dir=antigravity-api"], True, "equals --app_data_dir=antigravity-api"),
+    (["acp", "--APP-DATA-DIR", "ANTIGRAVITY-API"], True, "case-insensitive flag and value"),
+    (["acp", "--App_Data_Dir=Antigravity-Api"], True, "case-insensitive equals form"),
+    (["acp", "--app-data-dir", "antigravity-cli"], False, "default antigravity-cli protected"),
+    (["acp"], False, "no --app-data-dir protected"),
+    ([], False, "empty args protected"),
+    (["acp", "--app-data-dir", "antigravity-api", "--app-data-dir", "antigravity-cli"], False, "last value wins: api -> cli protected"),
+    (["acp", "--app-data-dir=antigravity-api", "--app_data_dir=antigravity-cli"], False, "last value wins equals: api -> cli protected"),
+    (["acp", "--app-data-dir", "antigravity-cli", "--app-data-dir", "antigravity-api"], True, "last value wins: cli -> api excluded"),
+    (["acp", "--app-data-dir=antigravity-cli", "--app_data_dir", "antigravity-api"], True, "last value wins mixed: cli -> api excluded"),
+    (["acp", "--add-dir", "/tmp/--app-data-dir antigravity-api"], False, "embedded text inside path arg protected"),
+    (["acp", "--app-data-dir", "antigravity-api-other"], False, "prefix-similar dir antigravity-api-other protected"),
+    (["acp", "--app-data-dir=antigravity-api-other"], False, "prefix-similar equals form protected"),
+    (["acp", "--app-data-dir", "antigravity-api", "--app-data-dir"], False, "dangling trailing flag fails closed"),
+]
+
+for argv_tail, expected, label in vectors:
+    actual = h._is_isolated_api_provider_args(argv_tail)
+    check(actual is expected, "%s: expected %r, got %r" % (label, expected, actual))
+
+proc = os.path.join(work, "proc")
+os.makedirs(proc)
+
+def mkpid(pid, argv, uid=1000):
+    d = os.path.join(proc, str(pid))
+    os.makedirs(d)
+    with open(os.path.join(d, "cmdline"), "wb") as f:
+        f.write(b"\x00".join(argv) + b"\x00")
+    with open(os.path.join(d, "status"), "w") as f:
+        f.write("Name:\tagy\nUid:\t%d\t%d\t%d\t%d\n" % (uid, uid, uid, uid))
+
+# Excluded (antigravity-api isolated provider)
+mkpid(101, [b"/usr/bin/agy", b"acp", b"--app-data-dir", b"antigravity-api"])
+mkpid(102, [b"/usr/bin/agy", b"acp", b"--app_data_dir=antigravity-api"])
+mkpid(103, [b"/usr/bin/agy", b"acp", b"--app-data-dir", b"antigravity-cli", b"--app-data-dir", b"antigravity-api"])
+mkpid(104, [b"/usr/bin/agy", b"acp", b"--APP-DATA-DIR=Antigravity-API"])
+
+# Protected (must remain in scan_agy_pids output)
+mkpid(201, [b"/usr/bin/agy", b"acp", b"--app-data-dir", b"antigravity-cli"])
+mkpid(202, [b"/usr/bin/agy", b"acp"])
+mkpid(203, [b"/usr/bin/agy", b"acp", b"--app-data-dir", b"antigravity-api", b"--app-data-dir", b"antigravity-cli"])
+mkpid(204, [b"/usr/bin/agy", b"acp", b"--add-dir", b"/tmp/--app-data-dir antigravity-api"])
+mkpid(205, [b"/usr/bin/agy", b"acp", b"--app-data-dir", b"antigravity-api-other"])
+mkpid(206, [b"/usr/bin/agy", b"acp", b"--app-data-dir", b"antigravity-api", b"--app-data-dir"])
+
+# Existing updater exclusion remains intact
+mkpid(301, [b"agy", b"--bg-updater"])
+mkpid(302, [b"agy", b"--bg-updater", b"acp"])
+
+got = h.scan_agy_pids(proc_root=proc, uid=1000)
+expected_pids = [201, 202, 203, 204, 205, 206, 302]
+check(got == expected_pids, "scan_agy_pids mismatch: expected %r, got %r" % (expected_pids, got))
+
+print("R3_LINUX_OK")
+`;
+
+test("R3: linux-cred-helper excludes isolated antigravity-api agy PIDs while protecting default and ambiguous processes", async () => {
+  const python = await findPython();
+  assert.ok(python, "a python3 interpreter is required for linux-cred-helper tests");
+  const work = await mkdtemp(join(tmpdir(), "linux-cred-r3-"));
+  const driverPath = join(work, "driver-r3.py");
+  await writeFile(driverPath, R3_ISOLATED_API_DRIVER, "utf8");
+  try {
+    const { stdout } = await execFileAsync(python, [driverPath, helperPath, work], {
+      timeout: 30_000,
+      maxBuffer: 1024 * 1024,
+    });
+    assert.match(stdout, /R3_LINUX_OK/);
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});

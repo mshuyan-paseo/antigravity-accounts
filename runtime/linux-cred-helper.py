@@ -248,6 +248,27 @@ def _is_ignorable_background_updater(command_line):
             and ACP_RE.search(command_line) is None)
 
 
+def _is_isolated_api_provider_args(args):
+    last_value = None
+    i = 0
+    count = len(args)
+    while i < count:
+        arg = args[i]
+        lower = arg.lower()
+        if lower in ("--app-data-dir", "--app_data_dir"):
+            if i + 1 < count:
+                last_value = args[i + 1]
+                i += 2
+            else:
+                last_value = None
+                i += 1
+            continue
+        if lower.startswith("--app-data-dir=") or lower.startswith("--app_data_dir="):
+            last_value = arg[15:]
+        i += 1
+    return last_value is not None and last_value.lower() == "antigravity-api"
+
+
 def _status_uid_matches(status_text, uid):
     for line in status_text.splitlines():
         if line.startswith("Uid:"):
@@ -263,7 +284,9 @@ def _status_uid_matches(status_text, uid):
 
 def scan_agy_pids(proc_root="/proc", uid=None):
     """Linux port of HandleAgyPids: scan /proc for current-UID processes whose
-    argv[0] basename is ``agy``, excluding ``--bg-updater`` workers without ``acp``."""
+    argv[0] basename is ``agy``, excluding ``--bg-updater`` workers without ``acp``
+    and isolated ``antigravity-api`` provider processes whose final
+    ``--app-data-dir`` / ``--app_data_dir`` value equals ``antigravity-api``."""
     if uid is None:
         uid = os.getuid()
     pids = []
@@ -297,8 +320,9 @@ def scan_agy_pids(proc_root="/proc", uid=None):
         argv0 = parts[0].decode("utf-8", errors="surrogateescape")
         if os.path.basename(argv0) != "agy":
             continue
+        arg_list = [part.decode("utf-8", errors="replace") for part in parts[1:]]
         command_line = " ".join(part.decode("utf-8", errors="replace") for part in parts)
-        if _is_ignorable_background_updater(command_line):
+        if _is_ignorable_background_updater(command_line) or _is_isolated_api_provider_args(arg_list):
             continue
         pids.append(int(name))
     pids.sort()
